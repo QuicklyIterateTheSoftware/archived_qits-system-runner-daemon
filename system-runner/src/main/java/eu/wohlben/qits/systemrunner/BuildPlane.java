@@ -1109,6 +1109,35 @@ final class BuildPlane {
     return new Builder(Presence.PRESENT, stamp, status, null);
   }
 
+  /**
+   * The builder's full container id when it is this runner's (it carries the stamp label) —
+   * read-only, one inspect, never throws (qits-3739): {@link MemorySampler} reads its cgroup, where
+   * every lease's {@code RUN} steps are, for the OOM kills a lease's build suffered.
+   */
+  Optional<String> builderId() {
+    try {
+      RunnerDocker.Result inspected =
+          docker.run(
+              DockerArgv.inspectTypeContainerFormat(
+                  docker.binary(),
+                  names.builder(),
+                  "{{index .Config.Labels \"" + stampLabel() + "\"}}|{{.Id}}"));
+      if (!inspected.ok()) {
+        return Optional.empty();
+      }
+      String[] answer = inspected.stdout().strip().split("\\|", 2);
+      if (answer.length < 2
+          || answer[0].isEmpty()
+          || answer[0].equals("<no value>")
+          || !answer[1].matches("[0-9a-f]{64}")) {
+        return Optional.empty();
+      }
+      return Optional.of(answer[1]);
+    } catch (RuntimeException e) {
+      return Optional.empty();
+    }
+  }
+
   /** The build network's presence and driver — read-only, one {@code docker network inspect}. */
   Network network() {
     RunnerDocker.Result inspected =

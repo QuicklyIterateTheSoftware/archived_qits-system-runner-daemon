@@ -66,7 +66,7 @@ class KernelLogTest {
   private KernelLog reader;
 
   /** What the reader under test names a container's lease by; none unless a test sets one. */
-  private Function<String, Optional<String>> leaseOf = id -> Optional.empty();
+  private Function<String, List<String>> leaseOf = id -> List.of();
 
   @Test
   void onlyOomKillsAndFatalFaultsShipAsWarnsWithTheirSequencePriorityAndContainer()
@@ -258,8 +258,7 @@ class KernelLogTest {
     KernelLog.Parsed hit = KernelLog.parse("6,102,960000000,-;" + OOM_KILL).orElseThrow();
     KernelLog.Parsed neighbour =
         KernelLog.parse("6,103,960000000,-;" + OOM_KILL.replace(CID, other)).orElseThrow();
-    Function<String, Optional<String>> leases =
-        id -> CID.equals(id) ? Optional.of(lease) : Optional.empty();
+    Function<String, List<String>> leases = id -> CID.equals(id) ? List.of(lease) : List.of();
 
     NodeRecord named = KernelLog.nodeRecord(hit, NOW_NANOS, leases);
     assertEquals(CID, named.attributes().get("container.id"));
@@ -278,12 +277,75 @@ class KernelLogTest {
     Path kmsg = kmsg("6,102,960000000,-;" + OOM_KILL);
     uptime("1000.50 3000.00");
     bootId("boot-a");
-    leaseOf = id -> CID.equals(id) ? Optional.of("lease-1") : Optional.empty();
+    leaseOf = id -> CID.equals(id) ? List.of("lease-1") : List.of();
 
     run(kmsg);
 
     assertEquals(1, shipped.size(), shipped::toString);
     assertEquals("lease-1", shipped.get(0).attributes().get("qits.lease.id"));
+  }
+
+  // ---- a kill inside a lease's image build (qits-3739) -------------------------------------------
+
+  /** The target's builder, a BuildKit {@code RUN} step's id below it, and the step's own cgroup. */
+  private static final String BUILDER =
+      "9b1d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c";
+
+  private static final String EXEC_ID = "k3x0m2q9v8b7n6c5z4l1p0o9i";
+
+  /**
+   * What the kernel (6.x) writes for a native-image killed at the builder's cap in a {@code RUN}
+   * step: buildkitd's runc worker put the step in containerd's default {@code /buildkit/<exec id>}
+   * of buildkitd's own cgroup namespace, whose root is the builder container's scope.
+   */
+  private static final String BUILDKIT_OOM_KILL =
+      "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset="
+          + EXEC_ID
+          + ",mems_allowed=0,oom_memcg=/system.slice/docker-"
+          + BUILDER
+          + ".scope,task_memcg=/system.slice/docker-"
+          + BUILDER
+          + ".scope/buildkit/"
+          + EXEC_ID
+          + ",task=native-image,pid=48213,uid=0";
+
+  @Test
+  void aKillInABuildKitStepNamesTheBuilderTheStepAndTheLeasesThatMayHaveSentIt() {
+    KernelLog.Parsed step = KernelLog.parse("3,210,970000000,-;" + BUILDKIT_OOM_KILL).orElseThrow();
+    String lease = "01a2624f-9d47-7251-86b9-5b234882e4e3";
+    String other = "01a2624f-9d47-7251-86b9-5b234882e4e4";
+
+    NodeRecord one =
+        KernelLog.nodeRecord(
+            step, NOW_NANOS, id -> BUILDER.equals(id) ? List.of(lease) : List.of());
+    assertEquals(BUILDER, one.attributes().get("container.id"));
+    assertEquals(EXEC_ID, one.attributes().get("buildkit.exec.id"));
+    assertEquals(lease, one.attributes().get("qits.lease.id"));
+    assertFalse(one.attributes().containsKey("qits.lease.ids"));
+
+    NodeRecord several =
+        KernelLog.nodeRecord(
+            step, NOW_NANOS, id -> BUILDER.equals(id) ? List.of(lease, other) : List.of());
+    assertFalse(several.attributes().containsKey("qits.lease.id"));
+    assertEquals(lease + "," + other, several.attributes().get("qits.lease.ids"));
+
+    // cgroupfs driver: docker/<builder>/buildkit/<exec id>
+    KernelLog.Parsed cgroupfs =
+        KernelLog.parse(
+                "3,211,970000000,-;"
+                    + BUILDKIT_OOM_KILL.replace(
+                        "/system.slice/docker-" + BUILDER + ".scope", "/docker/" + BUILDER))
+            .orElseThrow();
+    NodeRecord fs =
+        KernelLog.nodeRecord(
+            cgroupfs, NOW_NANOS, id -> BUILDER.equals(id) ? List.of(lease) : List.of());
+    assertEquals(BUILDER, fs.attributes().get("container.id"));
+    assertEquals(EXEC_ID, fs.attributes().get("buildkit.exec.id"));
+    assertEquals(lease, fs.attributes().get("qits.lease.id"));
+
+    NodeRecord plain = KernelLog.nodeRecord(KernelLog.parse("6,212,960000000,-;" + OOM_KILL)
+        .orElseThrow(), NOW_NANOS, id -> List.of());
+    assertFalse(plain.attributes().containsKey("buildkit.exec.id"));
   }
 
   @Test

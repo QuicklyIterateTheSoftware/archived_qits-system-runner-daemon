@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -12,6 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Supplier;
 
 /**
  * The node's and every lease container's memory facts, sampled before each {@code inventory} is
@@ -49,6 +52,22 @@ import java.util.Set;
  * kernel does not namespace either one, which is exactly what placement needs to see host memory
  * pressure at all.
  *
+ * <p><b>A kill inside a lease's image build is the lease's</b> (qits-3739). A {@code RUN} step a
+ * CI or IMAGE_BUILD lease sends to the target's builder ({@link BuildPlane}) is not in the lease's
+ * container: buildkitd's runc worker puts it in a cgroup of its own below the builder's — {@code
+ * system.slice/docker-<builder>.scope/buildkit/<exec id>} on the host (cgroupfs: {@code
+ * docker/<builder>/buildkit/<exec id>}), buildkitd being in a private cgroup namespace whose root
+ * is the builder container's cgroup and the step's path containerd's default {@code
+ * /<namespace>/<id>} — so its kill counts in the builder's {@code memory.events} {@code oom_kill}
+ * and in no lease's. The builder's counter is sampled beside the leases' while one of them may have
+ * a build in it, and each rise is credited to the leases that may: those of a builder-dialing type
+ * ({@link SlotPolicy#injectsBuildkitHost}) running at this look or the one before (an IMAGE_BUILD
+ * lease whose build the kill failed has usually exited by the next look). Their {@code oomKills}
+ * is their own cgroup's plus those credits. Which of several concurrent builds a step belonged to
+ * the cgroup tree does not say — the step's id is buildkit's own random one, and a per-build {@code
+ * cgroup-parent} is part of every {@code RUN}'s cache key — so a kill while several builds run is
+ * credited to each of them: they share the builder's cap, which is what the kernel enforced.
+ *
  * <p>Nothing here throws: no tree, no file, no permission all read as null.
  */
 final class MemorySampler {
@@ -74,6 +93,28 @@ final class MemorySampler {
   private final Path pressureMemory;
   private final Map<String, Sample> samples = new HashMap<>();
   private volatile Map<String, String> leaseByContainer = Map.of();
+
+  /** The builder's full container id, asked only while a lease may have a build in it. */
+  private Supplier<String> builderId = () -> null;
+
+  /** The builder container whose cgroup {@link #builderDir} is, or null. */
+  private volatile String builderContainer;
+
+  private Path builderDir;
+
+  /** The builder's {@code oom_kill} at the last look, or null when there is no baseline. */
+  private Long builderKills;
+
+  /** The builder-dialing leases running at the last look. */
+  private Set<String> builderUsers = Set.of();
+
+  /** The leases a builder kill would be credited to now, for the kernel log's thread. */
+  private volatile List<String> builderCandidates = List.of();
+
+  /** Builder kills credited to a lease, per lease, for the container they were credited under. */
+  private record Credit(String containerId, long kills) {}
+
+  private final Map<String, Credit> credited = new HashMap<>();
   private final Long builderMemoryBytes;
   private final Integer builderConcurrentBuilds;
   private String driver;
@@ -105,6 +146,15 @@ final class MemorySampler {
     this.builderConcurrentBuilds = builderConcurrentBuilds;
   }
 
+  /**
+   * Where the build plane's builder container id comes from (qits-3739): asked only while a
+   * builder-dialing lease is listed and the builder's cgroup is not known yet or has gone; null
+   * answers "no builder".
+   */
+  synchronized void builder(Supplier<String> builderId) {
+    this.builderId = builderId == null ? () -> null : builderId;
+  }
+
   /** Docker's cgroup driver ({@code systemd}, {@code cgroupfs}), or null when docker did not say. */
   synchronized void driver(String driver) {
     this.driver = driver == null || driver.isBlank() ? null : driver.strip();
@@ -127,6 +177,10 @@ final class MemorySampler {
       if (last != null && !last.containerId().equals(seen.id())) {
         samples.remove(seen.leaseId());
         last = null;
+      }
+      Credit credit = credited.get(seen.leaseId());
+      if (credit != null && !credit.containerId().equals(seen.id())) {
+        credited.remove(seen.leaseId());
       }
       if (!seen.running()) {
         continue;
@@ -154,7 +208,87 @@ final class MemorySampler {
                   coarse(before.memoryPeakBytes(), peak))));
     }
     samples.keySet().retainAll(listed);
+    credited.keySet().retainAll(listed);
     leaseByContainer = Map.copyOf(containers);
+    sampleBuilder(now);
+  }
+
+  /**
+   * The builder's {@code oom_kill}, its rise credited to every lease that may have had a build in
+   * it (qits-3739): a builder-dialing lease running now or at the last look and still listed. With
+   * no such lease the baseline is dropped, so a kill nobody's build could have suffered is never
+   * credited to the next one.
+   */
+  private void sampleBuilder(List<LeaseContainers.Seen> now) {
+    Set<String> users = new TreeSet<>();
+    Map<String, String> listedIds = new HashMap<>();
+    for (LeaseContainers.Seen seen : now) {
+      if (seen.leaseId() == null || seen.id() == null) {
+        continue;
+      }
+      listedIds.put(seen.leaseId(), seen.id());
+      if (seen.running() && dialsBuilder(seen.slotType())) {
+        users.add(seen.leaseId());
+      }
+    }
+    Set<String> candidates = new TreeSet<>(users);
+    for (String before : builderUsers) {
+      if (listedIds.containsKey(before)) {
+        candidates.add(before);
+      }
+    }
+    builderUsers = Set.copyOf(users);
+    if (candidates.isEmpty()) {
+      builderKills = null;
+      builderCandidates = List.of();
+      return;
+    }
+    builderCandidates = List.copyOf(candidates);
+    if (!isDirectory(builderDir)) {
+      if (!isDirectory(root)) {
+        // No tree to read it in: not worth a docker call.
+        return;
+      }
+      String id = builderId.get();
+      Path dir = resolve(id);
+      if (dir == null) {
+        builderDir = null;
+        builderKills = null;
+        return;
+      }
+      // A builder that replaced the one we knew started from nothing; the first one we see, from
+      // whatever it had counted before this runner looked.
+      boolean replaced = builderContainer != null && !builderContainer.equals(id);
+      builderContainer = id;
+      builderDir = dir;
+      builderKills = replaced ? 0L : null;
+    }
+    CgroupMemory.Events events = new CgroupMemory(builderDir).events();
+    Long kills = events == null ? null : events.oomKill();
+    if (kills == null) {
+      return;
+    }
+    if (builderKills != null && kills > builderKills) {
+      long delta = kills - builderKills;
+      for (String lease : candidates) {
+        Credit before = credited.get(lease);
+        long sofar = before == null ? 0 : before.kills();
+        credited.put(lease, new Credit(listedIds.get(lease), sofar + delta));
+      }
+    }
+    builderKills = kills;
+  }
+
+  /** Whether a lease of {@code slotType} sends builds to the builder: CI and IMAGE_BUILD. */
+  static boolean dialsBuilder(String slotType) {
+    if (slotType == null) {
+      return false;
+    }
+    try {
+      return SlotPolicy.of(SlotType.valueOf(slotType)).injectsBuildkitHost;
+    } catch (IllegalArgumentException unknown) {
+      return false;
+    }
   }
 
   /**
@@ -168,10 +302,34 @@ final class MemorySampler {
         : Optional.ofNullable(leaseByContainer.get(containerId));
   }
 
-  /** The last sample of {@code leaseId}, or {@link LeaseMemory#NONE}. */
+  /**
+   * The leases a kill in the container {@code containerId} is theirs: its own lease ({@link
+   * #leaseOfContainer}), or — the builder's — every lease a kill there would be credited to now
+   * (qits-3739); empty for any other container. Not synchronized, as {@link #leaseOfContainer}.
+   */
+  List<String> leasesOfContainer(String containerId) {
+    Optional<String> lease = leaseOfContainer(containerId);
+    if (lease.isPresent()) {
+      return List.of(lease.get());
+    }
+    return containerId != null && containerId.equals(builderContainer)
+        ? builderCandidates
+        : List.of();
+  }
+
+  /**
+   * The last sample of {@code leaseId}, or {@link LeaseMemory#NONE}; its {@code oomKills} with the
+   * builder kills credited to it added (qits-3739).
+   */
   synchronized LeaseMemory lease(String leaseId) {
     Sample sample = samples.get(leaseId);
-    return sample == null ? LeaseMemory.NONE : sample.memory();
+    LeaseMemory own = sample == null ? LeaseMemory.NONE : sample.memory();
+    Credit credit = credited.get(leaseId);
+    if (credit == null || credit.kills() == 0) {
+      return own;
+    }
+    long kills = (own.oomKills() == null ? 0 : own.oomKills()) + credit.kills();
+    return new LeaseMemory(kills, own.oomEvents(), own.memoryPeakBytes());
   }
 
   /** The node's facts at the last sample, or null when none could be read. */

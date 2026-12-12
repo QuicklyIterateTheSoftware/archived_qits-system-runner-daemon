@@ -1,7 +1,9 @@
 package eu.wohlben.qits.systemrunner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.systemrunner.protocol.NodeMemory;
 import java.io.IOException;
@@ -379,6 +381,119 @@ class MemorySamplerTest {
     assertEquals(Optional.empty(), sampler.leaseOfContainer(ID1), "no longer listed: forgotten");
   }
 
+  // ---- kills inside a lease's image build (qits-3739) --------------------------------------------
+
+  private static final String BUILDER =
+      "9b1d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c";
+  private static final String ID3 = "5678567856785678567856785678567856785678567856785678567856785678";
+
+  /** The builder's scope with a RUN step's cgroup below it, as buildkitd's runc worker makes it. */
+  private Path builderScope(long oomKill) throws IOException {
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + BUILDER + ".scope"));
+    Files.createDirectories(scope.resolve("buildkit/k3x0m2q9v8b7n6c5z4l1p0o9i"));
+    events(scope, oomKill, oomKill);
+    return scope;
+  }
+
+  private MemorySampler builderSampler(String... ids) {
+    MemorySampler sampler = sampler();
+    sampler.driver("systemd");
+    java.util.Iterator<String> answers = List.of(ids).iterator();
+    sampler.builder(() -> answers.hasNext() ? answers.next() : BUILDER);
+    return sampler;
+  }
+
+  @Test
+  void aKillInTheBuilderWhileAnImageBuildRunsIsThatLeasesEvenOnceItHasExited()
+      throws IOException {
+    Path builder = builderScope(0);
+    events(Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope")), 0, 0);
+    events(Files.createDirectories(root.resolve("system.slice/docker-" + ID2 + ".scope")), 0, 0);
+    MemorySampler sampler = builderSampler();
+    sampler.sample(List.of(seen("build", ID1, "running", "IMAGE_BUILD"), seen("ws", ID2, "running", "WORKSPACE")));
+    assertEquals(0L, sampler.lease("build").oomKills());
+
+    // native-image is killed in its RUN step's cgroup, below the builder's; the build fails and the
+    // lease's buildctl exits before the next look.
+    events(builder, 1, 1);
+    Files.delete(root.resolve("system.slice/docker-" + ID1 + ".scope/memory.events"));
+    Files.delete(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    sampler.sample(List.of(seen("build", ID1, "exited", "IMAGE_BUILD"), seen("ws", ID2, "running", "WORKSPACE")));
+
+    assertEquals(1L, sampler.lease("build").oomKills());
+    assertEquals(0L, sampler.lease("ws").oomKills(), "a workspace sends nothing to the builder");
+    sampler.sample(List.of(seen("build", ID1, "exited", "IMAGE_BUILD"), seen("ws", ID2, "running", "WORKSPACE")));
+    assertEquals(1L, sampler.lease("build").oomKills(), "counted once");
+  }
+
+  @Test
+  void aBuilderKillAddsToTheLeasesOwnAndConcurrentBuildsEachGetIt() throws IOException {
+    Path builder = builderScope(0);
+    Path own = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(own, 0, 0);
+    MemorySampler sampler = builderSampler();
+    List<LeaseContainers.Seen> both =
+        List.of(
+            seen("a", ID1, "running", "IMAGE_BUILD"),
+            seen("b", ID2, "running", "CI"),
+            seen("ws", ID3, "running", "WORKSPACE"));
+    sampler.sample(both);
+
+    events(own, 1, 1); // a fork in a's own container, at its own limit (criterion 2's path)
+    events(builder, 2, 2);
+    sampler.sample(both);
+
+    assertEquals(3L, sampler.lease("a").oomKills());
+    assertEquals(1L, sampler.lease("a").oomEvents(), "its own limit only");
+    assertEquals(2L, sampler.lease("b").oomKills());
+    assertEquals(null, sampler.lease("ws").oomKills());
+    assertEquals(List.of("a", "b"), sampler.leasesOfContainer(BUILDER));
+    assertEquals(List.of("a"), sampler.leasesOfContainer(ID1));
+    assertEquals(List.of(), sampler.leasesOfContainer(ID3.replace('5', 'f')));
+  }
+
+  @Test
+  void aBuilderKillWithNoBuildInItIsNobodysAndTheBaselineDoesNotLinger() throws IOException {
+    Path builder = builderScope(4);
+    MemorySampler sampler = builderSampler();
+    sampler.sample(List.of(seen("a", ID1, "running", "IMAGE_BUILD")));
+    sampler.sample(List.of());
+    assertEquals(List.of(), sampler.leasesOfContainer(BUILDER));
+
+    events(builder, 5, 5); // a kill while no build ran
+    sampler.sample(List.of(seen("b", ID2, "running", "IMAGE_BUILD")));
+    assertEquals(null, sampler.lease("b").oomKills());
+    sampler.sample(List.of(seen("b", ID2, "running", "IMAGE_BUILD")));
+    assertEquals(null, sampler.lease("b").oomKills());
+  }
+
+  @Test
+  void aReplacedBuildersKillsCountFromNothing() throws IOException {
+    builderScope(7);
+    MemorySampler sampler = builderSampler(BUILDER, ID3);
+    sampler.sample(List.of(seen("a", ID1, "running", "IMAGE_BUILD")));
+    Files.delete(root.resolve("system.slice/docker-" + BUILDER + ".scope/memory.events"));
+    Files.delete(root.resolve("system.slice/docker-" + BUILDER + ".scope/buildkit/k3x0m2q9v8b7n6c5z4l1p0o9i"));
+    Files.delete(root.resolve("system.slice/docker-" + BUILDER + ".scope/buildkit"));
+    Files.delete(root.resolve("system.slice/docker-" + BUILDER + ".scope"));
+    events(Files.createDirectories(root.resolve("system.slice/docker-" + ID3 + ".scope")), 1, 1);
+
+    sampler.sample(List.of(seen("a", ID1, "running", "IMAGE_BUILD")));
+
+    assertEquals(1L, sampler.lease("a").oomKills());
+    assertEquals(List.of("a"), sampler.leasesOfContainer(ID3));
+  }
+
+  @Test
+  void onlyCiAndImageBuildDialTheBuilder() {
+    assertTrue(MemorySampler.dialsBuilder("CI"));
+    assertTrue(MemorySampler.dialsBuilder("IMAGE_BUILD"));
+    for (String other : List.of("WORKSPACE", "DESK", "AGENT", "RELEASE", "NOPE")) {
+      assertFalse(MemorySampler.dialsBuilder(other), other);
+    }
+    assertFalse(MemorySampler.dialsBuilder(null));
+  }
+
   // ---- the inspect -------------------------------------------------------------------------------
 
   @Test
@@ -442,6 +557,11 @@ class MemorySamplerTest {
 
   private static LeaseContainers.Seen running(String leaseId, String id) {
     return new LeaseContainers.Seen(id, leaseId, "running", 0, "CI", "h", null, null);
+  }
+
+  private static LeaseContainers.Seen seen(String leaseId, String id, String status, String type) {
+    return new LeaseContainers.Seen(
+        id, leaseId, status, "exited".equals(status) ? 1 : 0, type, "h", null, false);
   }
 
   private static LeaseContainers.Seen exited(String leaseId, String id) {

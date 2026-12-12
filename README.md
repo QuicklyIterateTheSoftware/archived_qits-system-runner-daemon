@@ -99,6 +99,16 @@ read-only); without it every cgroup-derived fact is null, never an error.
   (cgroupfs), else from a directory naming the container id at most three levels down. An `EXITED`
   lease keeps the last values read while it ran — its cgroup is gone — plus docker's `OOMKilled`
   as `oomKilled`.
+- **A kill inside a lease's image build** (qits-3739): a CI or IMAGE_BUILD lease's `RUN` steps run
+  in the target's builder, not its container — buildkitd's runc worker puts each in
+  `/buildkit/<exec id>` of its own cgroup namespace, so on the host
+  `system.slice/docker-<builder>.scope/buildkit/<exec id>` (cgroupfs:
+  `docker/<builder>/buildkit/<exec id>`). The builder's `memory.events` `oom_kill` is read while
+  such a lease runs (or ran at the previous look — the build the kill failed has usually exited by
+  the next one), and each rise is added to the `oomKills` of every such lease: the step's id does
+  not say whose build it is, and a per-build `cgroup-parent` would be in every `RUN`'s cache key,
+  so concurrent builds each get the kill they shared the builder's cap for. A rise while no such
+  lease runs is nobody's; a replaced builder counts from zero.
 - **For the node**: `node.nodeOomKills` (the root's `memory.events` `oom_kill` — the LXC's own
   counter; null on a bare host, whose root has no `memory.events`), `node.kernelOomKills`
   (`/proc/vmstat`: every OOM kill on the physical host), `node.memoryMaxBytes` (the root's
@@ -146,7 +156,9 @@ log. `qits targets list -o json` maps a target's name to its id. Every record ca
   `kernel.priority` (the syslog priority as the kernel wrote it, facility bits included: `3` is
   `kern.err`, `6` `kern.info`) and `container.id` when the line names a docker cgroup
   (`docker-<id>.scope` or `/docker/<id>`), plus `qits.lease.id` when that container is one of this
-  runner's leases as the last look listed it (qits-3739). Time is boot plus the record's timestamp; a record that
+  runner's leases as the last look listed it (qits-3739). A line in the builder's cgroup carries
+  `buildkit.exec.id` (the `RUN` step) and the leases its kill was credited to — `qits.lease.id`
+  for one, `qits.lease.ids` (comma-separated) for several. Time is boot plus the record's timestamp; a record that
   arrives live is stamped when it arrives, which also corrects the drift a suspended host leaves.
   This boot's id and the last shipped sequence number are kept in `<stateDir>/kernel-log.cursor`,
   so a restart skips what was shipped and a reboot starts afresh.

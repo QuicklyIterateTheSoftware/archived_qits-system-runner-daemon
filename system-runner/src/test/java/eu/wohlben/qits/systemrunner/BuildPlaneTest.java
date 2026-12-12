@@ -158,6 +158,19 @@ class BuildPlaneTest {
   }
 
   @Test
+  void theBuildersIdIsReadOnlyWhenItIsThisRunners() throws Exception {
+    String id = "9b1d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c";
+    docker.answerFor("inspect", BUILDER, 0, "stamp-1|" + id + "\n", "");
+    assertEquals(Optional.of(id), plane.builderId());
+
+    docker.answerFor("inspect", BUILDER, 0, "<no value>|" + id + "\n", "");
+    assertEquals(Optional.empty(), plane.builderId(), "somebody else's container");
+
+    docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
+    assertEquals(Optional.empty(), plane.builderId());
+  }
+
+  @Test
   void aLeaseIsJoinedToTheBuildNetworkAndAlreadyJoinedCountsAsJoined() throws Exception {
     assertEquals(Optional.empty(), plane.connect("qits-system-runner-lease-l1-r1"));
     assertTrue(has(List.of("network", "connect", NETWORK, "qits-system-runner-lease-l1-r1")));

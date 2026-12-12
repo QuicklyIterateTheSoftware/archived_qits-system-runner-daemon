@@ -671,6 +671,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             this.slots,
             new SteadyResolvers(nodeTunnel::resolvers, clock));
     this.buildPlane = basePlane;
+    // qits-3739: a kill in a lease's image build is in the builder's cgroup, not the lease's
+    memory.builder(
+        () -> {
+          BuildPlane plane = buildPlane;
+          return plane == null ? null : plane.builderId().orElse(null);
+        });
     this.leaseNetwork = new LeaseNetwork(identity, settings.runnerId(), docker);
     this.pullWork = daemonPool("system-runner-pull", PULL_THREADS);
     this.reconvergeWork = daemonPool("system-runner-reconverge", 1);
@@ -977,7 +983,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             duration -> Thread.sleep(duration.toMillis()),
             KernelLog.RETRY,
             KernelLog.POLL,
-            memory::leaseOfContainer);
+            memory::leasesOfContainer);
     containerEvents.start();
     kernelLog.start();
   }

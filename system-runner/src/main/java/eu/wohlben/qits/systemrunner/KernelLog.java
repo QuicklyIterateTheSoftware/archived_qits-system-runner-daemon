@@ -55,7 +55,12 @@ import org.jboss.logging.Logger;
  * containers also carries {@code qits.lease.id}, as that container's docker events do — so the
  * kernel's own account of a kill is found by the lease it hit, not only by a container id nobody
  * has at hand. The containers are the ones the last look listed ({@link
- * MemorySampler#leaseOfContainer}); a container made since is shipped without it.
+ * MemorySampler#leaseOfContainer}); a container made since is shipped without it. A line whose
+ * cgroup is the target's builder — a {@code RUN} step of a lease's image build, {@code
+ * …/docker-<builder>.scope/buildkit/<exec id>} — names the leases that may have had a build in it
+ * ({@link MemorySampler#leasesOfContainer}): {@code qits.lease.id} when that is one lease, {@code
+ * qits.lease.ids} (comma-separated) when it is several, and {@code buildkit.exec.id}, the step's
+ * own id, whenever the cgroup is below a {@code buildkit} one.
  */
 final class KernelLog {
 
@@ -94,6 +99,9 @@ final class KernelLog {
   private static final Pattern DOCKER_CGROUP =
       Pattern.compile("(?:docker-([0-9a-f]{64})\\.scope|/docker/([0-9a-f]{64}))");
 
+  /** A BuildKit step's cgroup below its builder's: {@code …/buildkit/<exec id>} (qits-3739). */
+  private static final Pattern BUILDKIT_STEP = Pattern.compile("/buildkit/([0-9A-Za-z_-]+)");
+
   interface Sleeper {
     void sleep(Duration duration) throws InterruptedException;
   }
@@ -107,7 +115,7 @@ final class KernelLog {
   private final Sleeper sleeper;
   private final Duration retry;
   private final Duration poll;
-  private final Function<String, Optional<String>> leaseOf;
+  private final Function<String, List<String>> leaseOf;
 
   private volatile boolean closed;
   private Thread thread;
@@ -127,10 +135,13 @@ final class KernelLog {
       Sleeper sleeper,
       Duration retry,
       Duration poll) {
-    this(settings, stateDir, records, clock, sleeper, retry, poll, id -> Optional.empty());
+    this(settings, stateDir, records, clock, sleeper, retry, poll, id -> List.of());
   }
 
-  /** The same, naming the lease of a line's container by {@code leaseOf} (qits-3739). */
+  /**
+   * The same, naming the leases a kill in a line's container is theirs by {@code leaseOf}
+   * (qits-3739): a lease container's own lease, the builder's possible ones.
+   */
   KernelLog(
       KernelLogSettings settings,
       Path stateDir,
@@ -139,7 +150,7 @@ final class KernelLog {
       Sleeper sleeper,
       Duration retry,
       Duration poll,
-      Function<String, Optional<String>> leaseOf) {
+      Function<String, List<String>> leaseOf) {
     this.leaseOf = leaseOf;
     this.device = settings.device();
     this.uptime = settings.uptime();
@@ -404,19 +415,33 @@ final class KernelLog {
     return Optional.of(m.group(1) != null ? m.group(1) : m.group(2));
   }
 
+  /** The BuildKit step a message's cgroup names ({@code …/buildkit/<exec id>}), or empty. */
+  static Optional<String> buildkitExecId(String message) {
+    Matcher m = BUILDKIT_STEP.matcher(message);
+    return m.find() ? Optional.of(m.group(1)) : Optional.empty();
+  }
+
   /**
-   * WARN, the kernel's text, its sequence and priority, the container when it names one, and that
-   * container's lease when {@code leaseOf} knows it (qits-3739).
+   * WARN, the kernel's text, its sequence and priority, the container when it names one, the
+   * BuildKit step when its cgroup is one, and the leases {@code leaseOf} names for that container
+   * (qits-3739): {@code qits.lease.id} for one, {@code qits.lease.ids} for several.
    */
-  static NodeRecord nodeRecord(
-      Parsed p, long epochNanos, Function<String, Optional<String>> leaseOf) {
+  static NodeRecord nodeRecord(Parsed p, long epochNanos, Function<String, List<String>> leaseOf) {
     Map<String, String> attributes = new LinkedHashMap<>();
     attributes.put(ContainerEvents.RECORD_KIND, KIND);
     attributes.put("kernel.seq", Long.toString(p.seq()));
     attributes.put("kernel.priority", Integer.toString(p.priority()));
     Optional<String> container = containerId(p.message());
     container.ifPresent(id -> attributes.put("container.id", id));
-    container.flatMap(leaseOf).ifPresent(lease -> attributes.put("qits.lease.id", lease));
+    if (container.isPresent()) {
+      buildkitExecId(p.message()).ifPresent(id -> attributes.put("buildkit.exec.id", id));
+    }
+    List<String> leases = container.map(leaseOf).orElse(List.of());
+    if (leases.size() == 1) {
+      attributes.put("qits.lease.id", leases.get(0));
+    } else if (leases.size() > 1) {
+      attributes.put("qits.lease.ids", String.join(",", leases));
+    }
     return new NodeRecord(epochNanos, NodeRecord.Level.WARN, p.message(), attributes);
   }
 
