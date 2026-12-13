@@ -101,6 +101,32 @@ RUN --mount=type=secret,id=qits-client-id \
       -Dcyclonedx.skipNotDeployed=false \
  && ldd system-runner/target/qits-system-runner 2>&1 | grep -qE "statically linked|not a dynamic executable"
 
+# --- the binary's smoke (qits-3756) ----------------------------------------------------------------
+# Run here, in the stage that makes the binary, because every target reaches it: `image` (what the
+# release's image lease builds, the default target), `binary` (the archetype's `build daemon`) and
+# `sbom`. Until qits-3756 it was the retired qits-ci `release-request:` slot's, run on the exported
+# file; the probes are that slot's, word for word.
+#
+# THE VERSION PROBE: `QITS_SYSTEM_RUNNER_PRINT_VERSION=1` is the toolkit's print-version (it takes no
+# `--print-version` argument; RunnerLauncher reads the variable). The binary names the version this
+# tree carries — the one the jar beside it will pin, and the one a runner says in its Hello. Answered
+# before Quarkus starts, so stdout is exactly that one line. Run under `env -i`, so nothing of this
+# RUN's environment (the build args among it) can stand in for it.
+#
+# THE NO-ENVIRONMENT PROBE: the one line an operator who ran the image bare gets, exit 2. The suite
+# cannot see a native-image startup failure; this can.
+RUN binary=system-runner/target/qits-system-runner; \
+    expected=$(sed -n 's:^    <version>\(.*\)</version>$:\1:p' pom.xml | head -1); \
+    printed=$(env -i QITS_SYSTEM_RUNNER_PRINT_VERSION=1 "$binary"); \
+    [ -n "$expected" ] && [ "$printed" = "$expected" ] || { \
+      echo "the binary printed version '$printed', the tree carries '$expected'" >&2; \
+      exit 1; \
+    }; \
+    code=0; \
+    env -i "$binary" >/dev/null 2>&1 || code=$?; \
+    [ "$code" = 2 ] || { echo "the runner binary started with no environment exited $code, expected 2" >&2; exit 1; }; \
+    echo "qits-system-runner built: version $printed, $(sha256sum "$binary" | cut -d' ' -f1)"
+
 # --- sbom -----------------------------------------------------------------------------------------
 # The system-runner module's CycloneDX document, reached with `--opt target=sbom --output
 # type=local`. BEFORE the `image` stage on purpose: the last stage is what a plain build produces,
