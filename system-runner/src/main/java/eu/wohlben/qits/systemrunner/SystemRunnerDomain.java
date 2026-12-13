@@ -26,6 +26,8 @@ import eu.wohlben.qits.systemrunner.protocol.DockerResult;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.Estate;
 import eu.wohlben.qits.systemrunner.protocol.Exec;
+import eu.wohlben.qits.systemrunner.protocol.ExecExited;
+import eu.wohlben.qits.systemrunner.protocol.ExecReport;
 import eu.wohlben.qits.systemrunner.protocol.ExecResult;
 import eu.wohlben.qits.systemrunner.protocol.HealthCheck;
 import eu.wohlben.qits.systemrunner.protocol.HealthChecked;
@@ -714,7 +716,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             this::entryOf,
             this::holdsReleaseWork,
             mirror::artifactsFor,
-            LeaseExecs.BASE);
+            LeaseExecs.BASE,
+            this::sendExecExited);
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
@@ -1383,6 +1386,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     nodeTunnelUpdate.close();
     udpConntrack.close();
+    execs.close();
     signIns.stopAll("the runner stops");
     synchronized (timer) {
       if (tick != null) {
@@ -1869,6 +1873,19 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       session.send(result);
     } catch (RuntimeException e) {
       LOG.debugf("system-runner could not send an exec result: %s", e.getMessage());
+    }
+  }
+
+  /** An unsolicited {@code exec-exited} push when a started command finishes; dropped if offline. */
+  private void sendExecExited(String leaseId, ExecReport report) {
+    RunnerSession current = session;
+    if (current == null || !live || closing) {
+      return;
+    }
+    try {
+      current.send(new ExecExited(leaseId, report));
+    } catch (RuntimeException e) {
+      LOG.debugf("system-runner could not push exec-exited: %s", e.getMessage());
     }
   }
 

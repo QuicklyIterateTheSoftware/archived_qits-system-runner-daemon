@@ -224,7 +224,8 @@ class SystemRunnerCodecTest {
                 new ExecReport("e1", ExecState.RUNNING, null, null, null),
                 new ExecReport("e2", ExecState.EXITED, 137, true, "killed"))),
         new ExecResult(R1, DockerStatus.OK, null, "line\n", 5L, true, List.of()),
-        ExecResult.of(R1, DockerStatus.NOT_FOUND, "no exec e9 in lease " + L1));
+        ExecResult.of(R1, DockerStatus.NOT_FOUND, "no exec e9 in lease " + L1),
+        new ExecExited(L1, new ExecReport("e2", ExecState.EXITED, 0, false, null)));
   }
 
   // --- commands in a lease, a lease's memory and the preparer (qits-3601) -----------------------
@@ -1791,5 +1792,15 @@ class SystemRunnerCodecTest {
     Inventory decodedInv = (Inventory) CODEC.decode(CODEC.encode(inv));
     assertEquals(inv, decodedInv);
     assertEquals(digest, decodedInv.leases().getFirst().digest());
+  }
+
+  @Test
+  void execExitedFrameRoundTrips() {
+    ExecExited exited =
+        new ExecExited(
+            L1, new ExecReport("exec-42", ExecState.EXITED, 137, true, "oom killed"));
+    Map<String, Object> wire = CODEC.encode(exited);
+    assertEquals("exec-exited", wire.get("type"));
+    assertEquals(exited, CODEC.decode(wire));
   }
 }

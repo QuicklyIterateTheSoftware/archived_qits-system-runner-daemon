@@ -179,6 +179,7 @@ public final class SystemRunnerProtocol {
     public static final String SIGN_IN_PROGRESS = "signInProgress";
     public static final String DOCKER_RESULT = "docker-result";
     public static final String EXEC_RESULT = "exec-result";
+    public static final String EXEC_EXITED = "exec-exited";
 
     /** Every target type — what {@link SystemRunnerCodec#types()} answers. */
     public static final Set<String> ALL =
@@ -196,7 +197,8 @@ public final class SystemRunnerProtocol {
             HEALTH_CHECKED,
             SIGN_IN_PROGRESS,
             DOCKER_RESULT,
-            EXEC_RESULT);
+            EXEC_RESULT,
+            EXEC_EXITED);
 
     private Type() {}
   }

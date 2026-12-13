@@ -210,6 +210,15 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         }
         map.put(Field.EXECS, execs);
       }
+      case ExecExited m -> {
+        map.put(Field.TYPE, Type.EXEC_EXITED);
+        map.put(Field.LEASE_ID, m.leaseId());
+        map.put(Field.EXEC_ID, m.report().execId());
+        map.put(Field.STATE, m.report().state().name());
+        map.put(Field.EXIT_CODE, m.report().exitCode());
+        map.put(Field.OOM_KILLED, m.report().oomKilled());
+        map.put(Field.DETAIL, m.report().detail());
+      }
     }
     return map;
   }
@@ -261,6 +270,15 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               longValue(map, Field.OFFSET),
               WireMaps.boolVal(map, Field.MORE),
               execReports(map));
+      case Type.EXEC_EXITED ->
+          new ExecExited(
+              required(map, Field.LEASE_ID),
+              new ExecReport(
+                  required(map, Field.EXEC_ID),
+                  constant(ExecState.class, WireMaps.str(map, Field.STATE), Field.STATE),
+                  integer(map, Field.EXIT_CODE),
+                  bool(map, Field.OOM_KILLED),
+                  WireMaps.str(map, Field.DETAIL)));
       case Type.INVENTORY ->
           new Inventory(reports(map), requiredStrings(map, Field.VOLUMES), node(map));
       case Type.LOGIN_STATE ->

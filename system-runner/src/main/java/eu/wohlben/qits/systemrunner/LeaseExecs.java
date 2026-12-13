@@ -15,6 +15,7 @@ import eu.wohlben.qits.systemrunner.protocol.SecretKeys;
 import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -239,6 +241,47 @@ final class LeaseExecs {
       exit 0
       """;
 
+  /**
+   * {@code sh -c WAIT qits-exec <prefix> <execId>}: waits inside the container until the command
+   * reaches a terminal state ({@code exit}, {@code cancelled}, or its pid is gone) and prints one
+   * {@link #STATES}-format line so the runner can push {@code exec-exited} immediately instead of
+   * waiting for the next poll.
+   */
+  static final String WAIT =
+      """
+      p=$1; id=$2; d=$p$id
+      [ -d "$d" ] && [ ! -L "$d" ] || exit 0
+      i=0
+      while [ ! -f "$d/exit" ] && [ ! -f "$d/cancelled" ]; do
+        if [ -f "$d/pid" ] && [ ! -L "$d/pid" ]; then
+          read -r pid _ < "$d/pid"
+          case "$pid" in
+            ''|*[!0-9]*) break ;;
+            *) [ -d "/proc/$pid" ] || break ;;
+          esac
+        fi
+        if [ "$i" -lt 25 ]; then
+          sleep 0.2 2>/dev/null || sleep 1
+        else
+          sleep 0.5 2>/dev/null || sleep 1
+        fi
+        i=$((i + 1))
+      done
+      [ -d "$d" ] && [ ! -L "$d" ] || exit 0
+      set -- $(ls -ldn "$d")
+      u=$3
+      if [ -f "$d/exit" ] && [ ! -L "$d/exit" ]; then
+        read -r rc o1 _ < "$d/exit"
+        o0=0
+        [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
+        echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+      elif [ -f "$d/cancelled" ]; then
+        echo "$id $u CANCELLED"
+      else
+        echo "$id $u FAILED"
+      fi
+      """;
+
   /** How the commands of one lease are run: as whom, and with which stdin. */
   @FunctionalInterface
   interface StdinRunner {
@@ -253,6 +296,7 @@ final class LeaseExecs {
   private final Predicate<String> bound;
   private final Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts;
   private final StdinRunner stdinRunner;
+  private final BiConsumer<String, ExecReport> onExit;
 
   /**
    * Each command this runner started, by lease and exec id: the values of its secret variables
@@ -260,6 +304,11 @@ final class LeaseExecs {
    * started with a secret has its log withheld.
    */
   private final Map<String, List<String>> secrets = new ConcurrentHashMap<>();
+
+  /** Active wait processes keyed by {@code leaseId/execId}, stopped on lease end or shutdown. */
+  private final Map<String, Process> watchers = new ConcurrentHashMap<>();
+
+  private volatile boolean closed;
 
   /**
    * @param estate the latest estate's entry for a lease id
@@ -275,7 +324,7 @@ final class LeaseExecs {
       Function<String, Optional<LeaseEntry>> estate,
       Predicate<String> bound,
       String base) {
-    this(docker, names, containers, estate, bound, route -> Map.of(), base, LeaseExecs::forked);
+    this(docker, names, containers, estate, bound, route -> Map.of(), base, LeaseExecs::forked, null);
   }
 
   LeaseExecs(
@@ -286,7 +335,19 @@ final class LeaseExecs {
       Predicate<String> bound,
       Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
       String base) {
-    this(docker, names, containers, estate, bound, nodeArtifacts, base, LeaseExecs::forked);
+    this(docker, names, containers, estate, bound, nodeArtifacts, base, LeaseExecs::forked, null);
+  }
+
+  LeaseExecs(
+      DockerCommand docker,
+      TargetNames names,
+      LeaseContainers containers,
+      Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
+      String base,
+      BiConsumer<String, ExecReport> onExit) {
+    this(docker, names, containers, estate, bound, nodeArtifacts, base, LeaseExecs::forked, onExit);
   }
 
   LeaseExecs(
@@ -297,7 +358,7 @@ final class LeaseExecs {
       Predicate<String> bound,
       String base,
       StdinRunner stdinRunner) {
-    this(docker, names, containers, estate, bound, route -> Map.of(), base, stdinRunner);
+    this(docker, names, containers, estate, bound, route -> Map.of(), base, stdinRunner, null);
   }
 
   LeaseExecs(
@@ -309,6 +370,19 @@ final class LeaseExecs {
       Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
       String base,
       StdinRunner stdinRunner) {
+    this(docker, names, containers, estate, bound, nodeArtifacts, base, stdinRunner, null);
+  }
+
+  LeaseExecs(
+      DockerCommand docker,
+      TargetNames names,
+      LeaseContainers containers,
+      Function<String, Optional<LeaseEntry>> estate,
+      Predicate<String> bound,
+      Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
+      String base,
+      StdinRunner stdinRunner,
+      BiConsumer<String, ExecReport> onExit) {
     this.docker = docker;
     this.names = names;
     this.containers = containers;
@@ -317,6 +391,7 @@ final class LeaseExecs {
     this.bound = bound;
     this.nodeArtifacts = nodeArtifacts;
     this.stdinRunner = stdinRunner;
+    this.onExit = onExit;
   }
 
   /** The docker CLI forked with {@code stdin} fed to it: the only way a value reaches a START. */
@@ -432,6 +507,7 @@ final class LeaseExecs {
         request.execId(),
         request.leaseId(),
         request.workKey() == null ? "" : " for " + request.workKey());
+    watch(request.leaseId(), request.execId(), container);
     return new ExecResult(
         request.requestId(),
         DockerStatus.OK,
@@ -440,6 +516,72 @@ final class LeaseExecs {
         null,
         false,
         List.of(new ExecReport(request.execId(), ExecState.RUNNING, null, null, null)));
+  }
+
+  /**
+   * Watches a started command in its container off the docker pool and reports its terminal state
+   * to {@link #onExit}. Best-effort: if the runner restarts or the socket drops, the periodic
+   * {@code STATES} poll settles the command as before.
+   */
+  private void watch(String leaseId, String execId, String container) {
+    BiConsumer<String, ExecReport> listener = onExit;
+    if (listener == null || closed) {
+      return;
+    }
+    String key = leaseId + "/" + execId;
+    List<String> argv =
+        execArgv(container, false, List.of("sh", "-c", WAIT, "qits-exec", base, execId));
+    Thread.ofVirtual()
+        .name("system-runner-exec-watch-" + execId)
+        .start(
+            () -> {
+              Process process = null;
+              try {
+                if (closed) {
+                  return;
+                }
+                ProcessBuilder pb = new ProcessBuilder(argv);
+                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+                process = pb.start();
+                Process prior = watchers.put(key, process);
+                if (prior != null) {
+                  prior.destroyForcibly();
+                }
+                if (closed) {
+                  process.destroyForcibly();
+                  return;
+                }
+                String stdout;
+                try (var in = process.getInputStream()) {
+                  stdout = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+                int rc = process.waitFor();
+                if (closed || rc != 0) {
+                  return;
+                }
+                for (Line line : parseLines(stdout)) {
+                  ExecReport report = line.report();
+                  if (execId.equals(report.execId()) && report.state() != ExecState.RUNNING) {
+                    listener.accept(leaseId, report);
+                    return;
+                  }
+                }
+              } catch (IOException | InterruptedException | RuntimeException e) {
+                if (e instanceof InterruptedException) {
+                  Thread.currentThread().interrupt();
+                }
+                LOG.debugf(
+                    "system-runner exec watch for %s in lease %s ended: %s",
+                    execId, leaseId, e.getMessage());
+              } finally {
+                if (process != null) {
+                  watchers.remove(key, process);
+                  if (process.isAlive()) {
+                    process.destroyForcibly();
+                  }
+                }
+              }
+            });
   }
 
   /**
@@ -826,6 +968,23 @@ final class LeaseExecs {
    */
   void retain(Set<String> running) {
     secrets.keySet().removeIf(k -> !running.contains(k.substring(0, k.indexOf('/'))));
+    watchers
+        .entrySet()
+        .removeIf(
+            entry -> {
+              if (!running.contains(entry.getKey().substring(0, entry.getKey().indexOf('/')))) {
+                entry.getValue().destroyForcibly();
+                return true;
+              }
+              return false;
+            });
+  }
+
+  /** Stop every in-flight exec watcher; called on runner shutdown/rollover. */
+  void close() {
+    closed = true;
+    watchers.forEach((k, p) -> p.destroyForcibly());
+    watchers.clear();
   }
 
   /** How many commands' secrets are held, for a suite. */

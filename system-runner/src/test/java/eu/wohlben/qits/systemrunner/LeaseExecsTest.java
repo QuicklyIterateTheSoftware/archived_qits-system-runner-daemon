@@ -874,6 +874,48 @@ class LeaseExecsTest {
     assertTrue(r.detail().contains("estate unreadable"), r.detail());
   }
 
+  @Test
+  void watcherPushesExecExitedWhenCommandCompletes() throws Exception {
+    var pushed = new java.util.concurrent.CopyOnWriteArrayList<Map.Entry<String, ExecReport>>();
+    RunnerDocker fakeDocker =
+        new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(10));
+    TargetNames names = new TargetNames(IDENTITY, TARGET);
+    LeaseContainers containers = new LeaseContainers(IDENTITY, TARGET, fakeDocker);
+    LeaseExecs watching =
+        new LeaseExecs(
+            fakeDocker,
+            names,
+            containers,
+            id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
+            route -> Map.of(),
+            base,
+            (leaseId, report) -> pushed.add(Map.entry(leaseId, report)));
+    try {
+      ExecResult started =
+          watching.answer(
+              new Exec(
+                  UUID.randomUUID(),
+                  ExecOp.START,
+                  L1,
+                  "e-watch",
+                  List.of("sh", "-c", "exit 7"),
+                  Map.of(),
+                  work.toString(),
+                  null,
+                  "rel-me",
+                  null));
+      assertEquals(DockerStatus.OK, started.status(), started::toString);
+      awaitTrue(() -> !pushed.isEmpty());
+      assertEquals(L1, pushed.getFirst().getKey());
+      assertEquals("e-watch", pushed.getFirst().getValue().execId());
+      assertEquals(ExecState.EXITED, pushed.getFirst().getValue().state());
+      assertEquals(7, pushed.getFirst().getValue().exitCode());
+    } finally {
+      watching.close();
+    }
+  }
+
   private static void awaitTrue(BooleanSupplier condition) throws InterruptedException {
     long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
     while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
