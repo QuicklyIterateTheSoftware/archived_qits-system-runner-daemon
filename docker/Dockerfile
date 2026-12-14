@@ -182,17 +182,11 @@ ARG QITS_MAVEN_CENTRAL_URL
 # load-bearing (qits-ci-daemon's Dockerfile has the measurement): `system-runner` is packaging
 # quarkus and skips maven-deploy, and the plugin silently skips deploy-skipping modules without it.
 #
-# --- the Maven cache (qits-3025) ------------------------------------------------------------------
-# Downloads are kept between builds in a cache mount, so a build fetches only what is new. The local
-# repository is SPLIT: downloads go to `repository/cached/` (the mount, shared by every build on the
-# node) and anything this build installs goes to `repository/installed/`, which is not mounted and
-# is thrown away with the layer. So nothing a build installs can reach the shared cache.
-# Builds on one node use the mount at the same time, so the resolver takes file locks, kept inside
-# the mount so that all builds see the same lock files. Timeouts are in `.mvn/maven.config`.
-# Temporary: the shared cache goes when the node Maven mirror lands (qits-3004); qits-3027 removes it.
+# --- no Maven cache mount (qits-3027) ------------------------------------------------------------
+# Maven resolves through the URLs the runner passes as build args: the node mirror (qits-3004),
+# read-only over HTTP. There is no shared cache mount, so no build can write what another reads.
 RUN --mount=type=secret,id=qits-client-id \
     --mount=type=secret,id=qits-client-secret \
-    --mount=type=cache,id=qits-maven-cached,target=/root/.m2/repository/cached \
     export QITS_MAVEN_AUTH_USR="$(cat /run/secrets/qits-client-id 2>/dev/null || true)"; \
     export QITS_MAVEN_AUTH_PSW="$(cat /run/secrets/qits-client-secret 2>/dev/null || true)"; \
     export QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://mirror.qits.$QITS_DOMAIN/mirror/maven/central}"; \
@@ -208,11 +202,6 @@ RUN --mount=type=secret,id=qits-client-id \
     done; \
     ./mvnw -B -ntp -s .qits-maven-settings.xml -pl system-runner -am package -Dnative -DskipTests \
       -Dqits.maven.repository.url="$QITS_MAVEN_REPOSITORY_URL" \
-      -Daether.enhancedLocalRepository.split=true \
-      -Daether.enhancedLocalRepository.splitRemoteRepository=true \
-      -Daether.syncContext.named.factory=file-lock \
-      -Daether.syncContext.named.nameMapper=file-gav \
-      -Daether.syncContext.named.basedir.locksDir=/root/.m2/repository/cached/.locks \
       -Dquarkus.native.container-build=false \
       org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeBom \
       -DoutputFormat=json -DoutputName=sbom -DschemaVersion=1.6 \
