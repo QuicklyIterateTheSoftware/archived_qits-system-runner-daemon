@@ -1340,4 +1340,53 @@ class SlotPolicyTest {
     assertTrue(script.contains("--output 'type=local,dest=.sbom'"));
     assertFalse(script.contains("--secret"));
   }
+
+  private static ImageBuild pushBuild(List<String> tags, String cacheFrom, boolean inline, Map<String, String> args) {
+    return new ImageBuild(
+        "worktrees/fold", ".", "docker", "Dockerfile", null, "r.example.eu/qits/x:1", true, null,
+        args, tags, cacheFrom, inline);
+  }
+
+  @Test
+  void imageBuildWrapperPushWithoutTagsOrCacheIsUnchanged() {
+    String script = SlotPolicy.imageBuildWrapper(pushBuild(List.of(), null, false, Map.of()), Map.of());
+    assertTrue(script.contains(" --output 'type=image,name=r.example.eu/qits/x:1,push=true' --metadata-file"));
+    assertFalse(script.contains("--import-cache"));
+    assertFalse(script.contains("--export-cache"));
+  }
+
+  @Test
+  void imageBuildWrapperQuotesNameListWhenTagged() {
+    String script =
+        SlotPolicy.imageBuildWrapper(
+            pushBuild(List.of("r.example.eu/qits/x:latest"), null, false, Map.of()), Map.of());
+    assertTrue(
+        script.contains(
+            " --output 'type=image,\"name=r.example.eu/qits/x:1,r.example.eu/qits/x:latest\",push=true'"
+                + " --metadata-file"));
+  }
+
+  @Test
+  void imageBuildWrapperEmitsCacheImportAndInlineExportBeforeMetadata() {
+    String script =
+        SlotPolicy.imageBuildWrapper(
+            pushBuild(List.of(), "r.example.eu/qits/x:latest", true, Map.of()), Map.of());
+    assertTrue(
+        script.contains(
+            " --import-cache 'type=registry,ref=r.example.eu/qits/x:latest' --export-cache 'type=inline'"
+                + " --metadata-file"));
+  }
+
+  @Test
+  void explicitEmptyBuildArgSuppressesNodeArtifactInjection() {
+    String script =
+        SlotPolicy.imageBuildWrapper(
+            pushBuild(List.of(), null, false, Map.of("QITS_MAVEN_CENTRAL_URL", "")),
+            Map.of("QITS_MAVEN_CENTRAL_URL", "http://node/central"));
+    assertFalse(script.contains("http://node/central"));
+    int first = script.indexOf("build-arg:QITS_MAVEN_CENTRAL_URL=");
+    assertTrue(first >= 0);
+    assertEquals(-1, script.indexOf("build-arg:QITS_MAVEN_CENTRAL_URL=", first + 1));
+    assertTrue(script.contains("'build-arg:QITS_MAVEN_CENTRAL_URL='"));
+  }
 }

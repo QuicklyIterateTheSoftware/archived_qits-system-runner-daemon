@@ -1,7 +1,9 @@
 package eu.wohlben.qits.systemrunner.protocol;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -28,6 +30,11 @@ import java.util.regex.Pattern;
  * @param outputDir optional relative directory under {@code worktree} for {@code --output
  *     type=local,dest=...} (e.g. {@code .sbom} or {@code out}), or null
  * @param buildArgs optional validated build arguments passed via {@code --opt build-arg:K=V}
+ * @param tags optional further full image references pushed by the same build as {@code image}
+ *     (qits-3883); each validated like {@code image}, and non-empty requires {@code push}
+ * @param cacheFrom optional image reference imported as a registry layer cache; an unresolvable
+ *     reference is a BuildKit warning, not a failure (qits-3883)
+ * @param cacheInline whether to export the layer cache inline into the pushed image (qits-3883)
  */
 public record ImageBuild(
     String worktree,
@@ -38,7 +45,36 @@ public record ImageBuild(
     String image,
     boolean push,
     String outputDir,
-    Map<String, String> buildArgs) {
+    Map<String, String> buildArgs,
+    List<String> tags,
+    String cacheFrom,
+    boolean cacheInline) {
+
+  /** The pre-qits-3883 shape: no extra tags, no cache import, no inline cache export. */
+  public ImageBuild(
+      String worktree,
+      String context,
+      String dockerfileDir,
+      String dockerfile,
+      String target,
+      String image,
+      boolean push,
+      String outputDir,
+      Map<String, String> buildArgs) {
+    this(
+        worktree,
+        context,
+        dockerfileDir,
+        dockerfile,
+        target,
+        image,
+        push,
+        outputDir,
+        buildArgs,
+        List.of(),
+        null,
+        false);
+  }
 
   private static final Pattern SAFE_PATH = Pattern.compile("[A-Za-z0-9._/@+-]+");
   private static final Pattern SAFE_FILE = Pattern.compile("[A-Za-z0-9._+-]+");
@@ -59,6 +95,23 @@ public record ImageBuild(
     }
     if (push && outputDir != null) {
       throw new IllegalArgumentException("imageBuild cannot both push and export outputDir");
+    }
+    cacheFrom = normalizePattern("cacheFrom", cacheFrom, SAFE_IMAGE);
+    if (tags == null || tags.isEmpty()) {
+      tags = List.of();
+    } else {
+      List<String> checked = new ArrayList<>();
+      for (String t : tags) {
+        String v = normalizePattern("tags", t, SAFE_IMAGE);
+        if (v == null) {
+          throw new IllegalArgumentException("imageBuild.tags entries must not be blank");
+        }
+        checked.add(v);
+      }
+      tags = Collections.unmodifiableList(checked);
+      if (!push) {
+        throw new IllegalArgumentException("imageBuild.tags require push to be true");
+      }
     }
     if (buildArgs == null || buildArgs.isEmpty()) {
       buildArgs = Map.of();

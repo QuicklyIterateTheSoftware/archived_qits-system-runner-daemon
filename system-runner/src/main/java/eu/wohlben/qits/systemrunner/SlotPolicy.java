@@ -908,6 +908,12 @@ enum SlotPolicy {
    * SystemRunnerProtocol#IMAGE_BUILD_REGISTRY_AUTH}, is written to a private temporary {@code
    * DOCKER_CONFIG/config.json} for BuildKit's client auth session alone, and is unset before {@code
    * buildctl} starts — never passed as a {@code --secret} into any Dockerfile {@code RUN} step.
+   *
+   * <p>qits-3883: {@link ImageBuild#tags()} are pushed by the same build as extra names of the one
+   * image ({@code type=image,"name=a,b",push=true}); {@link ImageBuild#cacheFrom()} adds a registry
+   * {@code --import-cache} (an unresolvable ref is a BuildKit warning, never a failure) and {@link
+   * ImageBuild#cacheInline()} an inline {@code --export-cache}. An explicit build arg, even an
+   * empty one, suppresses the node-mirror value for the same key.
    */
   static String imageBuildWrapper(ImageBuild b, Map<String, String> nodeArtifacts) {
     String workdir =
@@ -973,10 +979,23 @@ enum SlotPolicy {
           .append(shellQuote("build-arg:" + arg.getKey() + "=" + arg.getValue()));
     }
     if (b.push()) {
-      s.append(" --output ")
-          .append(shellQuote("type=image,name=" + b.image() + ",push=true"));
+      String names = b.image();
+      if (b.tags().isEmpty()) {
+        s.append(" --output ").append(shellQuote("type=image,name=" + names + ",push=true"));
+      } else {
+        // buildctl parses --output as CSV: a comma-separated name list must be one quoted field.
+        names = names + "," + String.join(",", b.tags());
+        s.append(" --output ")
+            .append(shellQuote("type=image,\"name=" + names + "\",push=true"));
+      }
     } else if (b.outputDir() != null) {
       s.append(" --output ").append(shellQuote("type=local,dest=" + b.outputDir()));
+    }
+    if (b.cacheFrom() != null) {
+      s.append(" --import-cache ").append(shellQuote("type=registry,ref=" + b.cacheFrom()));
+    }
+    if (b.cacheInline()) {
+      s.append(" --export-cache ").append(shellQuote("type=inline"));
     }
     s.append(" --metadata-file \"$_meta\"\n");
     s.append("if [ -s \"$_meta\" ]; then\n");

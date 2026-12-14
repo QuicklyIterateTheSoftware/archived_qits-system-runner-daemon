@@ -396,6 +396,13 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     if (!b.buildArgs().isEmpty()) {
       m.put(Field.BUILD_ARGS, new LinkedHashMap<>(b.buildArgs()));
     }
+    if (!b.tags().isEmpty()) {
+      m.put(Field.TAGS, new java.util.ArrayList<>(b.tags()));
+    }
+    putPresent(m, Field.CACHE_FROM, b.cacheFrom());
+    if (b.cacheInline()) {
+      m.put(Field.CACHE_INLINE, true);
+    }
     return m;
   }
 
@@ -413,7 +420,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         WireMaps.str(b, Field.IMAGE),
         WireMaps.boolVal(b, Field.PUSH),
         WireMaps.str(b, Field.OUTPUT_DIR),
-        WireMaps.stringMap(b, Field.BUILD_ARGS));
+        WireMaps.stringMap(b, Field.BUILD_ARGS),
+        b.get(Field.TAGS) == null ? List.of() : WireMaps.stringList(b, Field.TAGS),
+        WireMaps.str(b, Field.CACHE_FROM),
+        WireMaps.boolVal(b, Field.CACHE_INLINE));
   }
 
   /**

@@ -237,6 +237,9 @@ public final class SystemRunnerProtocol {
     public static final String PUSH = "push";
     public static final String OUTPUT_DIR = "outputDir";
     public static final String BUILD_ARGS = "buildArgs";
+    public static final String TAGS = "tags";
+    public static final String CACHE_FROM = "cacheFrom";
+    public static final String CACHE_INLINE = "cacheInline";
     // adopt
     public static final String CONTAINER = "container";
     public static final String VOLUME = "volume";

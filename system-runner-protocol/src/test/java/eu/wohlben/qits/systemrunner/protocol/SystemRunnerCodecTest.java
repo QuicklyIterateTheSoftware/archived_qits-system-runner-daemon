@@ -1803,4 +1803,61 @@ class SystemRunnerCodecTest {
     assertEquals("exec-exited", wire.get("type"));
     assertEquals(exited, CODEC.decode(wire));
   }
+
+  private static ImageBuild tagged(boolean push, List<String> tags, String cacheFrom) {
+    return new ImageBuild(
+        null, null, null, null, null, "r.example.eu/qits/x:1", push, null, Map.of(), tags, cacheFrom, false);
+  }
+
+  @Test
+  void imageBuildTagsAndCacheRoundTripAndOldSenderDecodes() {
+    ImageBuild build =
+        new ImageBuild(
+            "worktrees/fold", ".", "docker", "Dockerfile", null, "r.example.eu/qits/x:1", true,
+            null, Map.of(), List.of("r.example.eu/qits/x:latest"), "r.example.eu/qits/x:latest", true);
+    LeaseEntry entry =
+        new LeaseEntry(
+            "l", SlotType.IMAGE_BUILD, DesiredState.RUNNING,
+            new LeaseSpec("r.example.eu/b:1", Map.of(), "build", Limits.NONE),
+            "h", "k", null, 0, null, null, null, build);
+    Estate estate = new Estate(List.of(entry), List.of(), List.of(), List.of("k"));
+    Estate decoded = (Estate) CODEC.decode(CODEC.encode(estate));
+    assertEquals(estate, decoded);
+    assertEquals(List.of("r.example.eu/qits/x:latest"), decoded.leases().get(0).imageBuild().tags());
+    assertTrue(decoded.leases().get(0).imageBuild().cacheInline());
+
+    ImageBuild plain = new ImageBuild(null, null, null, null, null, null, false, null, Map.of());
+    Estate plainEstate =
+        new Estate(
+            List.of(
+                new LeaseEntry(
+                    "l", SlotType.IMAGE_BUILD, DesiredState.RUNNING,
+                    new LeaseSpec("r.example.eu/b:1", Map.of(), "build", Limits.NONE),
+                    "h", "k", null, 0, null, null, null, plain)),
+            List.of(), List.of(), List.of("k"));
+    Map<String, Object> wire = CODEC.encode(plainEstate);
+    String text = wire.toString();
+    assertFalse(text.contains("tags"));
+    assertFalse(text.contains("cacheFrom"));
+    assertFalse(text.contains("cacheInline"));
+    ImageBuild back = ((Estate) CODEC.decode(wire)).leases().get(0).imageBuild();
+    assertEquals(List.of(), back.tags());
+    assertNull(back.cacheFrom());
+    assertFalse(back.cacheInline());
+  }
+
+  @Test
+  void imageBuildTagAndCacheValidation() {
+    assertThrows(IllegalArgumentException.class, () -> tagged(false, List.of("r.example.eu/x:2"), null));
+    assertThrows(IllegalArgumentException.class, () -> tagged(true, List.of("bad tag"), null));
+    assertThrows(IllegalArgumentException.class, () -> tagged(true, List.of("a:1,b:2"), null));
+    assertThrows(IllegalArgumentException.class, () -> tagged(true, List.of(" "), null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> tagged(true, java.util.Collections.singletonList(null), null));
+    assertThrows(IllegalArgumentException.class, () -> tagged(true, List.of(), "bad ref"));
+    assertEquals(List.of(), tagged(true, null, "  ").tags());
+    assertNull(tagged(true, null, " ").cacheFrom());
+    assertEquals("r.example.eu/x:c", tagged(true, List.of(), " r.example.eu/x:c ").cacheFrom());
+  }
 }
