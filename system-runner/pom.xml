@@ -18,7 +18,7 @@
          under its slot type's fixed policy (SlotPolicy). A Quarkus command-mode app with NO web
          stack — it dials out and never listens — compiled to a fully static musl GraalVM native
          image, exactly as qits-projects-desk-runner-daemon's binary is (see
-         ../docker/Dockerfile.musl-builder).
+         the toolchain stage of ../docker/Dockerfile).
 
          ALMOST EVERYTHING IS qits-runner-toolkit's: register-once, the bearer, the control socket,
          the slot ledger, self-update, decommission, health, housekeeping and the runner's own log

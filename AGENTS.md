@@ -22,9 +22,9 @@ runner still runs.
 **A clone of this repo alone builds and tests green** — given the platform's maven repository.
 No docker, no prior `mvn install` elsewhere, no credentials. `./mvnw verify` is the gate.
 
-**It compiles to a fully static musl GraalVM native image** (`docker/Dockerfile.musl-builder`, a
-copy). No Jackson, no REST client, no docker SDK; every docker call goes through the toolkit's
-process seam (`RunnerDocker`, `qits-containers-driver`), under a deadline. **Every docker argv is a
+**It compiles to a fully static musl GraalVM native image** (the `toolchain` stage of
+`docker/Dockerfile`). No Jackson, no REST client, no docker SDK; every docker call goes through the
+toolkit's process seam (`RunnerDocker`, `qits-containers-driver`), under a deadline. **Every docker argv is a
 `qits-containers-driver` builder** (`DockerArgv`, `SwarmArgv`, `HostRunArgv`, `ExecArgv`;
 qits-2289): the binary is only ever a builder's first argument, never the head of a hand-built
 list. A spelling the library lacks is added there and released, never spelled here. The one fork

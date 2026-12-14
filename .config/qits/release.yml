@@ -7,7 +7,21 @@ artifacts:
   #
   # The document is the system-runner module's CycloneDX, from the same build as the image: the
   # reactor resolve that produced the binary inside it.
-  - { type: docker, name: qits/qits-system-runner, sbom: out/sbom.json }
+  #
+  # `build:` (qits-3883) is how qits-release builds it, one IMAGE_BUILD lease: docker/Dockerfile's
+  # `image` stage pushed, then its `sbom` stage exported into out/ (the directory of `sbom:`; the
+  # stage holds /sbom.json, so the file lands at out/sbom.json) and submitted as the image's SBOM.
+  # No BUILDER_IMAGE is passed, so the build stage runs on the file's own `toolchain` stage. 6000 MB
+  # and 90 minutes: a GraalVM native-image compile, plus the toolchain stage on a cold cache.
+  - type: docker
+    name: qits/qits-system-runner
+    sbom: out/sbom.json
+    build:
+      dockerfile: docker/Dockerfile
+      target: image
+      sbom-target: sbom
+      memory-mb: 6000
+      timeout-seconds: 5400
   # THE PIN AND THE PROTOCOL, IN ONE JAR — qits-projects-desk-runner-daemon's arrangement, for the
   # same reason. `system-runner-protocol` is the wire contract qits-system and the runner both speak,
   # and it carries `SystemRunnerBinary.VERSION`, filtered from `${project.version}` at build time, so

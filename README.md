@@ -1081,8 +1081,8 @@ first, then pin qits-system to its protocol.
   `LoginProbe`, `BuildPlane`, `BuildkitSettings`, `NodeMirrorPlane`, `TargetHealthChecks`,
   `ContainerEvents`, `KernelLog`, on
   `qits-runner-toolkit`.
-- `docker/` — the native musl compile and the image (`Dockerfile`), and the toolchain
-  (`Dockerfile.musl-builder`, a copy of qits-workspaces-runner-daemon's).
+- `docker/` — `Dockerfile`: the musl toolchain (its `tarballs` and `toolchain` stages, qits-3883),
+  the native musl compile and the image.
 - `pacts/` — the toolkit's REST calls as this daemon's consumer pacts.
 - `.config/qits/release.yml` — the gate (the suite, the native binary's smoke) and the release (the
   image, then the jar).
