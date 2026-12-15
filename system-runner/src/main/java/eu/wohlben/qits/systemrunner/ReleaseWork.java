@@ -48,8 +48,9 @@ import org.jboss.logging.Logger;
  * directory as its lock (before qits-3510's checkout) is not stopped by it. A purge removes this
  * volume with the work volume, before the directory.
  *
- * <p>Only while the estate has a preparer: without one a work volume is a plain volume, as before.
- * A plain one made earlier stays plain and is not seen by the preparer.
+ * <p>Only while the estate has a preparer, or on a node where one ran before ({@link #binds}):
+ * on a node that never ran one a work volume is a plain volume, as before. A plain one made earlier
+ * stays plain and is not seen by the preparer.
  *
  * <p><b>A request's directory is there only once it is {@link #made}</b>: its bound volume was made
  * here, or found bound. A preparer command for a request whose directory is not made yet is
@@ -106,6 +107,9 @@ final class ReleaseWork {
   private final Supplier<Optional<String>> ownImage;
   private volatile boolean active;
 
+  /** Whether a preparer ran on this node: its release work volume was seen here (qits-3956). */
+  private volatile boolean ran;
+
   /** The work keys whose directory is made: their bound volume was made here, or found bound. */
   private final Set<String> madeKeys = ConcurrentHashMap.newKeySet();
 
@@ -143,6 +147,27 @@ final class ReleaseWork {
   /** The release work volume, labelled with the runner's ownership label; idempotent. */
   ContainersDriver.OpResult ensureRoot(ContainersDriver driver, Duration deadline) {
     return volumes.ensureNode(driver, volume(), deadline);
+  }
+
+  /**
+   * Whether a request's work volume is made bound: while the estate has a preparer, and also on a
+   * node where one ran before, whose release work volume is there (qits-3956). A preparer is
+   * replaced with a newer image now and then, and a volume made in that gap stayed plain for good:
+   * the preparer never saw it, and refused every command of that request (qsyss-rr-47, qaged-rr-24
+   * and qword-rr-18 on 2026-12-15 from 18:53Z). Only a node that never ran a preparer makes plain
+   * volumes, as before; so does one whose docker cannot say whether the release work volume is
+   * there, which is asked again next time.
+   */
+  boolean binds() {
+    if (active || ran) {
+      return true;
+    }
+    try {
+      ran = TargetVolumes.exists(docker, volume());
+      return ran;
+    } catch (RuntimeException unknown) {
+      return false;
+    }
   }
 
   /** Whether the directory of {@code workKey} is made, so a preparer command may enter it. */

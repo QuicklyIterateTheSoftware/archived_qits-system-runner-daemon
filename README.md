@@ -473,7 +473,10 @@ lease per step.
   works in the request's container only at that same path. The second mount is not in the mounts
   hash, so no running lease is recreated for it; a lease made by an older runner lacks it until
   its next create. The kernel shows the request its own directory alone. A purge removes
-  the volume, then the directory with a third helper. Without a preparer, work volumes are plain as
+  the volume, then the directory with a third helper. On a node where a preparer ran before (its release
+  work volume is there) a request volume is bound too while the preparer is replaced (qits-3956): a
+  volume made in that gap once stayed plain, and the preparer refused every command of its request
+  for good. On a node that never ran a preparer, work volumes are plain as
   before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
