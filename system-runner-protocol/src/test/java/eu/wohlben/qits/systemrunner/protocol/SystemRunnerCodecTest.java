@@ -157,6 +157,16 @@ class SystemRunnerCodecTest {
             List.of(),
             new NodeMemory(null, null, null, null, null, null, null, null, null, 0.0)),
         new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(
+                292L, 297L, null, 64L << 30, 8L << 30, 1, 16L << 30, 0L, 0L, 0.5, 24, 3.4)),
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(
+                null, null, null, null, null, null, null, null, null, null, 4, null)),
+        new Inventory(
             List.of(
                 new LeaseReport(
                     L1,
@@ -1359,6 +1369,22 @@ class SystemRunnerCodecTest {
             List.of(),
             List.of(),
             new NodeMemory(null, null, null, null, null, null, null, null, null, 0.0)));
+    // qits-3958: the CPU count and load are spelled last, after memoryPressureFullAvg300.
+    assertJson(
+        "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
+            + "\"node\":{\"memoryPressureFullAvg300\":0.0,\"cpuCount\":24,\"cpuLoad1\":3.5}}",
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(null, null, null, null, null, null, null, null, null, 0.0, 24, 3.5)));
+    // A load of 0.0 is a reading, so it is spelled too.
+    assertJson(
+        "{\"type\":\"inventory\",\"leases\":[],\"volumes\":[],"
+            + "\"node\":{\"cpuCount\":8,\"cpuLoad1\":0.0}}",
+        new Inventory(
+            List.of(),
+            List.of(),
+            new NodeMemory(null, null, null, null, null, null, null, null, null, null, 8, 0.0)));
   }
 
   @Test
@@ -1667,6 +1693,21 @@ class SystemRunnerCodecTest {
     assertEquals(
         7.0,
         ((Inventory) CODEC.decode(old)).node().memoryPressureFullAvg300());
+
+    // qits-3958: a frame without cpuCount and cpuLoad1 decodes both as null, and one with them
+    // decodes each like any other node field, either box for the load's number.
+    old.put("node", Map.of("memoryPressureFullAvg300", 0.5));
+    NodeMemory before = ((Inventory) CODEC.decode(old)).node();
+    assertNull(before.cpuCount());
+    assertNull(before.cpuLoad1());
+    old.put("node", Map.of("cpuCount", 24, "cpuLoad1", 3.5));
+    assertEquals(
+        new NodeMemory(null, null, null, null, null, null, null, null, null, null, 24, 3.5),
+        ((Inventory) CODEC.decode(old)).node());
+    old.put("node", Map.of("cpuCount", 24L, "cpuLoad1", 3));
+    assertEquals(
+        new NodeMemory(null, null, null, null, null, null, null, null, null, null, 24, 3.0),
+        ((Inventory) CODEC.decode(old)).node());
   }
 
   @Test

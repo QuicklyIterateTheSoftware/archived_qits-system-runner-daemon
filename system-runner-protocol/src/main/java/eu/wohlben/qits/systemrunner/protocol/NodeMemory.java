@@ -44,6 +44,13 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     which every task on the node was stalled on memory at once, 0–100. Null when PSI is not
  *     compiled into the kernel (the file does not exist), the {@code full} line is missing, or the
  *     value is otherwise unreadable. Appended last, additive on the wire like the rest.
+ * @param cpuCount the node's online CPUs ({@code /sys/devices/system/cpu/online}, qits-3958), else
+ *     what the JVM sees; null when neither answers. Release admission counts CPU by it. Appended
+ *     last, additive on the wire like the rest.
+ * @param cpuLoad1 the host's 1-minute load average ({@code /proc/loadavg}'s first field, not
+ *     namespaced, qits-3958), rounded to one decimal; it moves only by 0.5 or more, so a node's
+ *     load does not cost a frame every look. Null when unreadable. Appended last, additive on the
+ *     wire like the rest.
  */
 public record NodeMemory(
     Long nodeOomKills,
@@ -55,7 +62,36 @@ public record NodeMemory(
     Long memoryAvailableBytes,
     Long swapTotalBytes,
     Long swapFreeBytes,
-    Double memoryPressureFullAvg300) {
+    Double memoryPressureFullAvg300,
+    Integer cpuCount,
+    Double cpuLoad1) {
+
+  /** The facts of a runner older than qits-3958: no CPU count or load. */
+  public NodeMemory(
+      Long nodeOomKills,
+      Long kernelOomKills,
+      Long memoryMaxBytes,
+      Long memoryTotalBytes,
+      Long builderMemoryBytes,
+      Integer builderConcurrentBuilds,
+      Long memoryAvailableBytes,
+      Long swapTotalBytes,
+      Long swapFreeBytes,
+      Double memoryPressureFullAvg300) {
+    this(
+        nodeOomKills,
+        kernelOomKills,
+        memoryMaxBytes,
+        memoryTotalBytes,
+        builderMemoryBytes,
+        builderConcurrentBuilds,
+        memoryAvailableBytes,
+        swapTotalBytes,
+        swapFreeBytes,
+        memoryPressureFullAvg300,
+        null,
+        null);
+  }
 
   /** The facts of a runner older than qits-2844: no available memory, swap or pressure figures. */
   public NodeMemory(

@@ -144,6 +144,52 @@ final class CgroupMemory {
     return null;
   }
 
+  /**
+   * How many CPUs a {@code /sys/devices/system/cpu/online}-shaped file names (qits-3958): a list
+   * of ids and ranges, {@code 0-23} is 24 and {@code 0-3,8-11} is 8. Null when unreadable or
+   * malformed.
+   */
+  static Integer onlineCpus(Path online) {
+    String text = read(online);
+    return text == null ? null : onlineCpus(text);
+  }
+
+  /** {@link #onlineCpus(Path)} of the file's text. */
+  static Integer onlineCpus(String text) {
+    String list = text.strip();
+    if (list.isEmpty()) {
+      return null;
+    }
+    int count = 0;
+    for (String part : list.split(",")) {
+      String[] range = part.strip().split("-", -1);
+      if (range.length > 2) {
+        return null;
+      }
+      Long from = parse(range[0]);
+      Long to = range.length == 2 ? parse(range[1]) : from;
+      if (from == null || to == null || from < 0 || to < from) {
+        return null;
+      }
+      count += (int) (to - from + 1);
+    }
+    return count;
+  }
+
+  /**
+   * The first field of a {@code /proc/loadavg}-shaped file (qits-3958): the 1-minute load
+   * average. Null when unreadable or malformed.
+   */
+  static Double load1(Path loadavg) {
+    String text = read(loadavg);
+    if (text == null) {
+      return null;
+    }
+    String[] fields = text.strip().split("\\s+");
+    Double load = parseDouble(fields[0]);
+    return load == null || load < 0 || load.isNaN() || load.isInfinite() ? null : load;
+  }
+
   /** The value of the {@code <key> <n>} line, or null when there is none. */
   static Long counter(String text, String key) {
     for (String line : text.split("\n")) {

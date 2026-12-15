@@ -519,7 +519,10 @@ class MemorySamplerTest {
     assertEquals(CgroupSettings.DEFAULTS, CgroupSettings.parse(identity, k -> " "));
     assertEquals(Path.of("/qits/host-cgroup"), CgroupSettings.DEFAULTS.hostCgroup());
     assertEquals(
-        new CgroupSettings(Path.of("/elsewhere"), Path.of("/tmp/vmstat")),
+        new CgroupSettings(
+            Path.of("/elsewhere"),
+            Path.of("/tmp/vmstat"),
+            Path.of("/sys/devices/system/cpu/online")),
         CgroupSettings.parse(
             identity,
             k ->
@@ -538,6 +541,77 @@ class MemorySamplerTest {
     assertEquals(
         Path.of("/tmp/pressure/memory"),
         new CgroupSettings(Path.of("/elsewhere"), Path.of("/tmp/vmstat")).pressureMemory());
+    // qits-3958: loadavg is vmstat's sibling too; the CPU list has a fixed path of its own.
+    assertEquals(Path.of("/proc/loadavg"), CgroupSettings.DEFAULTS.loadavg());
+    assertEquals(
+        Path.of("/tmp/loadavg"),
+        new CgroupSettings(Path.of("/elsewhere"), Path.of("/tmp/vmstat")).loadavg());
+    assertEquals(
+        Path.of("/sys/devices/system/cpu/online"), CgroupSettings.DEFAULTS.cpuOnline());
+  }
+
+  // ---- CPU count and load (qits-3958) -------------------------------------------------------------
+
+  @Test
+  void theOnlineListIsCountedRangeByRange() {
+    assertEquals(24, CgroupMemory.onlineCpus("0-23\n"));
+    assertEquals(8, CgroupMemory.onlineCpus("0-3,8-11\n"));
+    assertEquals(1, CgroupMemory.onlineCpus("0\n"));
+    assertEquals(5, CgroupMemory.onlineCpus("0,2,4-6"));
+    assertNull(CgroupMemory.onlineCpus(""));
+    assertNull(CgroupMemory.onlineCpus("garbage"));
+    assertNull(CgroupMemory.onlineCpus("3-1"));
+    assertNull(CgroupMemory.onlineCpus("0-1-2"));
+    assertNull(CgroupMemory.onlineCpus(tmp.resolve("no-online")), "unreadable is null");
+  }
+
+  @Test
+  void theCpuCountFallsBackToTheJvmsAndIsNullWhenNeitherAnswers() throws IOException {
+    Path online = Files.writeString(tmp.resolve("online"), "0-3,8-11\n");
+    assertEquals(8, MemorySampler.cpuCount(online, () -> 2));
+    assertEquals(2, MemorySampler.cpuCount(tmp.resolve("no-online"), () -> 2));
+    assertNull(MemorySampler.cpuCount(tmp.resolve("no-online"), () -> 0));
+    assertNull(MemorySampler.cpuCount(null, () -> 2), "settings that read no CPU count");
+  }
+
+  @Test
+  void theLoadIsLoadavgsFirstField() throws IOException {
+    Path loadavg = Files.writeString(tmp.resolve("loadavg"), "3.47 2.10 1.05 2/1234 56789\n");
+    assertEquals(3.47, CgroupMemory.load1(loadavg));
+    assertNull(CgroupMemory.load1(tmp.resolve("no-loadavg")), "unreadable is null");
+    assertNull(CgroupMemory.load1(Files.writeString(tmp.resolve("bad"), "x 1 2\n")));
+    assertNull(CgroupMemory.load1(Files.writeString(tmp.resolve("empty"), "")));
+  }
+
+  @Test
+  void theReportedLoadIsRoundedAndMovesOnlyByHalfALoadOrMore() {
+    assertEquals(3.5, MemorySampler.coarseLoad(null, 3.47), "the first is rounded to one decimal");
+    assertEquals(3.5, MemorySampler.coarseLoad(3.5, 3.9), "0.4 up is no move");
+    assertEquals(3.5, MemorySampler.coarseLoad(3.5, 3.01), "0.49 down is no move");
+    assertEquals(4.0, MemorySampler.coarseLoad(3.5, 4.0), "0.5 up moves");
+    assertEquals(2.9, MemorySampler.coarseLoad(3.5, 2.94), "so does 0.56 down");
+    assertNull(MemorySampler.coarseLoad(3.5, null), "nothing read is no load");
+  }
+
+  @Test
+  void theNodeReportsItsCpusAndACoarseLoad() throws IOException {
+    Path online = Files.writeString(tmp.resolve("online"), "0-23\n");
+    Path loadavg = Files.writeString(tmp.resolve("loadavg"), "1.23 0.50 0.25 1/100 42\n");
+    MemorySampler sampler =
+        new MemorySampler(
+            new CgroupSettings(tmp.resolve("not-bound"), tmp.resolve("no-vmstat"), online));
+    sampler.sample(List.of());
+    assertEquals(
+        new NodeMemory(null, null, null, null, null, null, null, null, null, null, 24, 1.2),
+        sampler.node());
+
+    Files.writeString(loadavg, "1.60 0.50 0.25 1/100 42\n");
+    sampler.sample(List.of());
+    assertEquals(1.2, sampler.node().cpuLoad1(), "0.4 more is not worth a frame");
+
+    Files.writeString(loadavg, "1.74 0.50 0.25 1/100 42\n");
+    sampler.sample(List.of());
+    assertEquals(1.7, sampler.node().cpuLoad1());
   }
 
   // ---- helpers -----------------------------------------------------------------------------------
