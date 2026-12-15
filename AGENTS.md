@@ -128,6 +128,13 @@ change to that table, reviewed as one, with the test cell beside it.
   tested for real (`LeaseExecsTest`), and by hand on busybox and bash: busybox needs `setsid`, its
   `set -m` does nothing without a terminal. Never add an option that puts a value on a command
   line.
+- **Release isolation** (qits-3510, capability `releaseIsolation`): a RELEASE request spec's
+  `mountPolicy: GIT_READ_ONLY` mounts `<release work>/<work key>/git` read-only over the work
+  volume at `/workspace/git` and `/work/<work key>/git`, through a second bound volume
+  (`ReleaseWork.ensureGit`); refused on the preparer and every other type. An exec's `secretFiles`
+  turns each secret variable into a 0400 file in `/dev/shm/qits-exec.<execId>/` and `<KEY>_FILE`,
+  exit 73 when `/dev/shm` is no tmpfs. Both are closed: an unknown policy or a non-boolean flag is
+  a malformed frame, never ignored.
 - **An image build that names a repository builds from git** (qits-3952, `SlotPolicy.IMAGE_BUILD_GIT`):
   no work volume. Its wrapper fetches the one commit `QITS_IMAGE_BUILD_GIT_SHA` of
   `QITS_IMAGE_BUILD_GIT_URL` with `QITS_IMAGE_BUILD_GIT_TOKEN` into the container's `/tmp`, drops

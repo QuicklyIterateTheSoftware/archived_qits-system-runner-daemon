@@ -47,6 +47,16 @@ import org.jboss.logging.Logger;
  * lives on under the container's init. The values live in the command's own process environment,
  * and in this class's memory only to redact them from its log.
  *
+ * <p><b>Secrets as files</b> (qits-3510). A START whose frame says {@link Exec#secretFiles()} sends
+ * every variable {@link SecretKeys} names secret as an {@code @s} line instead: START writes it to
+ * {@code /dev/shm/qits-exec.<execId>/<KEY>} (directory 0700, file 0400), unsets {@code KEY} (a
+ * value the container itself carries included) and exports {@code <KEY>_FILE} naming the file. The
+ * value then reaches no process's environment, START's own included: it arrives on stdin and lives
+ * only in the shell's unexported variables while it is written, by the shell's builtin {@code
+ * printf}. Refused with exit 73 when {@code /dev/shm} is not a tmpfs, so a secret never reaches a
+ * disk. {@link #INNER} removes the directory when the command ends, and {@link #CANCEL} when it is
+ * cancelled. Without the flag every variable is exported as before.
+ *
  * <p><b>Who a command runs as.</b> As the container's user, in {@code /work/<work key>} (or {@code
  * /tmp} in the preparer for no request), unless the frame names a workdir. A request's lease sees
  * its directory there as in the preparer, and at {@code /workspace} too; one whose key is not
@@ -80,6 +90,15 @@ final class LeaseExecs {
   /** Where each command's files live in the container: {@code <this><execId>/}, in {@code /tmp}. */
   static final String BASE = "/tmp/qits-exec.";
 
+  /**
+   * Where a command's secret files live in the container (qits-3510): {@code <this><execId>/}, in
+   * the container's own tmpfs {@code /dev/shm}.
+   */
+  static final String SHM = "/dev/shm/qits-exec.";
+
+  /** START's exit code when a secret file would not land in a tmpfs (qits-3510). */
+  static final int NO_TMPFS = 73;
+
   /** A log page's cap, in bytes. */
   static final int PAGE_BYTES = 256 * 1024;
 
@@ -102,14 +121,15 @@ final class LeaseExecs {
   static final String REDACTED = DockerOperations.REDACTED;
 
   /**
-   * The inner shell: {@code sh -c INNER qits-exec-run <dir> <workdir> <command…>}. Its command line
-   * carries no environment value. It runs the command in {@code workdir}, stdout and stderr to the
-   * log, then writes {@code <exit code> <oom kills>} to {@code exit} through a rename, so a reader
-   * never sees half a record.
+   * The inner shell: {@code sh -c INNER qits-exec-run <dir> <workdir> <secrets dir> <command…>}.
+   * Its command line carries no environment value. It runs the command in {@code workdir}, stdout
+   * and stderr to the log, removes the command's secret files ({@code secrets dir}, empty when it
+   * has none; qits-3510), then writes {@code <exit code> <oom kills>} to {@code exit} through a
+   * rename, so a reader never sees half a record.
    */
   static final String INNER =
       """
-      d=$1; wd=$2; shift 2
+      d=$1; wd=$2; s=$3; shift 3
       umask 022
       oom() {
         v=0
@@ -125,36 +145,67 @@ final class LeaseExecs {
         echo "qits: cannot enter $wd" >>"$d/log"
         rc=126
       fi
+      [ -z "$s" ] || rm -rf -- "$s"
       printf '%s %s\\n' "$rc" "$(oom)" > "$d/exit.tmp" && chmod 0644 "$d/exit.tmp" \\
         && mv "$d/exit.tmp" "$d/exit"
       """;
 
   /**
-   * {@code sh -c START qits-exec <inner> <dir>}, with all else on stdin (see {@link #stdinOf}): the
-   * workdir, the command and its environment. No byte of them is on a command line, so neither a
+   * {@code sh -c START qits-exec <inner> <dir> <secrets dir>}, with all else on stdin (see {@link
+   * #stdinOf}): the workdir, the command and its environment. No byte of them is on a command line, so neither a
    * secret nor the runner's locale can touch them. Export the environment, make the command's
    * directory (0711; its log 0600, the state files 0644, so the container's user reads the states
    * of every command and only its own user the log), note the OOM kill count, and start {@link #INNER} in the background as its
    * own process group: {@code setsid} where the image has it, else the shell's job control ({@code
    * set -m}), which busybox refuses without a terminal. Exit 71 when the id is taken, 72 when a
-   * value is not base64.
+   * value is not base64. An {@code @s KEY=<value>} line (qits-3510) is a secret written to a file
+   * in {@code secrets dir} instead of exported: the first one makes that directory (0700), once the
+   * filesystem holding it is found to be a tmpfs by the longest mount point in {@code
+   * /proc/mounts} above it — else exit 73, before any value is written. Each file is 0400; {@code
+   * KEY} is unset and {@code KEY_FILE} names the file. A START that fails removes the directory.
    */
   static final String START =
       """
-      inner=$1; d=$2; shift 2
+      inner=$1; d=$2; s=$3; shift 3
       umask 077
       dec() { printf '%s' "$1" | base64 -d && printf x; }
+      sd=
+      fail() { [ -z "$sd" ] || rm -rf -- "$sd"; exit "$1"; }
+      shm() {
+        [ -z "$sd" ] || return 0
+        p=${s%/*}; m=; t=
+        while read -r _ mp fs _; do
+          case $p/ in
+            "${mp%/}"/*) if [ "${#mp}" -ge "${#m}" ]; then m=$mp; t=$fs; fi ;;
+          esac
+        done < /proc/mounts
+        if [ "$t" != tmpfs ]; then
+          echo "qits: $p is not a tmpfs (${t:-no filesystem}), so a secret file would reach a disk" >&2
+          exit 73
+        fi
+        mkdir "$s" || exit 71
+        sd=$s
+        chmod 0700 "$sd" || fail 74
+      }
       wd=/
       set --
       while IFS= read -r line; do
         case $line in
-          '@w '*) v=$(dec "${line#@w }") || exit 72; wd=${v%x} ;;
-          '@a '*) v=$(dec "${line#@a }") || exit 72; set -- "$@" "${v%x}" ;;
+          '@w '*) v=$(dec "${line#@w }") || fail 72; wd=${v%x} ;;
+          '@a '*) v=$(dec "${line#@a }") || fail 72; set -- "$@" "${v%x}" ;;
           '@u '*) unset "${line#@u }" ;;
-          *) v=$(dec "${line#*=}") || exit 72; export "${line%%=*}=${v%x}" ;;
+          '@s '*)
+            l=${line#@s }; k=${l%%=*}
+            v=$(dec "${l#*=}") || fail 72
+            shm
+            ( umask 0377; printf '%s' "${v%x}" > "$sd/$k" ) || fail 74
+            v=
+            unset "$k"
+            export "${k}_FILE=$sd/$k" ;;
+          *) v=$(dec "${line#*=}") || fail 72; export "${line%%=*}=${v%x}" ;;
         esac
       done
-      mkdir "$d" || exit 71
+      mkdir "$d" || fail 71
       chmod 0711 "$d"
       v=0
       if [ -r /sys/fs/cgroup/memory.events ]; then
@@ -163,10 +214,10 @@ final class LeaseExecs {
       echo "$v" > "$d/oom0" && chmod 0644 "$d/oom0"
       : > "$d/log"
       if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c "$inner" qits-exec-run "$d" "$wd" "$@" </dev/null >/dev/null 2>&1 &
+        setsid sh -c "$inner" qits-exec-run "$d" "$wd" "$sd" "$@" </dev/null >/dev/null 2>&1 &
       else
         set -m 2>/dev/null
-        sh -c "$inner" qits-exec-run "$d" "$wd" "$@" </dev/null >/dev/null 2>&1 &
+        sh -c "$inner" qits-exec-run "$d" "$wd" "$sd" "$@" </dev/null >/dev/null 2>&1 &
       fi
       echo $! > "$d/pid" && chmod 0644 "$d/pid"
       """;
@@ -221,14 +272,16 @@ final class LeaseExecs {
       """;
 
   /**
-   * {@code sh -c CANCEL qits-exec <dir> <grace>}, as the command's user: mark it cancelled, TERM its
-   * process group, wait up to {@code grace} seconds, then KILL. Nothing when it already ended. Exit
-   * 3 when there is no such command.
+   * {@code sh -c CANCEL qits-exec <dir> <grace> <secrets dir>}, as the command's user: mark it
+   * cancelled, TERM its process group, wait up to {@code grace} seconds, then KILL. Nothing when it
+   * already ended. Its secret files (qits-3510) are removed whatever it found: a KILL leaves {@link
+   * #INNER} no chance to. Exit 3 when there is no such command.
    */
   static final String CANCEL =
       """
-      d=$1
+      d=$1; s=$3
       [ -d "$d" ] || exit 3
+      trap 'rm -rf -- "$s"' EXIT
       [ -f "$d/exit" ] && exit 0
       [ -f "$d/pid" ] || exit 0
       pid=$(cat "$d/pid")
@@ -309,6 +362,9 @@ final class LeaseExecs {
   private final Map<String, Process> watchers = new ConcurrentHashMap<>();
 
   private volatile boolean closed;
+
+  /** The prefix of the commands' secret directories (qits-3510); {@link #SHM} but in a suite. */
+  private volatile String shm = SHM;
 
   /**
    * @param estate the latest estate's entry for a lease id
@@ -392,6 +448,12 @@ final class LeaseExecs {
     this.nodeArtifacts = nodeArtifacts;
     this.stdinRunner = stdinRunner;
     this.onExit = onExit;
+  }
+
+  /** These commands with their secret directories under {@code prefix}: a suite's. */
+  LeaseExecs shm(String prefix) {
+    this.shm = prefix;
+    return this;
   }
 
   /** The docker CLI forked with {@code stdin} fed to it: the only way a value reaches a START. */
@@ -481,20 +543,48 @@ final class LeaseExecs {
     if (request.env().values().stream().anyMatch(v -> v == null || v.indexOf('\0') >= 0)) {
       return refused(request, "an environment value is null or holds a NUL");
     }
+    if (request.op() == ExecOp.START && request.secretFiles()) {
+      for (String key : request.env().keySet()) {
+        if (SecretKeys.isSecret(key) && request.env().containsKey(key + FILE_SUFFIX)) {
+          return refused(
+              request,
+              "the environment names both "
+                  + key
+                  + " and "
+                  + key
+                  + FILE_SUFFIX
+                  + ", which its secret file would take");
+        }
+      }
+    }
     return Optional.empty();
   }
 
   private ExecResult start(Exec request, LeaseEntry entry, String container) {
     String workdir = request.workdir() != null ? request.workdir() : workdirOf(request, entry);
-    List<String> command = List.of("sh", "-c", START, "qits-exec", INNER, dir(request.execId()));
+    List<String> command =
+        List.of(
+            "sh", "-c", START, "qits-exec", INNER, dir(request.execId()),
+            secretsDir(request.execId()));
     ExecEnv execEnv = envOf(request, entry);
     RunnerDocker.Result ran =
         stdinRunner.run(
             execArgv(container, true, command),
-            stdinOf(execEnv.env(), execEnv.unset(), workdir, request.argv()),
+            stdinOf(execEnv.env(), execEnv.unset(), workdir, request.argv(), request.secretFiles()),
             docker.deadline());
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
+    }
+    if (ran.exitCode() == NO_TMPFS) {
+      return refused(
+              request,
+              "exec "
+                  + request.execId()
+                  + " was not started: the lease's /dev/shm is not a tmpfs, so its secret files"
+                  + " would reach a disk ("
+                  + LeaseLauncher.brief(ran.detail())
+                  + ")")
+          .orElseThrow();
     }
     if (!ran.ok()) {
       return failed(request, "the command did not start: " + ran.detail());
@@ -839,7 +929,8 @@ final class LeaseExecs {
                     CANCEL,
                     "qits-exec",
                     dir(request.execId()),
-                    Integer.toString(CANCEL_GRACE_SECONDS))),
+                    Integer.toString(CANCEL_GRACE_SECONDS),
+                    secretsDir(request.execId()))),
             docker.deadline().plusSeconds(CANCEL_GRACE_SECONDS));
     if (ran.exitCode() == 3) {
       return noSuchExec(request);
@@ -936,11 +1027,31 @@ final class LeaseExecs {
 
   static String stdinOf(
       Map<String, String> env, List<String> unset, String workdir, List<String> argv) {
+    return stdinOf(env, unset, workdir, argv, false);
+  }
+
+  /**
+   * {@link #stdinOf(Map, List, String, List)}, with each variable {@link SecretKeys} names secret
+   * as an {@code @s KEY=<value>} line when {@code secretFiles} (qits-3510): START writes it to a
+   * file rather than export it.
+   */
+  static String stdinOf(
+      Map<String, String> env,
+      List<String> unset,
+      String workdir,
+      List<String> argv,
+      boolean secretFiles) {
     StringBuilder lines = new StringBuilder();
     lines.append("@w ").append(base64(workdir)).append('\n');
     argv.forEach(arg -> lines.append("@a ").append(base64(arg)).append('\n'));
     unset.forEach(key -> lines.append("@u ").append(key).append('\n'));
-    env.forEach((key, value) -> lines.append(key).append('=').append(base64(value)).append('\n'));
+    env.forEach(
+        (key, value) -> {
+          if (secretFiles && SecretKeys.isSecret(key)) {
+            lines.append("@s ");
+          }
+          lines.append(key).append('=').append(base64(value)).append('\n');
+        });
     return lines.toString();
   }
 
@@ -995,6 +1106,14 @@ final class LeaseExecs {
   private String dir(String execId) {
     return base + execId;
   }
+
+  /** The directory of a command's secret files (qits-3510), whether it has any or not. */
+  private String secretsDir(String execId) {
+    return shm + execId;
+  }
+
+  /** What a secret's variable becomes when it is a file (qits-3510): {@code <KEY>_FILE}. */
+  static final String FILE_SUFFIX = "_FILE";
 
   private static String key(Exec request) {
     return request.leaseId() + "/" + request.execId();

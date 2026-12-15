@@ -8,7 +8,9 @@ import eu.wohlben.qits.containers.driver.ContainersDriver;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
 import eu.wohlben.qits.runner.toolkit.testing.FakeDocker;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +35,7 @@ class ReleaseWorkTest {
   private static final String ROOT = "qits-system-runner-release-work-r1";
   private static final String KEY = "rel-qrels-rr-1";
   private static final String WORK = "qits-system-runner-work-rel-qrels-rr-1-r1";
+  private static final String GIT = "qits-system-runner-work-rel-qrels-rr-1-git-r1";
   private static final String SELF_IMAGE = "registry.example/qits/qits-system-runner:2026.1209.1";
   private static final String MOUNTPOINT = "/var/lib/docker/volumes/" + ROOT + "/_data";
   private static final Duration DEADLINE = Duration.ofSeconds(10);
@@ -194,5 +197,143 @@ class ReleaseWorkTest {
     work.remove(KEY, DEADLINE); // logged, never thrown
     docker.answerFor("volume-inspect", ROOT, 1, "", "Cannot connect to the Docker daemon");
     work.remove(KEY, DEADLINE); // logged, never thrown
+  }
+
+  // --- the request's git store, read-only to its steps (qits-3510) -----------------------------
+
+  /** A request's directory made, its volume bound: what a GIT_READ_ONLY lease's create finds. */
+  private void made() throws Exception {
+    absent(WORK);
+    docker.answerFor("volume-inspect", ROOT, 0, MOUNTPOINT + "\n", "");
+    work.active(true);
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+  }
+
+  @Test
+  void aRequestsGitVolumeIsBoundToItsGitDirectoryWhichTheHelperMakesFirstEveryTime()
+      throws Exception {
+    made();
+    List<String> plainMkdir = docker.calls("run").get(0);
+    assertEquals(
+        List.of("sh", KEY), plainMkdir.subList(plainMkdir.size() - 2, plainMkdir.size()),
+        "a request without the policy gets no git directory: an old checkout's lock stays free");
+    int before = docker.calls("run").size();
+    absent(GIT);
+
+    assertEquals(Optional.empty(), work.ensureGit(driver, KEY, DEADLINE));
+
+    List<List<String>> runs = docker.calls("run").subList(before, docker.calls("run").size());
+    assertEquals(2, runs.size(), runs::toString);
+    List<String> mkdir = runs.get(0);
+    List<String> expected = work.mkdirArgv(SELF_IMAGE, KEY, true);
+    assertEquals(expected.subList(1, expected.size()), mkdir);
+    assertEquals(
+        List.of(SELF_IMAGE, "-c", ReleaseWork.MKDIR, "sh", KEY, "git"),
+        mkdir.subList(mkdir.size() - 6, mkdir.size()));
+    List<String> bind = runs.get(1);
+    assertEquals(
+        "type=volume,source="
+            + GIT
+            + ",target=/v,volume-driver=local,volume-opt=type=none,volume-opt=o=bind,"
+            + "volume-opt=device="
+            + MOUNTPOINT
+            + "/"
+            + KEY
+            + "/git"
+            + ",volume-label=qits.system.runner=r1,volume-label=qits.system.runner.work-key="
+            + KEY,
+        bind.get(bind.indexOf("--mount") + 1));
+
+    // bound already, to its own directory: the helper runs again (a symlink planted since is
+    // refused), the volume is kept
+    docker.answerFor(
+        "volume-inspect", GIT, 0, GIT + "|" + MOUNTPOINT + "/" + KEY + "/git\n", "");
+    int again = docker.calls("run").size();
+    assertEquals(Optional.empty(), work.ensureGit(driver, KEY, DEADLINE));
+    assertEquals(again + 1, docker.calls("run").size(), "the directory helper alone");
+  }
+
+  @Test
+  void aGitVolumeIsRefusedUnboundElsewhereOrWithoutItsDirectory() throws Exception {
+    assertTrue(
+        work.ensureGit(driver, KEY, DEADLINE).orElseThrow().contains("not bound into"),
+        "a request whose work volume is not bound has no git directory to mount");
+    made();
+    docker.answerFor("volume-inspect", GIT, 0, GIT + "|/somewhere/else\n", "");
+    assertTrue(
+        work.ensureGit(driver, KEY, DEADLINE).orElseThrow().contains("is not bound to"),
+        "never mounted when it names another directory");
+    docker.answerFor("run-rm", "git", 1, "", "/work/" + KEY + "/git is a symlink");
+    assertTrue(
+        work.ensureGit(driver, KEY, DEADLINE).orElseThrow().contains("git is a symlink"),
+        "the directory helper's own words");
+    docker.answerFor("run-rm", "git", 0, "", "");
+    absent(GIT);
+    docker.answerFor("run-rm", SELF_IMAGE, 1, "", "invalid mount config");
+    assertTrue(
+        work.ensureGit(driver, KEY, DEADLINE).orElseThrow().contains("invalid mount config"));
+    image.set(Optional.empty());
+    assertTrue(work.ensureGit(driver, KEY, DEADLINE).orElseThrow().contains("no image of its own"));
+  }
+
+  @Test
+  void theDirectoryHelperMakesTheGitDirectoryOnlyWhenAskedAndNeverThroughASymlink()
+      throws Exception {
+    Path root = Files.createDirectories(dir.resolve("release-work"));
+    // MKDIR as the helper runs it, with the release work volume here and no chown to root
+    String script =
+        ReleaseWork.MKDIR
+            .replace("chown 0:0 " + ReleaseWork.ROOT + "\n", "")
+            .replace(ReleaseWork.ROOT, root.toString());
+    assertEquals(0, sh(script, KEY));
+    assertTrue(Files.isDirectory(root.resolve(KEY)));
+    assertFalse(Files.exists(root.resolve(KEY).resolve("git")), "not without git");
+    assertEquals(0, sh(script, KEY, "git"));
+    assertTrue(Files.isDirectory(root.resolve(KEY).resolve("git")));
+    assertEquals(
+        "rwxrwxrwx",
+        PosixFilePermissions.toString(
+            Files.getPosixFilePermissions(root.resolve(KEY).resolve("git"))),
+        "the preparer's checkout writes it");
+    assertEquals(0, sh(script, KEY, "git"), "again is nothing");
+
+    String other = "rel-qrels-rr-2";
+    Files.createDirectories(root.resolve(other));
+    Files.createSymbolicLink(root.resolve(other).resolve("git"), Path.of("/"));
+    assertEquals(1, sh(script, other, "git"), "a symlink is never made a bind source");
+  }
+
+  private static int sh(String script, String... args) throws Exception {
+    List<String> argv = new java.util.ArrayList<>(List.of("sh", "-c", script, "sh"));
+    argv.addAll(List.of(args));
+    Process p = new ProcessBuilder(argv).redirectErrorStream(true).start();
+    p.getInputStream().readAllBytes();
+    return p.waitFor();
+  }
+
+  @Test
+  void aPurgeRemovesTheGitVolumeBeforeTheDirectory() throws Exception {
+    docker.volume(GIT, Map.of("qits.system.runner", TARGET));
+    docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
+    work.remove(driver, KEY, DEADLINE);
+    assertFalse(docker.volumes().containsKey(GIT), "the git volume is gone");
+    List<List<String>> calls = docker.calls();
+    int rm = -1;
+    int helper = -1;
+    for (int i = 0; i < calls.size(); i++) {
+      List<String> c = calls.get(i);
+      if (c.size() > 2 && c.get(0).equals("volume") && c.get(1).equals("rm") && c.contains(GIT)) {
+        rm = i;
+      }
+      if (c.get(0).equals("run") && c.contains(ReleaseWork.REMOVE)) {
+        helper = i;
+      }
+    }
+    assertTrue(rm >= 0 && helper > rm, calls::toString);
+
+    // none there counts as gone, and the directory still goes
+    int before = docker.calls("run").size();
+    work.remove(driver, KEY, DEADLINE);
+    assertEquals(before + 1, docker.calls("run").size());
   }
 }

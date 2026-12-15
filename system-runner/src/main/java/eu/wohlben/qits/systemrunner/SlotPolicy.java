@@ -2,9 +2,11 @@ package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.LifecyclePolicy;
+import eu.wohlben.qits.containers.driver.spec.VolumeView;
 import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
+import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
@@ -85,6 +87,13 @@ import java.util.Set;
  *
  *   The lease network is the runner's own bridge {@code qits-system-runner-leases-<id8>} ({@link
  *   LeaseNetwork}, qits-2269), the network at {@code docker create}.
+ *
+ *   GIT_READ_ONLY (qits-3510): a RELEASE request lease whose spec says mountPolicy GIT_READ_ONLY.
+ *   RELEASE in every cell but one: over its read-write work volume, its request's git store
+ *   (<release work>/<work key>/git, a second bound volume {@code
+ *   qits-system-runner-work-<work key>-git-<id8>}) read-only at /workspace/git and at
+ *   /work/<work key>/git ({@link #gitViews}). Refused on the preparer, which writes the store, and
+ *   on every other type. Decided by the spec, so in its hash, and in the mounts label
  *
  *   IMAGE_BUILD_GIT (qits-3952): an IMAGE_BUILD lease whose entry names a repository. IMAGE_BUILD
  *   in every cell but these: no work volume and no work key, and its wrapper first fetches the
@@ -680,7 +689,51 @@ enum SlotPolicy {
             "a " + type + " lease needs a work key " + workKeyPrefix + "<id>, not " + key);
       }
     }
+    if (spec.mountPolicy() != null) {
+      if (preparer()) {
+        return Optional.of(
+            "the release preparer writes every request's git store: it takes no mount policy "
+                + spec.mountPolicy());
+      }
+      if (this != RELEASE) {
+        return Optional.of(
+            "mount policy " + spec.mountPolicy() + " is a RELEASE request lease's alone, not a "
+                + type + " lease's");
+      }
+      if (workAlias(entry.workVolume()).isEmpty()) {
+        return Optional.of(
+            "mount policy " + spec.mountPolicy() + " needs a release work key, not "
+                + entry.workVolume());
+      }
+    }
     return Optional.empty();
+  }
+
+  /**
+   * Whether a lease of {@code entry} under this policy mounts its request's git store read-only
+   * (qits-3510): a RELEASE request lease whose spec says {@link MountPolicy#GIT_READ_ONLY}. Only
+   * for an entry {@link #refusal} passed.
+   */
+  boolean gitReadOnly(LeaseEntry entry) {
+    return this == RELEASE
+        && entry.spec() != null
+        && entry.spec().mountPolicy() == MountPolicy.GIT_READ_ONLY;
+  }
+
+  /**
+   * The read-only views of a request's git volume (qits-3510): over its work volume at {@code
+   * /workspace/git}, and at {@code /work/<work key>/git} over the alias ({@link #workAlias}). Docker
+   * mounts a deeper target after a shallower one, so each lies over the read-write work volume.
+   *
+   * @throws IllegalArgumentException for a key that is not a release work key
+   */
+  static List<VolumeView> gitViews(String gitVolume, String workKey) {
+    String alias =
+        workAlias(workKey)
+            .orElseThrow(() -> new IllegalArgumentException("not a release work key: " + workKey));
+    return List.of(
+        VolumeView.readOnly(gitVolume, WORKSPACE_TARGET + "/" + ReleaseWork.GIT),
+        VolumeView.readOnly(gitVolume, alias + "/" + ReleaseWork.GIT));
   }
 
   /**

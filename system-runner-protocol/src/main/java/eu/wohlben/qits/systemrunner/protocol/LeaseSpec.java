@@ -21,8 +21,17 @@ import java.util.Map;
  * @param env the container's environment
  * @param user {@code --user}; the runner refuses none, blank and {@code 0}
  * @param limits the resource limits; never null on a decoded spec
+ * @param mountPolicy how the container sees its mounts beyond the slot type's policy (qits-3510);
+ *     null for the policy as it always was. On the wire only when set, so a spec without one is
+ *     the same document, and hashes the same, as before it existed
  */
-public record LeaseSpec(String image, Map<String, String> env, String user, Limits limits) {
+public record LeaseSpec(
+    String image, Map<String, String> env, String user, Limits limits, MountPolicy mountPolicy) {
+
+  /** A spec with no mount policy: the slot type's policy as it always was. */
+  public LeaseSpec(String image, Map<String, String> env, String user, Limits limits) {
+    this(image, env, user, limits, null);
+  }
 
   public LeaseSpec {
     if (image == null || image.isBlank()) {

@@ -1,6 +1,7 @@
 package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
+import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -31,6 +32,9 @@ final class TargetNames {
 
   static final String LEASE = "lease";
   static final String WORK = "work";
+
+  /** What {@link #workGitVolume} adds to a release work key (qits-3510). */
+  static final String GIT_SUFFIX = "-git";
   static final String LOGIN_PROBE = "login-probe";
   static final String FIRST_RUN = "first-run";
   static final String SIGN_IN = "sign-in-";
@@ -61,6 +65,16 @@ final class TargetNames {
    */
   String workVolume(String workKey) {
     return named(WORK, require("work key", workKey));
+  }
+
+  /**
+   * {@code qits-system-runner-work-<workKey>-git-<id8>} (qits-3510): a RELEASE request's git store,
+   * read-only to its steps. Spelled like a work volume, so {@link #isWorkVolume} names it apart.
+   *
+   * @throws IllegalArgumentException when the work key cannot be part of a name
+   */
+  String workGitVolume(String workKey) {
+    return named(WORK, require("work key", workKey) + GIT_SUFFIX);
   }
 
   /** {@code qits-system-runner-login-probe-<id8>}. */
@@ -98,15 +112,25 @@ final class TargetNames {
     return identity.nodeName(targetId, SIGN_IN + require("harness", harness));
   }
 
-  /** Whether {@code name} is one of this runner's work volumes, by its spelling. */
+  /**
+   * Whether {@code name} is one of this runner's work volumes, by its spelling. A release request's
+   * git volume ({@link #workGitVolume}, qits-3510) is not one: it is never in the inventory, never
+   * purged by name, and goes with its request's work volume. A release work key never ends in
+   * {@code -git}: it is {@code rel-} and a request's qualified id, which ends in its number.
+   */
   boolean isWorkVolume(String name) {
     String prefix = identity.namePrefix() + "-" + WORK + "-";
     String suffix = "-" + id8();
-    return name != null
-        && name.startsWith(prefix)
-        && name.endsWith(suffix)
-        && name.length() > prefix.length() + suffix.length()
-        && ID.matcher(name.substring(prefix.length(), name.length() - suffix.length())).matches();
+    if (name == null
+        || !name.startsWith(prefix)
+        || !name.endsWith(suffix)
+        || name.length() <= prefix.length() + suffix.length()) {
+      return false;
+    }
+    String key = name.substring(prefix.length(), name.length() - suffix.length());
+    return ID.matcher(key).matches()
+        && !(key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)
+            && key.endsWith(GIT_SUFFIX));
   }
 
   /**

@@ -903,7 +903,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   SystemRunnerCapabilities capabilities(boolean dockerHere, String arch, String os) {
     return new SystemRunnerCapabilities(
-        dockerHere, arch, os, slots, engineId, engineHost, volumes.credential(), true);
+        dockerHere, arch, os, slots, engineId, engineHost, volumes.credential(), true, true);
   }
 
   private void readEngine() {
@@ -1727,11 +1727,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         LOG.warnf("system-runner could not purge %s: %s", volume, gone.detail());
         continue;
       }
-      // qits-3601: a bound request volume's data is its directory in the release work volume
+      // qits-3601: a bound request volume's data is its directory in the release work volume;
+      // qits-3510: its bound git volume goes first, when it has one
       names
           .workKeyOf(volume)
           .filter(key -> key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX))
-          .ifPresent(key -> releaseWork.remove(key, docker.deadline()));
+          .ifPresent(key -> releaseWork.remove(session.driver(), key, docker.deadline()));
     }
   }
 

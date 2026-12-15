@@ -446,6 +446,15 @@ lease per step.
   ends inside one, so a secret split across pages, or a cursor inside one, never shows any of it.
   A `LOG_PAGE` whose `secretEnv` is true or absent, for a command this runner did not start (it
   restarted), is refused: the values to hide are gone.
+- **Secrets as files** (qits-3510): a `START` whose frame has `secretFiles: true` sends each
+  variable `SecretKeys` names secret as an `@s KEY=<value>` line. The script writes it to
+  `/dev/shm/qits-exec.<execId>/<KEY>` (directory 0700, file 0400, by the shell's builtin `printf`),
+  unsets `KEY` (the container's own value too) and exports `<KEY>_FILE` instead, so the value is in
+  no process's environment or argv, the script's own included. It refuses with exit 73 (`REFUSED`,
+  nothing started) when `/dev/shm` is not a tmpfs, by the longest mount point in `/proc/mounts`
+  above it. The command's shell removes the directory when the command ends, `CANCEL` when it
+  cancels. A frame naming both `KEY` and `KEY_FILE` is refused. Absent or false: every variable
+  exported, as before.
 - **Memory in place**: an entry's `memory` (docker's size format) replaces the spec's limit at
   create, and on a running container the runner applies it with `docker update --memory <m>
   --memory-swap <2m>` when docker reports another limit. It is not in the spec hash, so nothing is
@@ -468,6 +477,18 @@ lease per step.
   before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
+- **The git store read-only** (qits-3510): a request lease whose spec says `mountPolicy:
+  GIT_READ_ONLY` keeps its work volume read-write at `/workspace` and `/work/<work key>`, and
+  mounts a second bound volume `qits-system-runner-work-<work key>-git-<id8>` (device `<release
+  work>/<work key>/git`) read-only over both, at `/workspace/git` and `/work/<work key>/git`
+  (`SlotPolicy.gitViews`, `VolumeView.readOnly`). At each such create the directory helper makes
+  `<work key>/git` (0777, never through a symlink), so the bind source is there before the container
+  is; a request without the policy gets no `git` directory. The policy is refused on the preparer,
+  which writes the store, on every other type, and on a request without a preparer (its plain work
+  volume has no git directory): never run with a writable store instead. It is in the spec hash
+  (the owner's) and in the mounts label only when set. The git volume is never a work volume of its
+  own (not in the inventory, never purged by name); a purge removes it before the directory. The
+  runner announces `releaseIsolation: true` in its `Hello` capabilities.
 
 Values end with no newline: a value's trailing newlines are dropped. A command's process
 environment is readable by other processes of the same user in that container; that is accepted

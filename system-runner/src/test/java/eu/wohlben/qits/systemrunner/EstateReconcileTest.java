@@ -44,6 +44,7 @@ import eu.wohlben.qits.systemrunner.protocol.LeaseState;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.LoginPresence;
 import eu.wohlben.qits.systemrunner.protocol.LoginState;
+import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.NodeMemory;
 import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
 import eu.wohlben.qits.systemrunner.protocol.NodeMirrorResets;
@@ -221,7 +222,7 @@ class EstateReconcileTest {
     assertEquals(1, hello.capabilityVersion());
     assertEquals(
         new SystemRunnerCapabilities(
-            true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true),
+            true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true, true),
         SystemRunnerCapabilities.of(hello.capabilities()));
     assertFalse(CODEC.encode(hello).containsKey("heldLeases"), "absent on a first connection");
   }
@@ -1333,6 +1334,32 @@ class EstateReconcileTest {
     assertTrue(
         report(failed, L2).detail().contains("no image of its own"), report(failed, L2)::detail);
     assertFalse(docker.volumes().containsKey(work(RR)), "never made plain beside a preparer");
+  }
+
+  /**
+   * qits-3510: a request lease that asks for its git store read-only is never run with a writable
+   * one. Without a preparer its work volume is plain, with no git directory to mount, so it fails.
+   */
+  @Test
+  void aGitReadOnlyRequestWithoutAPreparerFailsRatherThanRunWithAWritableStore() throws Exception {
+    estateThenAck(
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(
+                RELEASE_IMAGE, env(), "1001", new Limits("1g", null, null, null, null),
+                MountPolicy.GIT_READ_ONLY),
+            H1,
+            RR,
+            null));
+    start();
+
+    Inventory failed = awaitInventory(i -> leaseOf(i, L1, r -> r.state() == LeaseState.FAILED));
+    assertTrue(
+        report(failed, L1).detail().contains("runs no release preparer"),
+        report(failed, L1)::detail);
+    assertTrue(runsOf(lease(L1)).isEmpty(), "no container");
   }
 
   @Test

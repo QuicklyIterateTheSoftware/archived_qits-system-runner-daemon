@@ -54,6 +54,9 @@ import java.util.UUID;
  * this version cannot read is read as none. The {@code exec} and {@code
  * exec-result} frames are refused without a uuid {@code requestId}, an {@code op}, {@code status}
  * or exec {@code state} this version knows, or a lease; an exec's {@code execs} absent is none.
+ * qits-3510 added a spec's {@code mountPolicy}, after {@code limits}, and an exec's {@code
+ * secretFiles}, after {@code execIds}: each left out when null or false, absent reads as none, and
+ * a value this version does not know is a refusal.
  * {@code healthCheck} and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
  */
 public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage> {
@@ -122,6 +125,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.WORK_VOLUME, m.workKey());
         map.put(Field.SECRET_ENV, m.secretEnv());
         map.put(Field.EXEC_IDS, m.execIds().isEmpty() ? null : new ArrayList<>(m.execIds()));
+        if (m.secretFiles()) {
+          // qits-3510: left out when false, so an exec without it is the frame it always was
+          map.put(Field.SECRET_FILES, true);
+        }
       }
       case Inventory m -> {
         map.put(Field.TYPE, Type.INVENTORY);
@@ -260,7 +267,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               longValue(map, Field.OFFSET),
               WireMaps.str(map, Field.WORK_VOLUME),
               bool(map, Field.SECRET_ENV),
-              map.get(Field.EXEC_IDS) == null ? null : WireMaps.stringList(map, Field.EXEC_IDS));
+              map.get(Field.EXEC_IDS) == null ? null : WireMaps.stringList(map, Field.EXEC_IDS),
+              secretFiles(map));
       case Type.EXEC_RESULT ->
           new ExecResult(
               uuid(map, Field.REQUEST_ID),
@@ -535,6 +543,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     limits.put(Field.CPUS, s.limits().cpus());
     limits.put(Field.OOM_SCORE_ADJ, s.limits().oomScoreAdj());
     map.put(Field.LIMITS, limits);
+    if (s.mountPolicy() != null) {
+      // qits-3510: left out when null, so a spec without one is the document it always was
+      map.put(Field.MOUNT_POLICY, s.mountPolicy().name());
+    }
     return map;
   }
 
@@ -556,8 +568,33 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               WireMaps.str(l, Field.CPUS),
               oom == null ? null : oom.intValue());
     }
+    // qits-3510: absent is none; a value this version does not know is a refusal, never ignored,
+    // so a runner never runs a container with less isolation than its owner asked for
+    String mountPolicy = WireMaps.str(map, Field.MOUNT_POLICY);
     return new LeaseSpec(
-        image, WireMaps.stringMap(map, Field.ENV), WireMaps.str(map, Field.USER), limits);
+        image,
+        WireMaps.stringMap(map, Field.ENV),
+        WireMaps.str(map, Field.USER),
+        limits,
+        mountPolicy == null
+            ? null
+            : constant(MountPolicy.class, mountPolicy, Field.SPEC + "." + Field.MOUNT_POLICY));
+  }
+
+  /**
+   * An exec's {@code secretFiles} (qits-3510): absent or false is false, true is true, and anything
+   * else a refusal — a value that cannot be read must never start the command with its secrets in
+   * its environment.
+   */
+  private static boolean secretFiles(Map<String, Object> map) {
+    Object value = map.get(Field.SECRET_FILES);
+    if (value == null) {
+      return false;
+    }
+    if (value instanceof Boolean b) {
+      return b;
+    }
+    throw new IllegalArgumentException("unknown " + Field.SECRET_FILES + ": " + value);
   }
 
   // --- readers -----------------------------------------------------------------------------------

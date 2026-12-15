@@ -16,7 +16,8 @@ import java.util.Set;
  * SystemRunnerCodec}:
  *
  * <pre>
- *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit}}
+ *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit,
+ *       releaseIsolation}}
  *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk, agent?, release?}, probeImage,
  *         registryMirrors,
  *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
@@ -268,6 +269,8 @@ public final class SystemRunnerProtocol {
     public static final String PIDS_LIMIT = "pidsLimit";
     public static final String CPUS = "cpus";
     public static final String OOM_SCORE_ADJ = "oomScoreAdj";
+    // spec, qits-3510: left out when null
+    public static final String MOUNT_POLICY = "mountPolicy";
     // inventory
     public static final String STATE = "state";
     public static final String EXIT_CODE = "exitCode";
@@ -334,12 +337,16 @@ public final class SystemRunnerProtocol {
     public static final String TEXT = "text";
     public static final String MORE = "more";
     public static final String EXECS = "execs";
+    // exec, qits-3510: left out when false
+    public static final String SECRET_FILES = "secretFiles";
     // the Hello capabilities extension
     public static final String SLOTS = "slots";
     public static final String ENGINE_ID = "engineId";
     public static final String HOSTNAME = "hostname";
     public static final String CREDENTIAL_VOLUME = "credentialVolume";
     public static final String BUILDKIT = "buildkit";
+    // the Hello capabilities extension, qits-3510: absent from a runner before it (read as false)
+    public static final String RELEASE_ISOLATION = "releaseIsolation";
     // the Ack extension
     public static final String SLOT_IMAGES = "slotImages";
     public static final String CI = "ci";

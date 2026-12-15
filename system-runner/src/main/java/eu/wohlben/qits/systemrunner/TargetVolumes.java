@@ -5,6 +5,7 @@ import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.spec.VolumeSpec;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
+import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -189,6 +190,14 @@ final class TargetVolumes {
     return names.workVolume(workKey);
   }
 
+  /**
+   * {@code qits-system-runner-work-<workKey>-git-<id8>} (qits-3510): a RELEASE request's git store,
+   * bound to {@code <workKey>/git} in the release work volume ({@link ReleaseWork#ensureGit}).
+   */
+  String workGit(String workKey) {
+    return names.workGitVolume(workKey);
+  }
+
   /** Whether {@code name} is spelled as one of this runner's work volumes. */
   boolean isWork(String name) {
     return names.isWorkVolume(name);
@@ -253,13 +262,25 @@ final class TargetVolumes {
    * them recreates no CI lease that runs.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
+    return mountsHash(policy, workVolume, null);
+  }
+
+  /**
+   * {@link #mountsHash(SlotPolicy, String)} with the spec's mount policy (qits-3510): a RELEASE
+   * lease's hash gains it only when it has one, so a lease without one keeps the hash it had, and
+   * one whose policy came or went is recreated even before its owner's spec hash says so.
+   */
+  String mountsHash(SlotPolicy policy, String workVolume, MountPolicy mountPolicy) {
     if (policy.preparer()) {
       // qits-3601: the preparer mounts the release work volume alone
       return hash(String.join("\n", "PREPARER", workVolume == null ? "-" : workVolume));
     }
     if (!policy.agentVolumes() && policy.workVolume) {
       // qits-3372: a RELEASE lease mounts its work volume alone
-      return hash(String.join("\n", policy.type.name(), workVolume == null ? "-" : workVolume));
+      String work = workVolume == null ? "-" : workVolume;
+      return mountPolicy == null
+          ? hash(String.join("\n", policy.type.name(), work))
+          : hash(String.join("\n", policy.type.name(), work, mountPolicy.name()));
     }
     if (!policy.agentVolumes()) {
       return hash(String.join("\n", "ci", ciGit(), ciM2(), ciPnpm()));

@@ -514,8 +514,21 @@ class SystemRunnerCodecTest {
             "engineId",
             "hostname",
             "credentialVolume",
-            "buildkit"),
+            "buildkit",
+            "releaseIsolation"),
         List.copyOf(capabilities.keySet()));
+    SystemRunnerCapabilities isolating =
+        new SystemRunnerCapabilities(
+            true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true);
+    assertEquals(isolating, SystemRunnerCapabilities.of(isolating.toWire()));
+    Map<String, Object> before = new LinkedHashMap<>(caps.toWire().extensions());
+    before.remove("releaseIsolation");
+    assertFalse(
+        SystemRunnerCapabilities.of(
+                new eu.wohlben.qits.runner.protocol.RunnerCapabilities(
+                    true, "amd64", "linux", Map.of(), before))
+            .releaseIsolation(),
+        "a runner before qits-3510 does not isolate");
 
     SystemRunnerAck ext =
         new SystemRunnerAck(
@@ -992,6 +1005,98 @@ class SystemRunnerCodecTest {
             + "\"adopt\":null}],\"purges\":[],\"warmImages\":[],"
             + "\"workVolumes\":[\"rel-qrels-rr-1\"]}",
         estate);
+  }
+
+  // --- release isolation (qits-3510) -------------------------------------------------------------
+
+  private static LeaseEntry releaseWith(MountPolicy policy) {
+    return new LeaseEntry(
+        L1,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(DESK_IMAGE, Map.of(), "1001", new Limits("1g", null, null, null, null), policy),
+        "h",
+        "rel-qrels-rr-1",
+        null);
+  }
+
+  @Test
+  void aMountPolicyIsSpelledAfterTheLimitsRoundTripsAndIsLeftOutWhenNull() {
+    Estate estate = new Estate(List.of(releaseWith(MountPolicy.GIT_READ_ONLY)), List.of());
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    String limits =
+        "\"limits\":{\"memory\":\"1g\",\"memorySwap\":null,\"pidsLimit\":null,\"cpus\":null,"
+            + "\"oomScoreAdj\":null}";
+    assertJson(
+        "{\"type\":\"estate\",\"leases\":[{\"leaseId\":\""
+            + L1
+            + "\",\"slotType\":\"RELEASE\",\"desired\":\"RUNNING\",\"spec\":{\"image\":\""
+            + DESK_IMAGE
+            + "\",\"env\":{},\"user\":\"1001\","
+            + limits
+            + ",\"mountPolicy\":\"GIT_READ_ONLY\"},\"specHash\":\"h\",\"workVolume\":"
+            + "\"rel-qrels-rr-1\",\"adopt\":null}],\"purges\":[],\"warmImages\":[],"
+            + "\"workVolumes\":[]}",
+        estate);
+    Estate none = new Estate(List.of(releaseWith(null)), List.of());
+    assertEquals(none, CODEC.decode(CODEC.encode(none)));
+    assertTrue(
+        Json.write(CODEC.encode(none)).contains(limits + "}"),
+        "a spec without a policy is the document it always was");
+    assertNull(new LeaseSpec(DESK_IMAGE, Map.of(), "1001", null).mountPolicy());
+  }
+
+  @Test
+  void aMountPolicyThisVersionDoesNotKnowIsMalformedNeverIgnored() {
+    for (Object unknown : List.of("GIT_READ_WRITE", "git_read_only", "")) {
+      Map<String, Object> spec = new LinkedHashMap<>();
+      spec.put("image", DESK_IMAGE);
+      spec.put("user", "1001");
+      spec.put("mountPolicy", unknown);
+      assertMalformed(
+          estateOf(
+              Map.of(
+                  "leaseId", L1, "slotType", "RELEASE", "desired", "RUNNING", "spec", spec,
+                  "specHash", "h", "workVolume", "rel-a")));
+    }
+  }
+
+  @Test
+  void anExecsSecretFilesIsSpelledLastWhenTrueRoundTripsAndIsLeftOutWhenFalse() {
+    Exec files =
+        new Exec(
+            R1, ExecOp.START, L1, "e1", List.of("make"), Map.of("QITS_TOKEN", "s3cr3t"), "/w",
+            null, null, null, null, true);
+    assertJson(
+        "{\"type\":\"exec\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"START\",\"leaseId\":\""
+            + L1
+            + "\",\"execId\":\"e1\",\"argv\":[\"make\"],\"env\":{\"QITS_TOKEN\":\"s3cr3t\"},"
+            + "\"workdir\":\"/w\",\"offset\":null,\"workVolume\":null,\"secretEnv\":null,"
+            + "\"execIds\":null,\"secretFiles\":true}",
+        files);
+    assertEquals(files, CODEC.decode(CODEC.encode(files)));
+    assertTrue(files.toString().contains("secretFiles=true"), files::toString);
+    assertFalse(files.toString().contains("s3cr3t"), files::toString);
+    Exec plain =
+        new Exec(R1, ExecOp.START, L1, "e1", List.of("make"), Map.of(), "/w", null);
+    assertFalse(CODEC.encode(plain).containsKey("secretFiles"));
+    assertFalse(((Exec) CODEC.decode(CODEC.encode(plain))).secretFiles());
+    Map<String, Object> explicitFalse = new LinkedHashMap<>(CODEC.encode(plain));
+    explicitFalse.put("secretFiles", false);
+    assertFalse(((Exec) CODEC.decode(explicitFalse)).secretFiles());
+  }
+
+  @Test
+  void aSecretFilesThatIsNoBooleanIsMalformed() {
+    for (Object unreadable : List.of("true", 1, "yes")) {
+      Map<String, Object> wire =
+          new LinkedHashMap<>(
+              CODEC.encode(new Exec(R1, ExecOp.START, L1, "e1", List.of("x"), Map.of(), null, null)));
+      wire.put("secretFiles", unreadable);
+      assertMalformed(wire);
+    }
   }
 
   @Test

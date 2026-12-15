@@ -15,6 +15,7 @@ import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.LeaseState;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
+import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.time.Duration;
@@ -231,7 +232,8 @@ final class LeaseLauncher {
     } catch (RuntimeException e) {
       return failed(leaseId, e.getMessage());
     }
-    String mounts = volumes.mountsHash(policy, workVolume);
+    // qits-3510: the spec's mount policy is in the mounts label too, only when it has one
+    String mounts = volumes.mountsHash(policy, workVolume, entry.spec().mountPolicy());
     if (seen.isPresent()
         && entry.specHash().equals(seen.get().specHash())
         && mounts.equals(seen.get().mounts())
@@ -490,7 +492,8 @@ final class LeaseLauncher {
               spec.image(),
               spec.env(),
               spec.user(),
-              new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()));
+              new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()),
+              spec.mountPolicy());
     }
     // qits-3545: decided here, never hashed, so a running lease keeps what it was created with
     NodeGitObjectsView.Seen mirrorObjects =
@@ -513,6 +516,27 @@ final class LeaseLauncher {
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }
+    // qits-3510: the request's git store read-only over its work volume. Only a work volume bound
+    // into the release work volume has a git directory the preparer's checkout fills; a plain or
+    // adopted one has none, and is refused rather than run with a writable store.
+    boolean gitReadOnly = policy.gitReadOnly(entry);
+    List<VolumeView> views = new ArrayList<>(mirrorObjects.views());
+    if (gitReadOnly) {
+      if (entry.adopt() != null || !bound(entry)) {
+        return failed(
+            leaseId,
+            "mount policy "
+                + MountPolicy.GIT_READ_ONLY
+                + " needs the request's work volume bound into the release work volume, and this"
+                + " target runs no release preparer");
+      }
+      try {
+        views.addAll(
+            SlotPolicy.gitViews(volumes.workGit(entry.workVolume()), entry.workVolume()));
+      } catch (IllegalArgumentException refused) {
+        return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
+      }
+    }
     Optional<Outcome> notYet = awaitingImages(leaseId, entry.spec().image(), plane, session);
     if (notYet.isPresent()) {
       return notYet.get();
@@ -529,6 +553,13 @@ final class LeaseLauncher {
         Optional<String> notBound = releaseWork.ensure(driver, entry.workVolume(), deadline);
         if (notBound.isPresent()) {
           return failed(leaseId, notBound.get());
+        }
+        if (gitReadOnly) {
+          // qits-3510: <key>/git made, and its volume bound to it, before the container exists
+          Optional<String> noGit = releaseWork.ensureGit(driver, entry.workVolume(), deadline);
+          if (noGit.isPresent()) {
+            return failed(leaseId, noGit.get());
+          }
         }
       } else {
         ContainersDriver.OpResult work = volumes.ensureWork(driver, entry.workVolume(), deadline);
@@ -593,7 +624,7 @@ final class LeaseLauncher {
     ContainerSpec run = nodeTunnel.apply(platform.spec(), name);
     boolean onOverlay = run.extraNetworks().contains(PlatformDns.NETWORK);
     Optional<String> notUp =
-        launch(run, name, labels, policy.lifecycle(), mirrorObjects.views(), plane, driver, deadline);
+        launch(run, name, labels, policy.lifecycle(), views, plane, driver, deadline);
     if (notUp.isPresent()) {
       return failed(leaseId, notUp.get());
     }

@@ -7,12 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
+import eu.wohlben.qits.containers.driver.spec.VolumeView;
 import eu.wohlben.qits.systemrunner.SlotPolicy.Cache;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
 import eu.wohlben.qits.systemrunner.protocol.Limits;
+import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
@@ -1185,6 +1187,111 @@ class SlotPolicyTest {
             .refusal(entry(SlotType.WORKSPACE, spec(WS_IMAGE, env(), "1000"), RELEASE_KEY), IMAGES)
             .isPresent(),
         "a release request's volume is never a workspace's");
+  }
+
+  // --- the request's git store read-only (qits-3510) ---------------------------------------------
+
+  private static LeaseSpec gitReadOnly(Map<String, String> env) {
+    return new LeaseSpec(
+        RELEASE_IMAGE, env, "1001", new Limits("4g", null, null, null, null),
+        MountPolicy.GIT_READ_ONLY);
+  }
+
+  @Test
+  void aRequestLeaseWithGitReadOnlyKeepsItsWorkVolumeAndSeesItsGitStoreReadOnlyOverIt() {
+    LeaseEntry entry = entry(SlotType.RELEASE, gitReadOnly(Map.of()), RELEASE_KEY);
+    assertEquals(SlotPolicy.RELEASE, SlotPolicy.of(entry));
+    assertEquals(Optional.empty(), SlotPolicy.RELEASE.refusal(entry, IMAGES));
+    assertTrue(SlotPolicy.RELEASE.gitReadOnly(entry));
+    assertFalse(
+        SlotPolicy.RELEASE.gitReadOnly(entry(SlotType.RELEASE, spec(RELEASE_IMAGE, Map.of(), "1001"),
+            RELEASE_KEY)),
+        "absent is the policy as it always was");
+
+    String volume = "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d";
+    ContainerSpec c =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, entry.spec(), releaseMounts().withWorkKey(RELEASE_KEY), null, LEASES);
+    assertEquals(
+        List.of(
+            new ContainerSpec.VolumeMount(volume, "/workspace"),
+            new ContainerSpec.VolumeMount(volume, "/work/" + RELEASE_KEY)),
+        c.volumeMounts(),
+        "the work volume stays read-write at both paths");
+    assertEquals(
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, Map.of(), "1001"), releaseMounts().withWorkKey(RELEASE_KEY),
+            null, LEASES).volumeMounts(),
+        c.volumeMounts(),
+        "the policy adds views beside the spec, never a mount of it");
+
+    String git = "qits-system-runner-work-rel-qrels-rr-1-git-1a2b3c4d";
+    List<VolumeView> views = SlotPolicy.gitViews(git, RELEASE_KEY);
+    assertEquals(
+        List.of(
+            VolumeView.readOnly(git, "/workspace/git"),
+            VolumeView.readOnly(git, "/work/" + RELEASE_KEY + "/git")),
+        views);
+    assertEquals(
+        "type=volume,source=" + git + ",target=/workspace/git,readonly",
+        views.getFirst().spelling());
+    assertThrows(IllegalArgumentException.class, () -> SlotPolicy.gitViews(git, "rel-../x"));
+    assertThrows(IllegalArgumentException.class, () -> SlotPolicy.gitViews(git, "ws-1"));
+  }
+
+  @Test
+  void thePreparerIsRefusedGitReadOnlyItWritesTheStore() {
+    Optional<String> refused =
+        SlotPolicy.PREPARER.refusal(preparerEntry(gitReadOnly(env())), IMAGES);
+    assertTrue(refused.orElseThrow().contains("preparer"), refused::toString);
+    assertTrue(refused.orElseThrow().contains("GIT_READ_ONLY"), refused::toString);
+    assertFalse(SlotPolicy.PREPARER.gitReadOnly(preparerEntry(gitReadOnly(env()))));
+  }
+
+  @Test
+  void everyTypeButReleaseIsRefusedGitReadOnly() {
+    for (SlotType type : SlotType.values()) {
+      if (type == SlotType.RELEASE) {
+        continue;
+      }
+      LeaseSpec spec =
+          new LeaseSpec(
+              imageOf(type), envOf(type), "1001", new Limits("4g", null, null, null, null),
+              MountPolicy.GIT_READ_ONLY);
+      LeaseEntry entry = entry(type, spec, key(type));
+      SlotPolicy policy = SlotPolicy.of(entry);
+      if (!policy.enabled) {
+        continue;
+      }
+      Optional<String> refused = policy.refusal(entry, IMAGES);
+      assertTrue(
+          refused.orElseThrow().contains("RELEASE request lease's alone"),
+          type + ": " + refused);
+      assertFalse(policy.gitReadOnly(entry), type.toString());
+    }
+  }
+
+  @Test
+  void theMountsLabelOfAReleaseLeaseGainsTheMountPolicyOnlyWhenItHasOne() {
+    TargetVolumes volumes =
+        new TargetVolumes(SystemRunnerIdentity.IDENTITY, "1a2b3c4d", ExternalVolumes.NONE);
+    String work = "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d";
+    assertEquals(
+        volumes.mountsHash(SlotPolicy.RELEASE, work),
+        volumes.mountsHash(SlotPolicy.RELEASE, work, null),
+        "a lease without one keeps the label it had");
+    assertFalse(
+        volumes
+            .mountsHash(SlotPolicy.RELEASE, work)
+            .equals(volumes.mountsHash(SlotPolicy.RELEASE, work, MountPolicy.GIT_READ_ONLY)),
+        "one whose policy came is recreated");
+    assertEquals(
+        "qits-system-runner-work-rel-qrels-rr-1-git-1a2b3c4d", volumes.workGit(RELEASE_KEY));
+    assertFalse(
+        volumes.isWork(volumes.workGit(RELEASE_KEY)),
+        "the git volume is never reported or purged as a work volume of its own");
+    assertTrue(volumes.isWork(work));
+    assertTrue(volumes.isWork("qits-system-runner-work-ws-git-1a2b3c4d"), "a workspace's is");
   }
 
   // --- fixtures ----------------------------------------------------------------------------------

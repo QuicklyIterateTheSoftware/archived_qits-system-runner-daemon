@@ -65,6 +65,9 @@ class LeaseExecsTest {
   private final Set<String> held = new java.util.HashSet<>(Set.of("rel-me", "rel-b"));
   private LeaseExecs execs;
 
+  /** A tmpfs directory of this test's own in /dev/shm: where secret files go (qits-3510). */
+  private Path shmRoot;
+
   @BeforeEach
   void setUp() throws Exception {
     base = dir.resolve("x.").toString();
@@ -114,6 +117,23 @@ class LeaseExecsTest {
             id -> Optional.ofNullable(estate.get(id)),
             held::contains,
             base);
+    shmRoot = Files.createTempDirectory(Path.of("/dev/shm"), "qits-exec-test-");
+    execs.shm(shmRoot.resolve("x.").toString());
+  }
+
+  @AfterEach
+  void removeShmRoot() throws Exception {
+    if (shmRoot == null) {
+      return;
+    }
+    try (var walk = Files.walk(shmRoot)) {
+      for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        p.toFile().setWritable(true);
+        Files.deleteIfExists(p);
+      }
+    } catch (java.io.IOException | java.io.UncheckedIOException racedWithADetachedShell) {
+      // its own INNER removes what it holds
+    }
   }
 
   /**
@@ -449,6 +469,160 @@ class LeaseExecsTest {
     assertEquals(
         "@w L3c=\n@a ZWNobw==\n@a w7w=\nA=eCB5\nB=\nC=w7w=\n",
         LeaseExecs.stdinOf(env, "/w", List.of("echo", "ü")));
+  }
+
+  // --- secrets as files (qits-3510) ------------------------------------------------------------
+
+  private ExecResult startWithFiles(String execId, Map<String, String> env, String... argv) {
+    return execs.answer(
+        new Exec(
+            UUID.randomUUID(), ExecOp.START, L1, execId, List.of(argv), env, work.toString(),
+            null, null, null, null, true));
+  }
+
+  private Path shmOf(String execId) {
+    return shmRoot.resolve("x." + execId);
+  }
+
+  /** Every process of this user whose environment or command line holds {@code value}. */
+  private static List<String> processesHolding(String value) {
+    byte[] needle = value.getBytes(StandardCharsets.UTF_8);
+    List<String> holding = new java.util.ArrayList<>();
+    java.io.File[] procs = new java.io.File("/proc").listFiles((d, n) -> n.matches("[0-9]+"));
+    for (java.io.File proc : procs == null ? new java.io.File[0] : procs) {
+      for (String part : List.of("environ", "cmdline")) {
+        try {
+          byte[] bytes = Files.readAllBytes(proc.toPath().resolve(part));
+          for (int i = 0; i + needle.length <= bytes.length; i++) {
+            if (java.util.Arrays.equals(bytes, i, i + needle.length, needle, 0, needle.length)) {
+              holding.add(proc.getName() + "/" + part);
+              break;
+            }
+          }
+        } catch (java.io.IOException | SecurityException notOurs) {
+          // another user's, or gone
+        }
+      }
+    }
+    return holding;
+  }
+
+  @Test
+  void withSecretFilesASecretIsAFileNamedByKeyFileAndInNoEnvironmentOrCommandLine()
+      throws Exception {
+    Map<String, String> env = new LinkedHashMap<>();
+    env.put("QITS_STEP_TOKEN", "step-token-filed-0123456789");
+    env.put("PLAIN", "plain value");
+    Path ready = dir.resolve("ready");
+    Path go = dir.resolve("go");
+    ExecResult started =
+        startWithFiles(
+            "sf1", env, "sh", "-c",
+            "echo \"file=$QITS_STEP_TOKEN_FILE\"; echo \"var=${QITS_STEP_TOKEN-unset}\";"
+                + " echo \"plain=$PLAIN\"; echo \"read=$(cat \"$QITS_STEP_TOKEN_FILE\")\";"
+                + " : > " + ready + "; i=0; while [ ! -f " + go + " ] && [ $i -lt 400 ]; do"
+                + " sleep 0.05; i=$((i+1)); done");
+    assertEquals(DockerStatus.OK, started.status(), started::toString);
+    assertEquals(1, execs.held(), "still held, to redact a value the command prints");
+    awaitTrue(() -> Files.exists(ready));
+
+    Path secrets = shmOf("sf1");
+    Path file = secrets.resolve("QITS_STEP_TOKEN");
+    assertEquals("rwx------", perms(secrets), "only the command's user enters it");
+    assertEquals("r--------", perms(file), "only its user reads it, nobody writes it");
+    assertEquals("step-token-filed-0123456789", Files.readString(file));
+    assertEquals(
+        List.of(),
+        processesHolding("step-token-filed-0123456789"),
+        "no process's environment or command line holds the value while the command runs");
+    assertFalse(Files.readString(calls).contains("step-token-filed"), "nor a docker argv");
+    assertFalse(
+        Files.readString(calls).contains("c3RlcC10b2tlbi1maWxlZ"), "nor its base64 on one");
+
+    Files.writeString(go, "");
+    assertEquals(new ExecReport("sf1", ExecState.EXITED, 0, false, null), awaitEnd("sf1"));
+    awaitTrue(() -> !Files.exists(secrets));
+    String log = ask(ExecOp.LOG_PAGE, "sf1", null, null, null, 0L, null, true).text();
+    assertEquals(
+        "file=" + file + "\nvar=unset\nplain=plain value\nread=***\n",
+        log,
+        "the variable is gone, the file names it, a value read back is still redacted");
+  }
+
+  @Test
+  void withSecretFilesAValueTheContainerCarriesIsUnsetToo() throws Exception {
+    Path docker = dir.resolve("docker");
+    // the "container" carries its own QITS_STEP_TOKEN, as a spec env would give it
+    Files.writeString(
+        docker,
+        Files.readString(docker)
+            .replace("exec env -i PATH=\"$PATH\" \"$@\"",
+                "exec env -i PATH=\"$PATH\" QITS_STEP_TOKEN=container-value-0123 \"$@\""));
+    startWithFiles(
+        "sf2", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "sh", "-c",
+        "echo \"${QITS_STEP_TOKEN-unset}\"");
+    awaitEnd("sf2");
+    assertEquals("unset\n", ask(ExecOp.LOG_PAGE, "sf2", null, null, null, 0L, null, true).text());
+  }
+
+  @Test
+  void withoutSecretFilesASecretIsInTheEnvironmentAsBeforeAndNoDirectoryIsMade() throws Exception {
+    start("sf3", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "sh", "-c",
+        "echo \"${QITS_STEP_TOKEN_FILE-none}\"");
+    awaitEnd("sf3");
+    assertEquals("none\n", ask(ExecOp.LOG_PAGE, "sf3", null, null, null, 0L, null, true).text());
+    assertFalse(Files.exists(shmOf("sf3")));
+  }
+
+  @Test
+  void aCancelledCommandsSecretFilesAreRemoved() throws Exception {
+    startWithFiles("sf4", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "sleep", "60");
+    awaitTrue(() -> Files.exists(shmOf("sf4").resolve("QITS_STEP_TOKEN")));
+    ExecResult cancelled = ask(ExecOp.CANCEL, "sf4", null, null, null, null);
+    assertEquals(DockerStatus.OK, cancelled.status(), cancelled::toString);
+    assertFalse(Files.exists(shmOf("sf4")), "gone with the cancel, whatever INNER got to do");
+  }
+
+  @Test
+  void secretFilesOutsideATmpfsAreRefusedWith73BeforeAnythingIsWritten() throws Exception {
+    Path disk = Files.createDirectories(dir.resolve("not-shm"));
+    execs.shm(disk.resolve("x.").toString());
+    ExecResult refused =
+        startWithFiles("sf5", Map.of("QITS_STEP_TOKEN", "step-token-abcdef"), "true");
+    assertEquals(DockerStatus.REFUSED, refused.status(), refused::toString);
+    assertTrue(refused.detail().contains("not a tmpfs"), refused.detail());
+    assertTrue(refused.detail().contains("was not started"), refused.detail());
+    assertFalse(Files.exists(disk.resolve("x.sf5")), "no secret file on a disk");
+    assertFalse(Files.exists(ed("sf5")), "and no command");
+    assertEquals(0, execs.held());
+
+    ExecResult noSecret = startWithFiles("sf6", Map.of("PLAIN", "x"), "true");
+    assertEquals(
+        DockerStatus.OK, noSecret.status(), "a command without a secret writes no file anywhere");
+    awaitEnd("sf6");
+  }
+
+  @Test
+  void aSecretAndItsFileVariableBothNamedAreRefused() {
+    Map<String, String> env = new LinkedHashMap<>();
+    env.put("QITS_STEP_TOKEN", "step-token-abcdef");
+    env.put("QITS_STEP_TOKEN_FILE", "/elsewhere");
+    ExecResult refused = startWithFiles("sf7", env, "true");
+    assertEquals(DockerStatus.REFUSED, refused.status());
+    assertTrue(refused.detail().contains("QITS_STEP_TOKEN_FILE"), refused.detail());
+  }
+
+  @Test
+  void withSecretFilesASecretGoesOnStdinAsAnAtSLine() {
+    Map<String, String> env = new LinkedHashMap<>();
+    env.put("A", "x y");
+    env.put("QITS_TOKEN", "t");
+    assertEquals(
+        "@w L3c=\n@a ZWNobw==\nA=eCB5\n@s QITS_TOKEN=dA==\n",
+        LeaseExecs.stdinOf(env, List.of(), "/w", List.of("echo"), true));
+    assertEquals(
+        "@w L3c=\n@a ZWNobw==\nA=eCB5\nQITS_TOKEN=dA==\n",
+        LeaseExecs.stdinOf(env, List.of(), "/w", List.of("echo"), false));
   }
 
   @Test

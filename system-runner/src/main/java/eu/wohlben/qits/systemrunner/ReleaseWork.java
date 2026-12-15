@@ -38,6 +38,16 @@ import org.jboss.logging.Logger;
  * which makes it, labelled as any work volume. A purge removes the volume as before, then the
  * directory with a third helper.
  *
+ * <p><b>A request's git store, read-only to its steps</b> (qits-3510): a request lease whose spec
+ * says {@link eu.wohlben.qits.systemrunner.protocol.MountPolicy#GIT_READ_ONLY} also mounts a second
+ * bound volume, {@code qits-system-runner-work-<work key>-git-<id8>}, bound to {@code <work
+ * key>/git}, read-only over its work volume ({@link #ensureGit}). The directory helper makes {@code
+ * <work key>/git} then too, refusing a symlink there as well, so the bind's source is there before
+ * the request's container is created — which is before the preparer's checkout runs. Only for such a
+ * lease: a request without the policy gets no {@code git} directory, so a checkout that takes the
+ * directory as its lock (before qits-3510's checkout) is not stopped by it. A purge removes this
+ * volume with the work volume, before the directory.
+ *
  * <p>Only while the estate has a preparer: without one a work volume is a plain volume, as before.
  * A plain one made earlier stays plain and is not seen by the preparer.
  *
@@ -56,7 +66,13 @@ final class ReleaseWork {
   /** Where a helper mounts the release work volume. */
   static final String ROOT = SystemRunnerProtocol.PREPARER_WORK_DIR;
 
-  /** {@code sh -c MKDIR sh <key>}: the request's directory, never through a symlink. */
+  /** The directory of a request's git store below its own (qits-3510). */
+  static final String GIT = "git";
+
+  /**
+   * {@code sh -c MKDIR sh <key> [git]}: the request's directory, never through a symlink; with
+   * {@code git} (qits-3510) its {@link #GIT} directory in it too, never through a symlink either.
+   */
   static final String MKDIR =
       "set -e\n"
           + "chown 0:0 "
@@ -68,7 +84,17 @@ final class ReleaseWork {
           + "/$1\n"
           + "if [ -L \"$d\" ]; then echo \"$d is a symlink\" >&2; exit 1; fi\n"
           + "mkdir -p \"$d\"\n"
-          + "chmod 0777 \"$d\"\n";
+          + "chmod 0777 \"$d\"\n"
+          + "if [ \"${2:-}\" = "
+          + GIT
+          + " ]; then\n"
+          + "  g=$d/"
+          + GIT
+          + "\n"
+          + "  if [ -L \"$g\" ]; then echo \"$g is a symlink\" >&2; exit 1; fi\n"
+          + "  mkdir -p \"$g\"\n"
+          + "  chmod 0777 \"$g\"\n"
+          + "fi\n";
 
   /** {@code sh -c REMOVE sh <key>}: the request's directory, gone. */
   static final String REMOVE = "rm -rf -- \"" + ROOT + "/$1\"\n";
@@ -179,6 +205,67 @@ final class ReleaseWork {
   }
 
   /**
+   * The bound git volume of {@code workKey} (qits-3510): {@code <work key>/git} made by the
+   * directory helper, every time, so a symlink planted there since is refused before a container
+   * mounts it, and the volume {@code qits-system-runner-work-<work key>-git-<id8>} bound to it when
+   * it is not there. One already bound elsewhere is refused, never mounted. Only after {@link
+   * #ensure} made the work volume bound. Empty when it is there, else why not.
+   */
+  Optional<String> ensureGit(ContainersDriver driver, String workKey, Duration deadline) {
+    if (!madeKeys.contains(workKey)) {
+      return Optional.of(
+          "the work volume of " + workKey + " is not bound into " + volume()
+              + ", so its git store cannot be mounted read-only");
+    }
+    String name;
+    try {
+      name = volumes.workGit(workKey);
+    } catch (RuntimeException e) {
+      return Optional.of(e.getMessage());
+    }
+    Optional<String> image = ownImage.get();
+    if (image.isEmpty()) {
+      return Optional.of(
+          "system-runner knows no image of its own to make the release work directory with");
+    }
+    RunnerDocker.Result where =
+        docker.run(DockerArgv.volumeInspect(docker.binary(), volume(), "{{.Mountpoint}}"));
+    String mountpoint = where.stdout() == null ? "" : where.stdout().strip();
+    if (!where.ok() || !mountpoint.startsWith("/")) {
+      return Optional.of(
+          "docker did not say where " + volume() + " is: " + LeaseLauncher.brief(where.detail()));
+    }
+    RunnerDocker.Result made = docker.run(mkdirArgv(image.get(), workKey, true), deadline);
+    if (!made.ok()) {
+      return Optional.of(
+          "could not make the git directory of " + workKey + ": "
+              + LeaseLauncher.brief(made.detail()));
+    }
+    String device = mountpoint + "/" + workKey + "/" + GIT;
+    Optional<String> bound;
+    try {
+      bound = device(name);
+    } catch (RuntimeException e) {
+      return Optional.of(e.getMessage());
+    }
+    if (bound.isPresent()) {
+      return bound.get().equals(device)
+          ? Optional.empty()
+          : Optional.of(
+              "the volume " + name + " is not bound to " + device + ", so it is not mounted");
+    }
+    RunnerDocker.Result created =
+        docker.run(bindArgv(image.get(), name, device, workKey), deadline);
+    if (!created.ok()) {
+      return Optional.of(
+          "docker could not create the volume " + name + ": "
+              + LeaseLauncher.brief(created.detail()));
+    }
+    LOG.infof("system-runner made the git volume %s, bound to %s/%s/%s", name, volume(), workKey, GIT);
+    return Optional.empty();
+  }
+
+  /**
    * The device a volume is bound to ({@code ""} for a plain one), or empty when there is no such
    * volume. Throws when docker cannot say.
    */
@@ -199,9 +286,31 @@ final class ReleaseWork {
   }
 
   /**
-   * The directory of {@code workKey} removed, after its purge removed its volume. Nothing when
-   * there is no release work volume. Never throws; a failure is logged.
+   * The directory of {@code workKey} removed, after its purge removed its volume: first its bound
+   * git volume (qits-3510), when there is one, then the directory. Nothing more when there is no
+   * release work volume. Never throws; a failure is logged.
    */
+  void remove(ContainersDriver driver, String workKey, Duration deadline) {
+    removeGit(driver, workKey, deadline);
+    remove(workKey, deadline);
+  }
+
+  /** The bound git volume of {@code workKey} removed; one that is not there counts as gone. */
+  private void removeGit(ContainersDriver driver, String workKey, Duration deadline) {
+    try {
+      String name = volumes.workGit(workKey);
+      ContainersDriver.OpResult gone = driver.removeVolume(name, deadline);
+      if (gone.ok()) {
+        LOG.infof("system-runner purged %s", name);
+      } else if (!TargetVolumes.absent(gone.detail())) {
+        LOG.warnf("system-runner could not purge %s: %s", name, gone.detail());
+      }
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner could not purge the git volume of %s: %s", workKey, e);
+    }
+  }
+
+  /** {@link #remove(ContainersDriver, String, Duration)}'s directory alone. */
   void remove(String workKey, Duration deadline) {
     madeKeys.remove(workKey);
     plain.remove(workKey);
@@ -228,12 +337,19 @@ final class ReleaseWork {
 
   /** The helper that makes the directory: root, the release work volume at {@link #ROOT}. */
   List<String> mkdirArgv(String image, String workKey) {
+    return mkdirArgv(image, workKey, false);
+  }
+
+  /** {@link #mkdirArgv(String, String)}, with the request's {@link #GIT} directory when {@code git}. */
+  List<String> mkdirArgv(String image, String workKey, boolean git) {
+    List<String> args =
+        git ? List.of("-c", MKDIR, "sh", workKey, GIT) : List.of("-c", MKDIR, "sh", workKey);
     return HostRunArgv.render(
         docker.binary(),
         helper(image)
             .volume(volume() + ":" + ROOT)
             .entrypoint("/bin/sh")
-            .args("-c", MKDIR, "sh", workKey)
+            .args(args)
             .build());
   }
 

@@ -30,6 +30,11 @@ import java.util.UUID;
  * @param execIds {@link ExecOp#STATES}: the commands to report, as qits-system knows them; the
  *     runner never lists them itself. Empty
  *     reports none; else empty
+ * @param secretFiles {@link ExecOp#START} (qits-3510): the variables {@link SecretKeys} names
+ *     secret reach the command as files, never in its environment. Each is written to {@code
+ *     /dev/shm/qits-exec.<execId>/<KEY>} (directory 0700, file 0400) and the command gets {@code
+ *     <KEY>_FILE} naming it instead; the directory is removed when the command ends. False, and
+ *     absent on the wire, is every variable in the environment as before
  */
 public record Exec(
     UUID requestId,
@@ -42,8 +47,27 @@ public record Exec(
     Long offset,
     String workKey,
     Boolean secretEnv,
-    List<String> execIds)
+    List<String> execIds,
+    boolean secretFiles)
     implements SystemRunnerMessage {
+
+  /** An exec frame whose secrets, if any, go into the command's environment. */
+  public Exec(
+      UUID requestId,
+      ExecOp op,
+      String leaseId,
+      String execId,
+      List<String> argv,
+      Map<String, String> env,
+      String workdir,
+      Long offset,
+      String workKey,
+      Boolean secretEnv,
+      List<String> execIds) {
+    this(
+        requestId, op, leaseId, execId, argv, env, workdir, offset, workKey, secretEnv, execIds,
+        false);
+  }
 
   /** An exec frame that names no commands to report. */
   public Exec(
@@ -125,6 +149,8 @@ public record Exec(
         + secretEnv
         + ", execIds="
         + execIds
+        + ", secretFiles="
+        + secretFiles
         + "]";
   }
 }
