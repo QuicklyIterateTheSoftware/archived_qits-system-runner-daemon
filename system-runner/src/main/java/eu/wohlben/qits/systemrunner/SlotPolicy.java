@@ -86,6 +86,11 @@ import java.util.Set;
  *   The lease network is the runner's own bridge {@code qits-system-runner-leases-<id8>} ({@link
  *   LeaseNetwork}, qits-2269), the network at {@code docker create}.
  *
+ *   IMAGE_BUILD_GIT (qits-3952): an IMAGE_BUILD lease whose entry names a repository. IMAGE_BUILD
+ *   in every cell but these: no work volume and no work key, and its wrapper first fetches the
+ *   commit QITS_IMAGE_BUILD_GIT_SHA of QITS_IMAGE_BUILD_GIT_URL into the container's /tmp and
+ *   builds from there. It needs no volume, so qits-system places it on any release target.
+ *
  *   Not a lease's, so not in the table: the builder a CI lease dials ({@link BuildPlane}) and the
  *   runner's own successor ({@link SystemRunnerDomain#successorDns()}) get 100.96.0.1 first where
  *   the node tunnel's DNS answers too (qits-2090), never the edge's VIP.
@@ -271,6 +276,30 @@ enum SlotPolicy {
       false,
       RunNetwork.LEASE,
       SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
+      false,
+      NodeArtifacts.LEASE_NETWORK),
+  /**
+   * An image build from the git host (qits-3952): {@link #IMAGE_BUILD} without a work volume. The
+   * entry names a repository and the spec the commit ({@link
+   * SystemRunnerProtocol#IMAGE_BUILD_GIT_SHA}); the wrapper fetches that commit into the
+   * container's {@code /tmp} and builds there ({@link #imageBuildWrapper(ImageBuild, Map,
+   * boolean)}). With no volume to hold it, the lease may run on any release target.
+   */
+  IMAGE_BUILD_GIT(
+      SlotType.IMAGE_BUILD,
+      true,
+      false,
+      false,
+      List.of(),
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      RunNetwork.LEASE,
+      null,
       false,
       NodeArtifacts.LEASE_NETWORK);
 
@@ -532,7 +561,18 @@ enum SlotPolicy {
 
   /** The policy of {@code entry}: {@link #PREPARER} for a release preparer, else its type's. */
   static SlotPolicy of(LeaseEntry entry) {
+    if (gitImageBuild(entry)) {
+      return IMAGE_BUILD_GIT;
+    }
     return entry.slotType() == SlotType.RELEASE && entry.preparer() ? PREPARER : of(entry.slotType());
+  }
+
+  /**
+   * Whether {@code entry} is an image build from the git host (qits-3952): an IMAGE_BUILD entry
+   * that names a repository. qits-system names one only on such a lease, and then no work key.
+   */
+  static boolean gitImageBuild(LeaseEntry entry) {
+    return entry.slotType() == SlotType.IMAGE_BUILD && entry.repository() != null;
   }
 
   /** Whether this is the release preparer's policy (qits-3601). */
@@ -611,6 +651,12 @@ enum SlotPolicy {
       if (spec.env().containsKey(SystemRunnerProtocol.RELEASE_STEP)) {
         return Optional.of(
             "an IMAGE_BUILD lease may not set " + SystemRunnerProtocol.RELEASE_STEP);
+      }
+      if (this == IMAGE_BUILD_GIT) {
+        Optional<String> git = gitRefusal(entry);
+        if (git.isPresent()) {
+          return git;
+        }
       }
     }
     String user = spec.user();
@@ -729,7 +775,7 @@ enum SlotPolicy {
     if (injectsBuildkitHost && (build == null || build.buildkitHost() == null)) {
       throw new IllegalStateException("a " + type + " lease needs its build plane");
     }
-    if (this == IMAGE_BUILD && imageBuild == null) {
+    if (type == SlotType.IMAGE_BUILD && imageBuild == null) {
       throw new IllegalStateException("an IMAGE_BUILD lease needs its imageBuild");
     }
     ContainerSpec.Builder b =
@@ -802,8 +848,9 @@ enum SlotPolicy {
       b.entrypoint("/bin/sh")
           .args("-c", script == null || script.isBlank() ? HOLD_WRAPPER : STEP_WRAPPER);
     }
-    if (this == IMAGE_BUILD) {
-      b.entrypoint("/bin/sh").args("-c", imageBuildWrapper(imageBuild, nodeArtifacts));
+    if (type == SlotType.IMAGE_BUILD) {
+      b.entrypoint("/bin/sh")
+          .args("-c", imageBuildWrapper(imageBuild, nodeArtifacts, this == IMAGE_BUILD_GIT));
     }
     if (preparer()) {
       b.mount(mounts.workVolume(), SystemRunnerProtocol.PREPARER_WORK_DIR);
@@ -916,17 +963,34 @@ enum SlotPolicy {
    * empty one, suppresses the node-mirror value for the same key.
    */
   static String imageBuildWrapper(ImageBuild b, Map<String, String> nodeArtifacts) {
-    String workdir =
-        b.worktree() == null ? WORKSPACE_TARGET : WORKSPACE_TARGET + "/" + b.worktree();
+    return imageBuildWrapper(b, nodeArtifacts, false);
+  }
+
+  /**
+   * {@link #imageBuildWrapper(ImageBuild, Map)}, from the git host when {@code git} (qits-3952,
+   * {@link #IMAGE_BUILD_GIT}): the wrapper fetches the one commit {@link
+   * SystemRunnerProtocol#IMAGE_BUILD_GIT_SHA} of {@link SystemRunnerProtocol#IMAGE_BUILD_GIT_URL}
+   * into a new repository in the container's {@code /tmp}, checks it out, removes {@code .git} and
+   * builds there with the same context, Dockerfile, args, cache and output a worktree build has.
+   * The token answers git for the address's host alone and is unset before {@code buildctl}.
+   */
+  static String imageBuildWrapper(ImageBuild b, Map<String, String> nodeArtifacts, boolean git) {
     String context = b.context() == null ? "." : b.context();
     String dockerfile = b.dockerfile() == null ? "Dockerfile" : b.dockerfile();
     StringBuilder s = new StringBuilder();
     s.append("set -eu\n");
     s.append("exec 2>&1\n");
-    s.append("cd ").append(shellQuote(workdir)).append(" || exit 1\n");
+    if (git) {
+      s.append(GIT_CONTEXT);
+    } else {
+      String workdir =
+          b.worktree() == null ? WORKSPACE_TARGET : WORKSPACE_TARGET + "/" + b.worktree();
+      s.append("_src=''\n");
+      s.append("cd ").append(shellQuote(workdir)).append(" || exit 1\n");
+    }
     s.append("_cfg=''\n");
     s.append("_meta=$(mktemp /tmp/qits-build-meta.XXXXXX)\n");
-    s.append("trap 'rm -rf -- \"$_cfg\" \"$_meta\"' EXIT\n");
+    s.append("trap 'rm -rf -- \"$_cfg\" \"$_meta\" ${_src:+\"$_src\"}' EXIT\n");
     s.append("if [ -n \"${")
         .append(SystemRunnerProtocol.IMAGE_BUILD_REGISTRY_AUTH)
         .append(":-}\" ]; then\n");
@@ -1009,6 +1073,103 @@ enum SlotPolicy {
     s.append("fi\n");
     return s.toString();
   }
+
+  /**
+   * The start of a git-context build's wrapper (qits-3952): checks the address and the commit,
+   * fetches that commit alone (depth 1, three tries) with the token as git's credential for the
+   * address's host only, checks it out in a new directory in {@code /tmp}, removes {@code .git}
+   * and changes into it. A wrong address or commit exits 2; a fetch that fails, 1.
+   */
+  static final String GIT_CONTEXT =
+      "_url=${"
+          + SystemRunnerProtocol.IMAGE_BUILD_GIT_URL
+          + ":-}\n"
+          + "_sha=${"
+          + SystemRunnerProtocol.IMAGE_BUILD_GIT_SHA
+          + ":-}\n"
+          + "case \"$_url\" in\n"
+          + "  https://?*) ;;\n"
+          + "  *) echo 'qits-system-runner: the image build names no https git address' >&2; exit 2 ;;\n"
+          + "esac\n"
+          + "case \"${_url#https://}\" in\n"
+          + "  *[!A-Za-z0-9._~:/%-]* | *//* | */./* | */../* | */. | */..)\n"
+          + "    echo 'qits-system-runner: the image build git address holds what a git address never holds' >&2; exit 2 ;;\n"
+          + "esac\n"
+          + "case \"$_sha\" in\n"
+          + "  *[!0-9a-f]* | '') echo 'qits-system-runner: the image build names no commit id' >&2; exit 2 ;;\n"
+          + "esac\n"
+          + "[ \"${#_sha}\" -eq 40 ] || { echo 'qits-system-runner: the image build names no commit id' >&2; exit 2; }\n"
+          + "_host=${_url#https://}\n"
+          + "_host=${_host%%/*}\n"
+          + "_src=$(mktemp -d /tmp/qits-build-src.XXXXXX)\n"
+          + "trap 'rm -rf -- \"$_src\"' EXIT\n"
+          + "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0\n"
+          + "_git() {\n"
+          + "  git -c credential.helper= -c safe.directory='*' -c advice.detachedHead=false \\\n"
+          + "    -c \"credential.https://$_host.helper=!f() { [ \\\"\\$1\\\" = get ] || return 0; echo username=qits-image-build;"
+          + " echo \\\"password=\\$"
+          + SystemRunnerProtocol.IMAGE_BUILD_GIT_TOKEN
+          + "\\\"; }; f\" \"$@\"\n"
+          + "}\n"
+          + "echo \"qits-system-runner: building $_sha of ${_url#https://*/}\"\n"
+          + "_git init --quiet --template= -- \"$_src\"\n"
+          + "_n=0\n"
+          + "until _git -C \"$_src\" fetch --quiet --depth 1 --no-tags -- \"$_url\" \"+$_sha:refs/qits/build\"; do\n"
+          + "  _n=$((_n + 1))\n"
+          + "  [ \"$_n\" -lt 3 ] || { echo \"qits-system-runner: the git host did not serve $_sha\" >&2; exit 1; }\n"
+          + "  sleep 5\n"
+          + "done\n"
+          + "unset "
+          + SystemRunnerProtocol.IMAGE_BUILD_GIT_TOKEN
+          + "\n"
+          + "_git -C \"$_src\" checkout --quiet --detach \"$_sha\"\n"
+          + "[ \"$(_git -C \"$_src\" rev-parse HEAD)\" = \"$_sha\" ] || { echo \"qits-system-runner: the checkout is not at $_sha\" >&2; exit 1; }\n"
+          + "rm -rf -- \"$_src/.git\"\n"
+          + "cd \"$_src\"\n";
+
+  /**
+   * Why an {@link #IMAGE_BUILD_GIT} entry may not run (qits-3952); empty when it may. Its build
+   * names no worktree and no output directory (there is no volume to hold either), and its spec the
+   * git address, a 40-digit commit and the token.
+   */
+  static Optional<String> gitRefusal(LeaseEntry entry) {
+    ImageBuild b = entry.imageBuild();
+    if (b != null && b.worktree() != null) {
+      return Optional.of("an image build from the git host names no worktree");
+    }
+    if (b != null && b.outputDir() != null) {
+      return Optional.of("an image build from the git host exports nothing: it has no volume");
+    }
+    Map<String, String> env = entry.spec().env();
+    String url = env.get(SystemRunnerProtocol.IMAGE_BUILD_GIT_URL);
+    if (url == null || !GIT_URL.matcher(url).matches() || url.indexOf("//", "https://".length()) >= 0
+        || url.contains("/./")
+        || url.contains("/../")
+        || url.endsWith("/.")
+        || url.endsWith("/..")) {
+      return Optional.of(
+          "an image build from the git host needs an https address in "
+              + SystemRunnerProtocol.IMAGE_BUILD_GIT_URL);
+    }
+    String sha = env.get(SystemRunnerProtocol.IMAGE_BUILD_GIT_SHA);
+    if (sha == null || !GIT_SHA.matcher(sha).matches()) {
+      return Optional.of(
+          "an image build from the git host needs a commit id in "
+              + SystemRunnerProtocol.IMAGE_BUILD_GIT_SHA);
+    }
+    String token = env.get(SystemRunnerProtocol.IMAGE_BUILD_GIT_TOKEN);
+    if (token == null || token.isBlank()) {
+      return Optional.of(
+          "an image build from the git host needs a token in "
+              + SystemRunnerProtocol.IMAGE_BUILD_GIT_TOKEN);
+    }
+    return Optional.empty();
+  }
+
+  private static final java.util.regex.Pattern GIT_URL =
+      java.util.regex.Pattern.compile("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%-]+");
+  private static final java.util.regex.Pattern GIT_SHA =
+      java.util.regex.Pattern.compile("[0-9a-f]{40}");
 
   private static String shellQuote(String value) {
     return "'" + value.replace("'", "'\\''") + "'";

@@ -116,6 +116,21 @@ public final class SystemRunnerProtocol {
    */
   public static final String IMAGE_BUILD_REGISTRY_AUTH = "QITS_IMAGE_BUILD_REGISTRY_AUTH";
 
+  /**
+   * qits-3952: an {@link SlotType#IMAGE_BUILD} lease whose entry names a {@code repository} builds
+   * from the git host, not from a work volume. These three spec variables say from where: the
+   * repository's https git address, the commit (40 hex digits) and a token that may read it. The
+   * wrapper fetches that one commit into the container's {@code /tmp} and builds there; the token
+   * reaches git alone and is unset before {@code buildctl} starts.
+   */
+  public static final String IMAGE_BUILD_GIT_URL = "QITS_IMAGE_BUILD_GIT_URL";
+
+  /** The commit of a git-context image build (qits-3952). */
+  public static final String IMAGE_BUILD_GIT_SHA = "QITS_IMAGE_BUILD_GIT_SHA";
+
+  /** The token a git-context image build fetches with (qits-3952). */
+  public static final String IMAGE_BUILD_GIT_TOKEN = "QITS_IMAGE_BUILD_GIT_TOKEN";
+
   /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
   public static final int MAX_RUNNING_EXECS = 4;
 

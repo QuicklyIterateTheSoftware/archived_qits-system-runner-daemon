@@ -128,6 +128,11 @@ change to that table, reviewed as one, with the test cell beside it.
   tested for real (`LeaseExecsTest`), and by hand on busybox and bash: busybox needs `setsid`, its
   `set -m` does nothing without a terminal. Never add an option that puts a value on a command
   line.
+- **An image build that names a repository builds from git** (qits-3952, `SlotPolicy.IMAGE_BUILD_GIT`):
+  no work volume. Its wrapper fetches the one commit `QITS_IMAGE_BUILD_GIT_SHA` of
+  `QITS_IMAGE_BUILD_GIT_URL` with `QITS_IMAGE_BUILD_GIT_TOKEN` into the container's `/tmp`, drops
+  `.git`, unsets the token and runs the same `buildctl` there. One that names a worktree still builds
+  from its work volume.
 - **An entry's `memory` is applied in place** (qits-3601): `docker update --memory --memory-swap
   2×`, never a recreate; the inventory reports `memoryLimitBytes` from `HostConfig.Memory`.
 - **The preparer** (qits-3601): a RELEASE entry with `role: PREPARER` runs under `SlotPolicy.PREPARER`
