@@ -411,12 +411,13 @@ final class LeaseLauncher {
 
   /**
    * Whether a RELEASE lease's work volume is made bound into the release work volume: while the
-   * estate has a preparer ({@link ReleaseWork#active}, qits-3601).
+   * estate has a preparer, or on a node where one ran ({@link ReleaseWork#binds}, qits-3601,
+   * qits-3956).
    */
   private boolean bound(LeaseEntry entry) {
-    return releaseWork.active()
-        && entry.workVolume() != null
-        && entry.workVolume().startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX);
+    return entry.workVolume() != null
+        && entry.workVolume().startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)
+        && releaseWork.binds();
   }
 
   /** Stop and remove the lease's container, if there is one: the lease is over. */

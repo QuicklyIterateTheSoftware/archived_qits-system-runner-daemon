@@ -1666,9 +1666,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (purged.contains(volume)) {
         continue;
       }
-      if (releaseWork.active() && key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX)) {
+      if (key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX) && releaseWork.binds()) {
         // qits-3601: bound into the release work volume, where the preparer reaches it. One that is
         // there already is still asked once, after a restart too, so its directory counts as made.
+        // qits-3956: also while the preparer is replaced, on a node where one ran (binds).
         releaseWork
             .ensure(session.driver(), key, docker.deadline())
             .ifPresent(

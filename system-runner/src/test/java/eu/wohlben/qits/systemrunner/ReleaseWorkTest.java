@@ -106,6 +106,31 @@ class ReleaseWorkTest {
     assertEquals("/bin/true", bind.get(bind.indexOf("--entrypoint") + 1));
   }
 
+  /**
+   * qits-3956: a node where a preparer ran binds request volumes while the preparer is replaced (no
+   * preparer in the estate for a moment); only a node that never ran one makes them plain.
+   */
+  @Test
+  void aNodeWhereAPreparerRanBindsWhileItIsReplaced() throws Exception {
+    absent(ROOT);
+    assertFalse(work.binds(), "no preparer, never one: plain, as before");
+    work.active(true);
+    assertTrue(work.binds(), "a preparer runs");
+    work.active(false);
+    docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
+    assertTrue(work.binds(), "its release work volume is there: a preparer ran");
+    absent(ROOT);
+    assertTrue(work.binds(), "kept: one that ran is not forgotten in a gap");
+  }
+
+  @Test
+  void aNodeWhoseDockerCannotSayIsAskedAgain() throws Exception {
+    docker.answerFor("volume-inspect", ROOT, 1, "", "Cannot connect to the Docker daemon");
+    assertFalse(work.binds(), "as before qits-3956");
+    docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
+    assertTrue(work.binds(), "asked again, not kept");
+  }
+
   @Test
   void aVolumeThatIsThereAlreadyIsKeptAsItIs() throws Exception {
     docker.answerFor("volume-inspect", WORK, 0, WORK + "|\n", "");
