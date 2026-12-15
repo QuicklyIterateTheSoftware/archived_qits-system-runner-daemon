@@ -46,7 +46,7 @@
              of 2026-11-13 that every component talking to docker runs on it. Published by
              qits-containers-javalib; plain Java, so native-image neutral. A first adoption, so this
              pin was set by hand; the maintenance bump moves it from here on. -->
-        <qits.containers-driver.version>2026.1215.204750</qits.containers-driver.version>
+        <qits.containers-driver.version>2026.1215.205453</qits.containers-driver.version>
 
         <!-- qits-observability's LOG_EXPORT row needs "an empty telemetry buffer" recorded, which
              lands only at this version (qits-1163) — newer than the one qits-runner-toolkit-contracts
