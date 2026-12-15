@@ -211,7 +211,8 @@ class MemorySamplerTest {
     events(root, 9, 292);
     Files.writeString(tmp.resolve("meminfo"), "MemTotal:       16777216 kB\n");
     MemorySampler sampler =
-        new MemorySampler(new CgroupSettings(root, vmstat), BuildkitSettings.DEFAULTS.memoryCapBytes());
+        new MemorySampler(
+            new CgroupSettings(root, vmstat), BuildkitSettings.DEFAULTS.budget(null).memoryBytes());
     sampler.sample(List.of());
     assertEquals(new NodeMemory(292L, 297L, null, 16777216L * 1024, 8L << 30), sampler.node());
   }
@@ -230,8 +231,8 @@ class MemorySamplerTest {
     MemorySampler sampler =
         new MemorySampler(
             new CgroupSettings(tmp.resolve("not-bound"), tmp.resolve("no-vmstat")),
-            four.memoryCapBytes(),
-            four.concurrentBuilds());
+            four.budget(null).memoryBytes(),
+            four.budget(null).width());
     sampler.sample(List.of());
     assertEquals(new NodeMemory(null, null, null, null, 32L << 30, 4), sampler.node());
   }

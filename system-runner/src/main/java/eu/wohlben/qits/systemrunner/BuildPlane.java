@@ -80,9 +80,9 @@ import org.jboss.logging.Logger;
  * made with {@code docker create} and started only after its joins ({@link LeaseLauncher}). A second
  * network on the builder would need the same order.
  *
- * <p><b>Under a memory cap</b> (qits-2503): {@code --memory} {@link
- * BuildkitSettings#memoryCapBytes()}, {@code …_BUILDER_CONCURRENT_BUILDS} × 8 GiB, and no {@code
- * --memory-swap}. The builds a CI lease sends here — a native-image {@code RUN} takes up to 8 GiB —
+ * <p><b>Under a memory cap</b> (qits-2503): {@code --memory} {@link #memoryCapBytes()} — the
+ * node's release memory as the {@code Ack} names it, else {@code …_BUILDER_CONCURRENT_BUILDS} × 8
+ * GiB (qits-3957, {@link BuildkitSettings#budget}) — and no {@code --memory-swap}. The builds a CI lease sends here — a native-image {@code RUN} takes up to 8 GiB —
  * run in the builder's cgroup, outside the lease's own cap, so without one they were memory no
  * placement could count; the runner reports the cap as the node's {@code builderMemoryBytes}. The
  * cap joined the stamp, so the release carrying it changed every existing builder's stamp once, and
@@ -372,6 +372,12 @@ final class BuildPlane {
   /** The node's image cache the builder pulls through first (qits-3005); null while none. */
   private final NodeCache nodeCache;
 
+  /** The node's release memory in MB as the latest {@code Ack} named it (qits-3957); null: none. */
+  private final Integer releaseMemoryMb;
+
+  /** The builder's memory and gate width under {@link #releaseMemoryMb} (qits-3957). */
+  private final BuildkitSettings.Budget budget;
+
   private final Names names;
   private final String toml;
   private final Supplier<List<String>> resolvers;
@@ -413,7 +419,8 @@ final class BuildPlane {
       BuildkitSettings settings,
       int slots,
       Supplier<List<String>> resolvers) {
-    this(identity, targetId, docker, settings, slots, settings.registryMirrors(), null, resolvers);
+    this(
+        identity, targetId, docker, settings, slots, settings.registryMirrors(), null, null, resolvers);
   }
 
   private BuildPlane(
@@ -424,8 +431,11 @@ final class BuildPlane {
       int slots,
       List<String> registryMirrors,
       NodeCache nodeCache,
+      Integer releaseMemoryMb,
       Supplier<List<String>> resolvers) {
     this.resolvers = resolvers;
+    this.releaseMemoryMb = releaseMemoryMb;
+    this.budget = settings.budget(releaseMemoryMb);
     this.identity = identity;
     this.targetId = targetId;
     this.docker = docker;
@@ -478,7 +488,7 @@ final class BuildPlane {
           }
         });
     return new BuildPlane(
-        identity, targetId, docker, settings, slots, merged, nodeCache, resolvers);
+        identity, targetId, docker, settings, slots, merged, nodeCache, releaseMemoryMb, resolvers);
   }
 
   /**
@@ -495,7 +505,15 @@ final class BuildPlane {
       return this;
     }
     return new BuildPlane(
-        identity, targetId, docker, settings, slots, registryMirrors, cache, resolvers);
+        identity,
+        targetId,
+        docker,
+        settings,
+        slots,
+        registryMirrors,
+        cache,
+        releaseMemoryMb,
+        resolvers);
   }
 
   /** The node cache this plane's toml puts first; null while there is none. */
@@ -519,7 +537,41 @@ final class BuildPlane {
       return this;
     }
     return new BuildPlane(
-        identity, targetId, docker, settings, ackSlots, registryMirrors, nodeCache, resolvers);
+        identity,
+        targetId,
+        docker,
+        settings,
+        ackSlots,
+        registryMirrors,
+        nodeCache,
+        releaseMemoryMb,
+        resolvers);
+  }
+
+  /**
+   * A plane whose builder follows the node's release memory, {@code mb} as the {@code Ack} names it
+   * ({@code builderMemory}, qits-3957): the builder runs under the whole figure and its gate lets in
+   * as many builds as it holds ({@link BuildkitSettings#budget}). Null — a host that names none, or
+   * a node that offers no release memory — is the environment's builder. A changed figure moves
+   * the cap and so the stamp: a raised one is applied in place under running builds ({@link
+   * #raiseInPlace}), a lowered one waits for {@link #ensure}'s idle-only replacement, so no running
+   * build is killed. Answers this plane when the figure did not change.
+   */
+  BuildPlane withReleaseMemory(Integer mb) {
+    Integer figure = mb == null || mb <= 0 ? null : mb;
+    if (java.util.Objects.equals(figure, releaseMemoryMb)) {
+      return this;
+    }
+    return new BuildPlane(
+        identity,
+        targetId,
+        docker,
+        settings,
+        slots,
+        registryMirrors,
+        nodeCache,
+        figure,
+        resolvers);
   }
 
   /** buildkitd.toml: the worker table, the DNS override, then one merged table per registry host. */
@@ -566,11 +618,17 @@ final class BuildPlane {
   }
 
   /**
-   * {@code …_BUILDER_CONCURRENT_BUILDS}: the width of qits-ci-daemon's target-wide build gate a CI
-   * lease is handed as {@code QITS_CI_BUILDER_SLOTS} ({@link SlotPolicy}).
+   * The width of qits-ci-daemon's target-wide build gate a CI lease is handed as {@code
+   * QITS_CI_BUILDER_SLOTS} ({@link SlotPolicy}): as many builds as the node's release memory holds,
+   * capped by {@code …_BUILDER_CONCURRENT_BUILDS} (qits-3957, {@link BuildkitSettings#budget}).
    */
   int concurrentBuilds() {
-    return settings.concurrentBuilds();
+    return budget.width();
+  }
+
+  /** The builder's {@code --memory} (qits-2503), following the node's release memory (qits-3957). */
+  long memoryCapBytes() {
+    return budget.memoryBytes();
   }
 
   String toml() {
@@ -611,7 +669,7 @@ final class BuildPlane {
    * empty-resolver one included, and each builder was replaced the way a bumped image is.
    */
   String configuredStamp(List<String> dns) {
-    return stamp(settings.image(), toml, dns, settings.memoryCapBytes());
+    return stamp(settings.image(), toml, dns, memoryCapBytes());
   }
 
   /**
@@ -890,7 +948,7 @@ final class BuildPlane {
     if (!running.image().equals(image())) {
       changed.add("image " + running.image() + " -> " + image());
     }
-    long memory = settings.memoryCapBytes();
+    long memory = memoryCapBytes();
     if (running.memory() >= 0 && running.memory() != memory) {
       changed.add("memory " + running.memory() + " -> " + memory);
     }
@@ -914,7 +972,8 @@ final class BuildPlane {
 
   /**
    * Raise a kept stale builder's memory cap to the configured one in place (qits-2503), so a raised
-   * {@code …_BUILDER_CONCURRENT_BUILDS} or {@link BuildkitSettings#MEMORY_PER_BUILD} takes effect
+   * release memory (qits-3957), {@code …_BUILDER_CONCURRENT_BUILDS} or {@link
+   * BuildkitSettings#MEMORY_PER_BUILD} takes effect
    * under running builds instead of at the next gap. Only ever up: a {@code HostConfig.Memory} at or
    * above the cap — {@code 0}, docker's "no limit", included — or an unreadable one is left alone,
    * and a lower cap waits for the replacement, since it could OOM a running build. One {@code docker
@@ -923,7 +982,7 @@ final class BuildPlane {
    * the cap.
    */
   boolean raiseInPlace(Running running) {
-    long cap = settings.memoryCapBytes();
+    long cap = memoryCapBytes();
     if (running.detail() != null || running.memory() < 0) {
       return false;
     }
@@ -1040,7 +1099,7 @@ final class BuildPlane {
    * The same, with one {@code --dns} per resolver right after {@code --network} — rendered by the
    * driver's {@link HostRunArgv}, whose options keep the order they are added in. Throws when a
    * value fails the driver's belts (a resolver that is not an address literal). The builder runs
-   * under {@code --memory} {@link BuildkitSettings#memoryCapBytes()} (qits-2503), with no {@code
+   * under {@code --memory} {@link #memoryCapBytes()} (qits-2503, qits-3957), with no {@code
    * --memory-swap}.
    */
   List<String> runArgv(String stamp, List<String> dns) {
@@ -1054,7 +1113,7 @@ final class BuildPlane {
         run.label(stampLabel(), stamp)
             .privileged()
             .restart("unless-stopped")
-            .memory(String.valueOf(settings.memoryCapBytes()))
+            .memory(String.valueOf(memoryCapBytes()))
             .volume(names.stateVolume() + ":/var/lib/buildkit")
             .env("BUILDKITD_TOML", toml)
             .entrypoint("/bin/sh")

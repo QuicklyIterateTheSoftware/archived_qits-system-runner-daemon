@@ -115,10 +115,10 @@ read-only); without it every cgroup-derived fact is null, never an error.
   `memory.max`, null when `max`), and `node.memoryTotalBytes` (`/proc/meminfo`'s `MemTotal`,
   qits-2362: the figure left to size a bare host by — localhost, a workstation — whose root
   cgroup is always `max`), and `node.builderMemoryBytes` (qits-2503: the shared builder's
-  `--memory` cap, `_BUILDER_CONCURRENT_BUILDS` × 8 GiB — configuration, reported whether or not the
-  builder exists, because its builds run outside every lease's cap), and
-  `node.builderConcurrentBuilds` (qits-2568: the builder gate's width, `_BUILDER_CONCURRENT_BUILDS`
-  — placement lets at most that many plus one image-building CI leases onto the target). Last,
+  `--memory` cap — the node's release memory the `Ack` names, else `_BUILDER_CONCURRENT_BUILDS` × 8
+  GiB, qits-3957 — configuration, reported whether or not the builder exists, because its builds
+  run outside every lease's cap), and `node.builderConcurrentBuilds` (qits-2568: the builder gate's
+  width, as many 8 GiB builds as that cap holds, qits-3957 — placement lets at most that many plus one image-building CI leases onto the target). Last,
   `node.memoryAvailableBytes` (qits-2844: `/proc/meminfo`'s `MemAvailable`), `node.swapTotalBytes`
   and `node.swapFreeBytes` (`/proc/meminfo`'s `SwapTotal` and `SwapFree`), and
   `node.memoryPressureFullAvg300` (`/proc/pressure/memory`'s `full` line's `avg300=`) — so the
@@ -705,7 +705,7 @@ the running leases by their label.
 | a sign-in | container `qits-system-runner-sign-in-<harness>-<id8>` (`--rm -i`) | none, likewise |
 
 | the CI caches | `qits-system-runner-ci-git-<id8>` and `qits-system-runner-ci-daemon-<id8>` (the per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), created on the first CI lease, never mounted into a WORKSPACE, DESK or AGENT lease. A CI lease mounts no shared dependency cache on any target: every CI lease could write one, so a branch build could plant a jar or module a later release build reads unchecked. Maven, npm and Go download into the lease's own `/caches/m2`, `/caches/pnpm` and `/caches/go/pkg/mod`, from the node mirror where it serves them, else from the platform. The runner removes the old `qits-system-runner-ci-m2-<id8>`, `qits-system-runner-ci-pnpm-<id8>` and `qits-system-runner-ci-gomod-<id8>` once no container uses them, never forced (qits-3419, qits-3463) | `qits.system.runner=<id>` |
-| the builder | container `qits-system-runner-buildkitd-<id8>` (`--privileged`, `--restart unless-stopped`, `--memory` `_BUILDER_CONCURRENT_BUILDS` × 8 GiB), on the build network | `qits.system.runner.buildkitd=<stamp>` — **not** the owner label, which the reconcile removes by |
+| the builder | container `qits-system-runner-buildkitd-<id8>` (`--privileged`, `--restart unless-stopped`, `--memory` the node's release memory, else `_BUILDER_CONCURRENT_BUILDS` × 8 GiB), on the build network | `qits.system.runner.buildkitd=<stamp>` — **not** the owner label, which the reconcile removes by |
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
 | the builder's state | volume `qits-system-runner-buildkitd-state-<id8>` | `qits.system.runner.buildkitd=state` |
@@ -727,8 +727,10 @@ and re-checked on every later one: the network and the state volume made, the bu
 image pulled in the background when absent, the CI lease `STARTING` meanwhile; pre-pulled at the
 `Ack` on a target with slots) or started, or replaced when its **stamp** — a hash of the image, the
 rendered `buildkitd.toml`, the bootstrap, the state volume and the memory cap — moved; the state volume rides
-across. The builder runs under `--memory` `_BUILDER_CONCURRENT_BUILDS` × 8 GiB (qits-2503, no
-`--memory-swap`): the builds a CI lease sends it — a native-image `RUN` takes up to 8 GiB, more than
+across. The builder runs under `--memory` the node's release memory, the `Ack`'s `builderMemory` MB
+(qits-3957), else `_BUILDER_CONCURRENT_BUILDS` × 8 GiB (qits-2503), no `--memory-swap`: a node's
+release memory is one budget, qits-system charges each image build its MB of it, and the builder may
+take all of it. `_BUILDER_CONCURRENT_BUILDS`, when set, caps it at that many 8 GiB builds. The builds a CI lease sends it — a native-image `RUN` takes up to 8 GiB, more than
 a CI lease's own cap — run in its cgroup, not the lease's, so the cap is what placement can count. It
 is derived, with no setting of its own, and its arrival in the stamp replaced every builder once.
 A stale builder is never replaced while a CI lease is on the build network (qits-2260) — it is
@@ -759,15 +761,17 @@ containers.
 
 Before a CI lease's builds ever reach the builder, they queue at a target-wide FIFO build gate —
 implemented by qits-ci-daemon's `buildctl` shim, against a gate directory under `/cache/git`, not by
-buildkitd's own `max-parallelism`. The gate's width is `_BUILDER_CONCURRENT_BUILDS`, handed to each
-CI lease as `QITS_CI_BUILDER_SLOTS`; `1` when unset. Waiting at the gate does not count against the
-CI step's deadline (qits-1807), and at the default width of one, a build no longer waits inside
-buildkitd's own per-operation semaphore instead.
+buildkitd's own `max-parallelism`. The gate's width is as many 8 GiB builds as the builder's
+cap holds, at least one (qits-3957): four on a 40000 MB node, one on a 13000 MB laptop, capped by
+`_BUILDER_CONCURRENT_BUILDS`; one on a node that offers no release memory unless that is set. It is
+handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. Waiting at the gate does not count against the
+CI step's deadline (qits-1807), and a build no longer waits inside buildkitd's own per-operation
+semaphore instead.
 
 Health: `buildkit` fails on a stopped builder or a foreign container under its name, and is ok
 while no CI lease ever needed one. A stale stamp is ok too, with `data.stale: true` (qits-2090): the
 next CI lease replaces the builder, and a failure would quarantine the target, so it would never be
-granted that CI lease. The stamp moves with an image bump, a changed `_BUILDER_CONCURRENT_BUILDS` (the memory cap) and whenever the node tunnel comes or goes.
+granted that CI lease. The stamp moves with an image bump, a changed memory cap (release memory or `_BUILDER_CONCURRENT_BUILDS`) and whenever the node tunnel comes or goes.
 Its `data` carries the builder's own `resolvers` alongside `configuredStamp`, so an operator can see whether the node tunnel's is in effect. `network`
 is ok while missing only when no builder exists. Both are read-only. There is no uid/gid range
 check: a host whose user namespace maps fewer than the full 32-bit id space is not unhealthy for it
@@ -966,7 +970,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 
 | `QITS_SYSTEM_RUNNER_BUILDKIT_IMAGE` | The builder's image. | `moby/buildkit:v0.33.0` |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_MAX_PARALLELISM` | Build operations the builder runs at once. | the target's slot total: the server's, once an `Ack` has named it, else `QITS_SYSTEM_RUNNER_SLOTS` |
-| `QITS_SYSTEM_RUNNER_BUILDER_CONCURRENT_BUILDS` | How many image builds this target's CI leases may run on the shared builder at once; handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. | `1` |
+| `QITS_SYSTEM_RUNNER_BUILDER_CONCURRENT_BUILDS` | A cap on how many image builds the shared builder runs at once, and on its memory at 8 GiB each; it only ever lowers what the node's release memory gives (qits-3957). The width is handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. | unset: the node's release memory decides, one build where it offers none |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_HTTP_REGISTRIES` | Comma list of `host[:port]` the builder speaks plain HTTP to. | none |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_REGISTRY_MIRRORS` | Comma list of `from=to` (`to` may carry a path); the `Ack`'s `registryMirrors` win per host. | none |
 | `QITS_SYSTEM_RUNNER_HOST_CGROUP` | The node's cgroup v2 tree, bound read-only into the runner's container; the memory facts in the `inventory` are read from it. Not there: every cgroup-derived fact is null. | `/qits/host-cgroup` |
@@ -991,7 +995,7 @@ frames are this repository's (`SystemRunnerCodec`).
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
                     eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?,
                     goModulePrefix?},
-        nodeMirrorResets?{git, artifacts?, images?},
+        nodeMirrorResets?{git, artifacts?, images?}, builderMemory?,
         adoptedLeases}
     estate{leases:[{leaseId, slotType, desired, spec, specHash, workVolume, adopt{container, volume}}], purges:[name],
            warmImages:[image], workVolumes:[workKey]}
@@ -1024,7 +1028,9 @@ bump): `{"git": false}` when off, every key when on, and absent from a server be
 runner reads as off. qits-system builds it with `new SystemRunnerAck(slotImages, probeImage,
 registryMirrors, NodeMirror.on(image, clientId, clientSecret, tokenUrl, githostUrl, eventsUrl,
 projectsUrl))` or `NodeMirror.OFF`; `NodeMirror.toString()` never prints the secret. The `Ack`'s
-`nodeMirrorResets` (qits-3021) is additive the same way: `{"git": <generation>}`, left out while no
+`builderMemory` (qits-3957) is the builder's budget in MB, the target's release memory, left out
+while it offers none; absent reads as the runner's own builder, and qits-system adds it as the sixth
+argument of `new SystemRunnerAck(…)`. `nodeMirrorResets` (qits-3021) is additive the same way: `{"git": <generation>}`, left out while no
 reset was ever asked, absent read as none; qits-system adds it as the fifth argument, `new
 NodeMirrorResets(generation)`. qits-3004 adds `artifacts`, `registryUrl` and `mirrorUrl` to
 `nodeMirror` and `artifacts` to `nodeMirrorResets`, strictly additive too: each is left out while

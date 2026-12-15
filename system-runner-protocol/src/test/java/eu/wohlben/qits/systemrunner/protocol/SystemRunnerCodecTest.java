@@ -786,6 +786,35 @@ class SystemRunnerCodecTest {
             .containsKey("nodeMirrorResets"));
   }
 
+  // --- the builder's budget (qits-3957) ---------------------------------------------------------
+
+  @Test
+  void theBuilderMemoryRoundTripsThroughTheAckAndIsLeftOutWhileNone() {
+    SystemRunnerAck with = new SystemRunnerAck(SlotImages.NONE, null, null, null, null, 40000);
+    Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), with.extensions()));
+    assertTrue(Json.write(ackWire).contains("\"builderMemory\":40000"), Json.write(ackWire));
+    assertEquals(
+        Integer.valueOf(40000), SystemRunnerAck.of((Ack) CODEC.decode(ackWire)).builderMemory());
+
+    assertNull(SystemRunnerAck.of(new Ack(1, 4)).builderMemory(), "a host before it");
+    assertFalse(
+        new SystemRunnerAck(SlotImages.NONE, null, null, MIRROR_ON, null)
+            .extensions()
+            .containsKey("builderMemory"),
+        "the five-argument Ack is spelled as before");
+    assertFalse(
+        new SystemRunnerAck(SlotImages.NONE, null, null, null, null, 0)
+            .extensions()
+            .containsKey("builderMemory"),
+        "none offered is left out");
+    assertEquals(
+        Integer.valueOf(6000), SystemRunnerAck.of(Map.of("builderMemory", 6000.0d)).builderMemory());
+    assertThrows(
+        IllegalArgumentException.class, () -> SystemRunnerAck.of(Map.of("builderMemory", 1.5d)));
+    assertThrows(
+        IllegalArgumentException.class, () -> SystemRunnerAck.of(Map.of("builderMemory", -1)));
+  }
+
   @Test
   void aResetGenerationIsAWholeNonNegativeNumberAndAnAbsentOptionIsZero() {
     assertEquals(NodeMirrorResets.NONE, NodeMirrorResets.of(Map.of()));

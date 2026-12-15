@@ -342,7 +342,7 @@ class BuildPlaneTest {
         new BuildkitSettings(
             "moby/buildkit:v0.33.0",
             1,
-            BuildkitSettings.DEFAULT_CONCURRENT_BUILDS,
+            null,
             List.of(),
             List.of("a.example=env-a:5000", "b.example=env-b:5000"));
     BuildPlane base =
@@ -394,7 +394,7 @@ class BuildPlaneTest {
         new BuildkitSettings(
             "moby/buildkit:v0.33.0",
             1,
-            BuildkitSettings.DEFAULT_CONCURRENT_BUILDS,
+            null,
             http,
             envMirrors),
         1);
@@ -518,7 +518,7 @@ class BuildPlaneTest {
   @Test
   void anExplicitParallelismWinsOverTheSlotTotal() {
     BuildkitSettings settings =
-        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, 3, BuildkitSettings.DEFAULT_CONCURRENT_BUILDS, List.of(), List.of());
+        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, 3, null, List.of(), List.of());
     BuildPlane explicit =
         new BuildPlane(
             IDENTITY,
@@ -566,7 +566,7 @@ class BuildPlaneTest {
   void anExplicitMaxParallelismStillWinsOverTheAcksSlots() {
     BuildkitSettings settings =
         new BuildkitSettings(
-            BuildkitSettings.DEFAULT_IMAGE, 3, BuildkitSettings.DEFAULT_CONCURRENT_BUILDS,
+            BuildkitSettings.DEFAULT_IMAGE, 3, null,
             List.of(), List.of());
     BuildPlane base =
         new BuildPlane(
@@ -592,7 +592,7 @@ class BuildPlaneTest {
             BuildkitSettings.DEFAULTS,
             8);
     BuildkitSettings explicitSettings =
-        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, 3, BuildkitSettings.DEFAULT_CONCURRENT_BUILDS, List.of(), List.of());
+        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, 3, null, List.of(), List.of());
     BuildPlane explicit =
         new BuildPlane(
             IDENTITY,
@@ -622,6 +622,60 @@ class BuildPlaneTest {
     assertEquals("17179869184", wider.get(wider.indexOf("--memory") + 1), wider::toString);
     assertEquals(plane.toml(), two.toml(), "the width moves nothing in the toml");
     assertNotEquals(plane.configuredStamp(), two.configuredStamp(), "the cap moves the stamp");
+  }
+
+  // --- the budget follows the node's release memory (qits-3957) ----------------------------------
+
+  @Test
+  void aBuilderOnA40000MbNodeTakesItAllAndHoldsSixBuildsOf6000Mb() {
+    BuildkitSettings.Budget budget = BuildkitSettings.DEFAULTS.budget(40000);
+    assertEquals(40000L << 20, budget.memoryBytes());
+    assertEquals(4, budget.width(), "four 8 GiB builds through the CI gate");
+    assertEquals(6, budget.memoryBytes() / (6000L << 20), "six 6000 MB image builds fit its cap");
+  }
+
+  @Test
+  void aLaptopSizedNodeRunsWhatFitsAndNeverNone() {
+    assertEquals(
+        new BuildkitSettings.Budget(13000L << 20, 1), BuildkitSettings.DEFAULTS.budget(13000));
+    assertEquals(
+        new BuildkitSettings.Budget(6000L << 20, 1),
+        BuildkitSettings.DEFAULTS.budget(6000),
+        "below one 8 GiB build still lets one in");
+    assertEquals(
+        new BuildkitSettings.Budget(8L << 30, 1),
+        BuildkitSettings.DEFAULTS.budget(0),
+        "no release memory is the environment's builder");
+  }
+
+  @Test
+  void theOperatorsSettingCapsTheBudgetAndNeverRaisesIt() {
+    BuildkitSettings two =
+        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, null, 2, List.of(), List.of());
+    assertEquals(new BuildkitSettings.Budget(16L << 30, 2), two.budget(40000));
+    BuildkitSettings nine =
+        new BuildkitSettings(BuildkitSettings.DEFAULT_IMAGE, null, 9, List.of(), List.of());
+    assertEquals(new BuildkitSettings.Budget(40000L << 20, 4), nine.budget(40000));
+    assertEquals(new BuildkitSettings.Budget(9 * (8L << 30), 9), nine.budget(null));
+  }
+
+  @Test
+  void aChangedReleaseMemoryMovesTheCapTheWidthAndTheStamp() {
+    BuildPlane big = plane.withReleaseMemory(40000);
+    List<String> run = big.runArgv(big.configuredStamp());
+    assertEquals(String.valueOf(40000L << 20), run.get(run.indexOf("--memory") + 1), run::toString);
+    assertEquals(4, big.concurrentBuilds());
+    assertNotEquals(plane.configuredStamp(), big.configuredStamp());
+    assertEquals(big.toml(), plane.toml(), "the budget moves nothing in the toml");
+
+    BuildPlane smaller = big.withReleaseMemory(20000);
+    assertEquals(2, smaller.concurrentBuilds());
+    assertEquals(20000L << 20, smaller.memoryCapBytes());
+    assertTrue(big == big.withReleaseMemory(40000), "the same figure keeps the plane");
+    assertEquals(plane.configuredStamp(), big.withReleaseMemory(null).configuredStamp());
+    assertEquals(1, big.withReleaseMemory(null).concurrentBuilds());
+    assertEquals(
+        4, big.withSlots(6).withNodeCache(null).concurrentBuilds(), "other merges keep it");
   }
 
   // --- health ------------------------------------------------------------------------------------
@@ -704,8 +758,11 @@ class BuildPlaneTest {
         BuildkitSettings.DEFAULTS, BuildkitSettings.parse(IDENTITY, Map.<String, String>of()::get));
     assertEquals("moby/buildkit:v0.33.0", BuildkitSettings.DEFAULTS.image());
     assertNull(BuildkitSettings.DEFAULTS.maxParallelism());
-    assertEquals(1, BuildkitSettings.DEFAULTS.concurrentBuilds(), "unset means 1");
-    assertEquals(8L << 30, BuildkitSettings.DEFAULTS.memoryCapBytes(), "one build's 8 GiB");
+    assertNull(BuildkitSettings.DEFAULTS.concurrentBuilds(), "unset is no operator cap");
+    assertEquals(
+        new BuildkitSettings.Budget(8L << 30, 1),
+        BuildkitSettings.DEFAULTS.budget(null),
+        "a node without release memory: one build's 8 GiB");
 
     Map<String, String> env =
         Map.of(
@@ -723,13 +780,13 @@ class BuildPlaneTest {
             List.of("docker.io=mirror:8080/hub")),
         BuildkitSettings.parse(IDENTITY, env::get));
     // qits-2503: the builder's cap follows the gate's width, with no variable of its own.
-    assertEquals(5 * (8L << 30), BuildkitSettings.parse(IDENTITY, env::get).memoryCapBytes());
+    assertEquals(
+        5 * (8L << 30), BuildkitSettings.parse(IDENTITY, env::get).budget(null).memoryBytes());
   }
 
   @Test
-  void concurrentBuildsIsOneWhenUnsetAndAnExplicitValueWins() throws Exception {
-    assertEquals(
-        1, BuildkitSettings.parse(IDENTITY, Map.<String, String>of()::get).concurrentBuilds());
+  void concurrentBuildsIsUnsetWhenUnsetAndAnExplicitValueWins() throws Exception {
+    assertNull(BuildkitSettings.parse(IDENTITY, Map.<String, String>of()::get).concurrentBuilds());
     assertEquals(
         7,
         BuildkitSettings.parse(
@@ -1004,6 +1061,31 @@ class BuildPlaneTest {
             .findFirst()
             .orElseThrow(() -> new AssertionError(logged));
     assertTrue(raised.contains("6442450944 -> 8589934592"), raised);
+  }
+
+  @Test
+  void aRaisedReleaseMemoryReachesABuilderInUseInPlaceAndALowerOneWaitsForTheGap()
+      throws Exception {
+    // qits-3957: running builds are never killed: up in place, down only at the replacement.
+    BuildPlane fresh = inUseStaleBuilder("moby/buildkit:v0.33.0", 8 * GIB, 16 * GIB);
+    BuildPlane raised = fresh.withReleaseMemory(40000);
+    assertEquals(Optional.empty(), raised.ensure());
+    builderUntouched();
+    assertEquals(
+        List.of(
+            List.of(
+                "update",
+                "--memory",
+                String.valueOf(40000L << 20),
+                "--memory-swap",
+                String.valueOf(80000L << 20),
+                BUILDER)),
+        docker.calls("update").stream().map(FakeDocker::withoutConfig).toList());
+
+    BuildPlane lowered = fresh.withReleaseMemory(6000);
+    assertEquals(Optional.empty(), lowered.ensure());
+    builderUntouched();
+    assertEquals(1, docker.calls("update").size(), docker.calls()::toString);
   }
 
   @Test

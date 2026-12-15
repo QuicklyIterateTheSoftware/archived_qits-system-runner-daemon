@@ -111,9 +111,9 @@ import java.util.Set;
  * and {@code HOME} is the image's — a spec that moved it would move where every tool looks for its
  * configuration. {@code QITS_CI_BUILDER_SLOTS} is the width of qits-ci-daemon's target-wide FIFO
  * build gate (a {@code buildctl} shim, its gate directory under {@code /cache/git}) a CI lease's
- * builds queue at before they reach the shared builder — {@code
- * …_BUILDER_CONCURRENT_BUILDS} ({@link BuildkitSettings}), {@code 1} when unset — never buildkitd's
- * own {@code max-parallelism} (qits-1807).
+ * builds queue at before they reach the shared builder — {@link BuildPlane#concurrentBuilds()}, as
+ * many builds as the node's release memory holds (qits-3957) — never buildkitd's own {@code
+ * max-parallelism} (qits-1807).
  *
  * <p>The {@code qits-private} membership and its resolvers (*) are not this table's to decide:
  * they are a fact of the node's docker daemon, not of the slot type, so {@link PlatformDns} adds

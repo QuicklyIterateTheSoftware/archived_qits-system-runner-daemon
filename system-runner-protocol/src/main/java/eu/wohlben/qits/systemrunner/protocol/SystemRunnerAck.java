@@ -33,24 +33,42 @@ import java.util.Map;
  *     sent none, which is not the same as an empty map
  * @param nodeMirror the node mirror the host wants ({@link NodeMirror#OFF} or {@link
  *     NodeMirror#on}); null when the host sent none, which means off
+ * <p>{@code builderMemory} (qits-3957) is strictly additive the same way: the MB the target's
+ * builder may take, the node's release memory, which qits-system charges each image build from. The
+ * runner runs its builder under it and lets in as many builds as it holds. A host leaves it out
+ * while the target offers none, and so does every host before it: null, the runner's own builder.
+ *
  * @param nodeMirrorResets each node mirror option's reset generation ({@link NodeMirrorResets});
  *     null when the host sent none, which means no reset was ever asked
+ * @param builderMemory the builder's budget in MB, positive; null when the host sent none
  */
 public record SystemRunnerAck(
     SlotImages slotImages,
     String probeImage,
     Map<String, String> registryMirrors,
     NodeMirror nodeMirror,
-    NodeMirrorResets nodeMirrorResets) {
+    NodeMirrorResets nodeMirrorResets,
+    Integer builderMemory) {
 
   public SystemRunnerAck {
     slotImages = slotImages == null ? SlotImages.NONE : slotImages;
+    builderMemory = builderMemory == null || builderMemory <= 0 ? null : builderMemory;
+  }
+
+  /** Without a builder budget: the {@code Ack} as a host before qits-3957 spells it. */
+  public SystemRunnerAck(
+      SlotImages slotImages,
+      String probeImage,
+      Map<String, String> registryMirrors,
+      NodeMirror nodeMirror,
+      NodeMirrorResets nodeMirrorResets) {
+    this(slotImages, probeImage, registryMirrors, nodeMirror, nodeMirrorResets, null);
   }
 
   /** Without a node mirror: the {@code Ack} as a host before qits-3003 spells it. */
   public SystemRunnerAck(
       SlotImages slotImages, String probeImage, Map<String, String> registryMirrors) {
-    this(slotImages, probeImage, registryMirrors, null, null);
+    this(slotImages, probeImage, registryMirrors, null, null, null);
   }
 
   /** Without a reset: the {@code Ack} as a host before qits-3021 spells it. */
@@ -59,7 +77,7 @@ public record SystemRunnerAck(
       String probeImage,
       Map<String, String> registryMirrors,
       NodeMirror nodeMirror) {
-    this(slotImages, probeImage, registryMirrors, nodeMirror, null);
+    this(slotImages, probeImage, registryMirrors, nodeMirror, null, null);
   }
 
   /** {@link #nodeMirror()}, with "the host sent none" read as {@link NodeMirror#OFF}. */
@@ -99,6 +117,10 @@ public record SystemRunnerAck(
     if (nodeMirrorResets != null) {
       map.put(Field.NODE_MIRROR_RESETS, nodeMirrorResets.toWire());
     }
+    // qits-3957, additive: absent while the host names none
+    if (builderMemory != null) {
+      map.put(Field.BUILDER_MEMORY, builderMemory);
+    }
     return map;
   }
 
@@ -133,6 +155,25 @@ public record SystemRunnerAck(
         WireMaps.str(extensions, Field.PROBE_IMAGE),
         WireMaps.nullableStringMap(extensions, Field.REGISTRY_MIRRORS),
         mirror == null ? null : NodeMirror.of(mirror),
-        resets == null ? null : NodeMirrorResets.of(resets));
+        resets == null ? null : NodeMirrorResets.of(resets),
+        builderMemory(extensions));
+  }
+
+  /**
+   * {@code builderMemory} out of the map (qits-3957): null when absent.
+   *
+   * @throws IllegalArgumentException when it is not a whole non-negative number of MB
+   */
+  static Integer builderMemory(Map<String, Object> extensions) {
+    Number n = WireMaps.number(extensions, Field.BUILDER_MEMORY);
+    if (n == null) {
+      return null;
+    }
+    double d = n.doubleValue();
+    if (d < 0 || d != Math.rint(d) || d > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException(
+          Field.BUILDER_MEMORY + " is not a whole number of MB: " + n);
+    }
+    return (int) d;
   }
 }

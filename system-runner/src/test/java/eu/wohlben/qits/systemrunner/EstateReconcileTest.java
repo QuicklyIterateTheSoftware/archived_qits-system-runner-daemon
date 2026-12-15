@@ -2194,6 +2194,53 @@ class EstateReconcileTest {
   }
 
   /**
+   * qits-3957: the builder follows the node's release memory the {@code Ack} names. 40000 MB runs it
+   * under 40000 MB with a gate of four 8 GiB builds, and the inventory reports both, so
+   * qits-system's {@code builderFits} reads the same figure; a lower figure narrows both, and an
+   * {@code Ack} without one (no release memory, a host before it) is one 8 GiB build again.
+   */
+  @Test
+  void theBuilderFollowsTheReleaseMemoryTheAckNames() throws Exception {
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, budget(40000).extensions()));
+            h.send(new Estate(List.of(), List.of()));
+          }
+        };
+    start();
+
+    awaitTrue(() -> domain.buildPlane().concurrentBuilds() == 4);
+    assertEquals(40000L << 20, domain.buildPlane().memoryCapBytes());
+    awaitInventory(
+        i ->
+            i.node() != null
+                && Long.valueOf(40000L << 20).equals(i.node().builderMemoryBytes())
+                && Integer.valueOf(4).equals(i.node().builderConcurrentBuilds()));
+
+    host.send(new Ack(IDENTITY.capabilityVersion(), 2, null, budget(20000).extensions()));
+    awaitTrue(() -> domain.buildPlane().concurrentBuilds() == 2);
+    assertEquals(20000L << 20, domain.buildPlane().memoryCapBytes());
+    awaitInventory(
+        i ->
+            i.node() != null
+                && Long.valueOf(20000L << 20).equals(i.node().builderMemoryBytes())
+                && Integer.valueOf(2).equals(i.node().builderConcurrentBuilds()));
+
+    host.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+    awaitTrue(() -> domain.buildPlane().memoryCapBytes() == 8L << 30);
+    assertEquals(1, domain.buildPlane().concurrentBuilds());
+    assertTrue(
+        docker.calls().stream().noneMatch(c -> c.contains(BUILDER)),
+        "no builder is started or restarted for it: " + docker.calls());
+  }
+
+  private static SystemRunnerAck budget(int mb) {
+    return new SystemRunnerAck(
+        ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), null, null, mb);
+  }
+
+  /**
    * qits-3021: an {@code Ack} whose {@code nodeMirrorResets} names a newer generation resets the
    * node mirror — off here, so the state volume goes and nothing comes back — and a re-ack of the
    * same generation does not reset again.

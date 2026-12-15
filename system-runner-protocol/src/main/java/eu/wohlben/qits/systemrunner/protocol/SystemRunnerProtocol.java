@@ -383,6 +383,9 @@ public final class SystemRunnerProtocol {
     // the Ack extension, qits-3021: each node mirror option's reset generation, absent while none
     // was ever asked; its git key is GIT above
     public static final String NODE_MIRROR_RESETS = "nodeMirrorResets";
+    // the Ack extension, qits-3957: the MB the target's builder may take — the node's release
+    // memory — absent while it offers none; a runner before it ignores it
+    public static final String BUILDER_MEMORY = "builderMemory";
 
     private Field() {}
   }

@@ -624,10 +624,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       KernelLogSettings kernelLog) {
     this.kernelLogSettings = kernelLog;
     this.stateDir = settings.stateDir();
-    // qits-2503: the node's facts carry the builder's cap, which only the build plane's settings know;
-    // qits-2568: and the width of its gate, which placement caps the image-building CI leases by.
+    // qits-2503: the node's facts carry the builder's cap; qits-2568: and the width of its gate,
+    // which placement caps the image-building CI leases by. qits-3957: both are the current plane's,
+    // which follow the node's release memory the latest Ack named (bound below, once it exists).
+    BuildkitSettings.Budget environment = buildkit.budget(null);
     this.memory =
-        new MemorySampler(cgroups, buildkit.memoryCapBytes(), buildkit.concurrentBuilds());
+        new MemorySampler(cgroups, environment.memoryBytes(), environment.width());
     this.docker = RunnerDocker.of(identity, settings);
     this.selfImage = NodeMirrorPlane.ownImage(docker);
     this.targetId = settings.runnerId();
@@ -673,6 +675,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             this.slots,
             new SteadyResolvers(nodeTunnel::resolvers, clock));
     this.buildPlane = basePlane;
+    memory.budget(
+        () -> {
+          BuildPlane plane = buildPlane;
+          return plane == null
+              ? environment
+              : new BuildkitSettings.Budget(plane.memoryCapBytes(), plane.concurrentBuilds());
+        });
     // qits-3739: a kill in a lease's image build is in the builder's cgroup, not the lease's
     memory.builder(
         () -> {
@@ -1048,7 +1057,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * The build plane for the latest {@code Ack}: <b>always from the environment's plane</b> — its
-   * registry mirrors, its slot total, then the node's image cache (qits-3005) while {@code
+   * registry mirrors, its slot total, its builder memory (qits-3957), then the node's image cache (qits-3005) while {@code
    * nodeMirror.images} is on and the mirror plane has read the build network's gateway. An {@code
    * Ack} that turns images off drops the cache at once, since the option is read from the {@code Ack}
    * itself; one that turns it on finds no gateway read yet, and the convergence it queues adds the
@@ -1063,6 +1072,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
           basePlane
               .withRegistryMirrors(current.registryMirrors())
               .withSlots(planSlots)
+              .withReleaseMemory(current.builderMemory())
               .withNodeCache(mirror.nodeCache(current.nodeMirrorOrOff()));
     }
   }

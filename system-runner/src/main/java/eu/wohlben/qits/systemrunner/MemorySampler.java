@@ -39,9 +39,10 @@ import java.util.function.Supplier;
  *
  * <p><b>The builder's cap is configuration, not a reading</b> (qits-2503): the node's facts carry
  * {@code builderMemoryBytes}, the {@code --memory} the target's shared buildkitd is started under
- * ({@link BuildkitSettings#memoryCapBytes()}), whether or not the builder container exists yet —
+ * ({@link BuildPlane#memoryCapBytes()}, the node's release memory since qits-3957), whether or not
+ * the builder container exists yet —
  * placement sizes the node by what the builder may take, not by what it happens to hold now. Its
- * gate's width, {@code builderConcurrentBuilds} ({@link BuildkitSettings#concurrentBuilds()},
+ * gate's width, {@code builderConcurrentBuilds} ({@link BuildPlane#concurrentBuilds()},
  * qits-2568), travels beside it the same way: placement caps the image-building CI leases by it.
  *
  * <p><b>The node's available memory, swap and pressure ride beside the rest</b> (qits-2844):
@@ -117,6 +118,12 @@ final class MemorySampler {
   private final Map<String, Credit> credited = new HashMap<>();
   private final Long builderMemoryBytes;
   private final Integer builderConcurrentBuilds;
+
+  /**
+   * The builder's cap and width now (qits-3957): they follow the node's release memory, which the
+   * latest {@code Ack} names, so they are asked at each read. Null: the constructor's figures.
+   */
+  private Supplier<BuildkitSettings.Budget> budget;
   private String driver;
   private NodeMemory node;
 
@@ -153,6 +160,15 @@ final class MemorySampler {
    */
   synchronized void builder(Supplier<String> builderId) {
     this.builderId = builderId == null ? () -> null : builderId;
+  }
+
+  /**
+   * Where the builder's cap and width come from now (qits-3957): the domain's current build plane,
+   * whose budget follows the node's release memory. Asked at each read; a null answer reports the
+   * constructor's figures.
+   */
+  synchronized void budget(Supplier<BuildkitSettings.Budget> budget) {
+    this.budget = budget;
   }
 
   /** Docker's cgroup driver ({@code systemd}, {@code cgroupfs}), or null when docker did not say. */
@@ -368,6 +384,13 @@ final class MemorySampler {
     Long swapTotal = CgroupMemory.swapTotalBytes(meminfo);
     Long swapFree = CgroupMemory.swapFreeBytes(meminfo);
     Double pressure = CgroupMemory.pressureFullAvg300(pressureMemory);
+    Long builderMemoryBytes = this.builderMemoryBytes;
+    Integer builderConcurrentBuilds = this.builderConcurrentBuilds;
+    BuildkitSettings.Budget now = budget == null ? null : budget.get();
+    if (now != null) {
+      builderMemoryBytes = now.memoryBytes();
+      builderConcurrentBuilds = now.width();
+    }
     // qits-2503: the builder's cap counts as a figure too — a node that reads nothing else still
     // tells placement what its builder may take.
     if (nodeOomKills == null

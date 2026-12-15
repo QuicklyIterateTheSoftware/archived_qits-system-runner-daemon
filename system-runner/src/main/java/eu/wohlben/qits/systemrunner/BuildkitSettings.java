@@ -27,21 +27,26 @@ import java.util.regex.Pattern;
  *   <li>{@code …_BUILDKIT_REGISTRY_MIRRORS}: a comma list of {@code from=to}, {@code to} may carry a
  *       path prefix. The {@code Ack}'s {@code registryMirrors} are merged over these, per source host
  *       ({@link BuildPlane#withRegistryMirrors});
- *   <li>{@code …_BUILDER_CONCURRENT_BUILDS}: how many image builds a CI lease of this target may run
- *       on the shared builder at once, {@value #DEFAULT_CONCURRENT_BUILDS} when unset. This is not
- *       buildkitd's {@code max-parallelism} — that bounds operations inside the daemon, this bounds
- *       how many CI leases are let past qits-ci-daemon's own target-wide FIFO build gate
- *       ({@code SlotPolicy.QITS_CI_BUILDER_SLOTS}, qits-1807): a lease waiting at that gate does not
- *       hold the builder and does not count against buildkitd's own semaphore.
+ *   <li>{@code …_BUILDER_CONCURRENT_BUILDS}: an operator's cap on how many image builds the shared
+ *       builder runs at once, {@code null} when unset. It only ever lowers what the node's budget
+ *       gives ({@link #budget}, qits-3957). This is not buildkitd's {@code max-parallelism} — that
+ *       bounds operations inside the daemon, this bounds how many CI leases are let past
+ *       qits-ci-daemon's own target-wide FIFO build gate ({@code SlotPolicy.QITS_CI_BUILDER_SLOTS},
+ *       qits-1807): a lease waiting at that gate does not hold the builder and does not count
+ *       against buildkitd's own semaphore.
  * </ul>
  *
- * <p><b>The builder's memory cap is derived, never set</b> (qits-2503): {@link #memoryCapBytes()}
- * is {@code …_BUILDER_CONCURRENT_BUILDS} × {@link #MEMORY_PER_BUILD}, the {@code --memory} {@link
- * BuildPlane} starts buildkitd under. The builds a CI lease sends there run in the builder's
- * cgroup, outside the lease's own cap, so without it a native-image {@code RUN} was memory no
- * placement counted; the gate already bounds how many builds are inside at once, so the cap follows
- * the gate's width rather than another variable that could disagree with it. The runner reports it
- * as the node's {@code builderMemoryBytes}.
+ * <p><b>The builder's width and memory follow the node, never a constant</b> (qits-3957, replacing
+ * qits-2503's fixed {@code 1 × 8 GiB}). A node's release memory is one budget: qits-system charges
+ * every image build its MB of it and sends the figure in the {@code Ack} ({@code builderMemory}).
+ * The builder runs under that whole figure ({@code --memory}), and the gate lets in as many builds
+ * as it holds at {@link #MEMORY_PER_BUILD} each, at least one ({@link #budget}). So a 40000 MB node
+ * runs four 8 GiB builds at once and six 6000 MB ones (qits-system's {@code builderFits}), a
+ * 6000 MB laptop one. The operator's cap lowers both. A node that offers no release memory (and a
+ * host before qits-3957) has no budget to derive from: its builder keeps the CI builder of
+ * qits-2503, the operator's width or one, × {@link #MEMORY_PER_BUILD}. The builds a lease sends
+ * there run in the builder's cgroup, outside the lease's own cap; the runner reports the cap as the
+ * node's {@code builderMemoryBytes} and the width as {@code builderConcurrentBuilds}.
  *
  * <p>Every registry is checked against its charset here because it is rendered inside a TOML string:
  * a quote or a newline in it would be configuration nobody wrote. An invalid value is a refusal to
@@ -55,7 +60,7 @@ import java.util.regex.Pattern;
 record BuildkitSettings(
     String image,
     Integer maxParallelism,
-    int concurrentBuilds,
+    Integer concurrentBuilds,
     List<String> httpRegistries,
     List<String> registryMirrors) {
 
@@ -68,11 +73,9 @@ record BuildkitSettings(
   /** The builder image when none is named. Bump it with qits-containers' and the ci-slot image's. */
   static final String DEFAULT_IMAGE = "moby/buildkit:v0.33.0";
 
-  /** The build gate's width when {@code …_BUILDER_CONCURRENT_BUILDS} is unset: one at a time. */
-  static final int DEFAULT_CONCURRENT_BUILDS = 1;
-
   /**
-   * The room one image build needs on the shared builder (qits-2503): the estate's largest
+   * The room one image build needs on the shared builder (qits-2503), and so how many builds a
+   * budget admits at once (qits-3957): the estate's largest
    * native-image {@code RUN}, qits-projects-service's under {@code
    * -Dquarkus.native.native-image-xmx=6g} (its embedded SPA outgrew 4g), plus 2 GiB for
    * native-image's off-heap and the maven beside it. 6 GiB, the first figure, was the heap alone
@@ -94,19 +97,43 @@ record BuildkitSettings(
    * total at render time — and no registry configuration.
    */
   static final BuildkitSettings DEFAULTS =
-      new BuildkitSettings(DEFAULT_IMAGE, null, DEFAULT_CONCURRENT_BUILDS, List.of(), List.of());
+      new BuildkitSettings(DEFAULT_IMAGE, null, null, List.of(), List.of());
 
   BuildkitSettings {
     httpRegistries = List.copyOf(httpRegistries);
     registryMirrors = List.copyOf(registryMirrors);
   }
 
+  /** One mebibyte: qits-system counts release memory in these. */
+  static final long MB = 1024L * 1024L;
+
   /**
-   * The builder's {@code --memory} (qits-2503): {@link #MEMORY_PER_BUILD} for each build the gate
-   * lets onto it at once.
+   * What the builder may take and how many builds its gate lets on at once (qits-3957).
+   *
+   * @param memoryBytes the builder's {@code --memory}
+   * @param width the build gate's width, {@code QITS_CI_BUILDER_SLOTS}; at least one
    */
-  long memoryCapBytes() {
-    return concurrentBuilds * MEMORY_PER_BUILD;
+  record Budget(long memoryBytes, int width) {}
+
+  /**
+   * The builder's budget on a node that offers {@code releaseMemoryMb} of release memory (qits-3957):
+   * the whole figure, and as many {@link #MEMORY_PER_BUILD} builds as it holds, at least one. The
+   * operator's {@code …_BUILDER_CONCURRENT_BUILDS} caps the width, and the memory at that many
+   * builds. Null or not positive — no release memory, or a host before qits-3957 — is qits-2503's
+   * builder: the operator's width or one, × {@link #MEMORY_PER_BUILD}.
+   */
+  Budget budget(Integer releaseMemoryMb) {
+    if (releaseMemoryMb == null || releaseMemoryMb <= 0) {
+      int width = concurrentBuilds == null ? 1 : concurrentBuilds;
+      return new Budget(width * MEMORY_PER_BUILD, width);
+    }
+    long memory = releaseMemoryMb * MB;
+    int width = (int) Math.max(1, Math.min(Integer.MAX_VALUE, memory / MEMORY_PER_BUILD));
+    if (concurrentBuilds != null && concurrentBuilds < width) {
+      width = concurrentBuilds;
+      memory = Math.min(memory, width * MEMORY_PER_BUILD);
+    }
+    return new Budget(memory, width);
   }
 
   /**
@@ -144,7 +171,7 @@ record BuildkitSettings(
     }
     String concurrentBuildsVar = identity.env(BUILDER_CONCURRENT_BUILDS);
     String rawConcurrentBuilds = env.apply(concurrentBuildsVar);
-    int concurrentBuilds = DEFAULT_CONCURRENT_BUILDS;
+    Integer concurrentBuilds = null;
     if (!blank(rawConcurrentBuilds)) {
       int parsed;
       try {

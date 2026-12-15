@@ -86,9 +86,12 @@ change to that table, reviewed as one, with the test cell beside it.
   stamp label, never the owner label — the toolkit's reconcile removes every owner-labelled
   container that is not a held lease. It is the one privileged `docker run`, a fixed argv through
   `RunnerDocker`, and its three names are the domain's `TeardownItem`s.
-- **The builder runs under a derived memory cap** (qits-2503): `--memory`
-  `BuildkitSettings.memoryCapBytes()` = `…_BUILDER_CONCURRENT_BUILDS` × 8 GiB (`MEMORY_PER_BUILD`,
-  a CI lease's `qits.ci.slot.memory`), no `--memory-swap`, no setting of its own. The cap is in the
+- **The builder runs under a derived memory cap** (qits-2503, qits-3957): `--memory`
+  `BuildPlane.memoryCapBytes()` = the node's release memory, the `Ack`'s `builderMemory` MB
+  (`BuildkitSettings.budget`), else `…_BUILDER_CONCURRENT_BUILDS` (or 1) × 8 GiB
+  (`MEMORY_PER_BUILD`), no `--memory-swap`, no setting of its own. The release memory is one budget
+  qits-system charges each image build from, so the builder may take all of it; the operator's
+  setting only lowers it. Never a fixed per-node width. The cap is in the
   stamp, so a changed width replaces the builder (never under a running build, qits-2260), and the
   inventory reports it as `node.builderMemoryBytes` (`NodeMemory`'s fifth, nullable component) —
   the builds a lease sends there run in the builder's cgroup, outside every lease's cap. The gate's
@@ -100,11 +103,11 @@ change to that table, reviewed as one, with the test cell beside it.
   ratio); a lower cap, or `0` (unlimited), is never applied in place. The stamp label stays stale, so the builder is still replaced at the next gap.
 - **A CI lease's builds queue at a target-wide FIFO build gate before they reach the builder**,
   implemented by qits-ci-daemon's `buildctl` shim against a gate directory under `/cache/git` — not
-  by buildkitd's own `max-parallelism`. The gate's width is `…_BUILDER_CONCURRENT_BUILDS`
-  (`BuildkitSettings`, `1` when unset), handed to the lease as `QITS_CI_BUILDER_SLOTS`
-  (`SlotPolicy.Build`). Waiting at the gate does not count against the CI step's deadline
-  (qits-1807); at the default width of one, a build no longer waits inside buildkitd's own
-  per-operation semaphore instead.
+  by buildkitd's own `max-parallelism`. The gate's width is as many 8 GiB builds as the
+  cap holds, at least one, capped by `…_BUILDER_CONCURRENT_BUILDS` (`BuildPlane.concurrentBuilds`,
+  qits-3957), handed to the lease as `QITS_CI_BUILDER_SLOTS` (`SlotPolicy.Build`). Waiting at the
+  gate does not count against the CI step's deadline (qits-1807), and a build no longer waits inside
+  buildkitd's own per-operation semaphore instead.
 - **The builder pulls through the node's image cache first** (qits-3005): while the `Ack`'s
   `nodeMirror.images` is on and `NodeMirrorPlane` has read the build network's gateway, the domain
   hands the plane a `BuildPlane.NodeCache` (`withNodeCache`, under the domain's plan lock, after the
@@ -189,7 +192,7 @@ environment (`QITS_SYSTEM_RUNNER_*`), and `Main` parses the runner's own beside 
 (`ExternalVolumes`: `…_CREDENTIAL_VOLUME`, `…_M2_VOLUME`, `…_PNPM_VOLUME`, exit 2 on a bad name,
 resolved against the state volume's `node-volumes.json` by `NodeVolumeRecord` so a reinstall keeps
 them — unset means recorded, `-` means the runner's own;
-`BuildkitSettings`: `…_BUILDKIT_IMAGE`, `…_BUILDKIT_MAX_PARALLELISM`, `…_BUILDER_CONCURRENT_BUILDS`,
+`BuildkitSettings`: `…_BUILDKIT_IMAGE`, `…_BUILDKIT_MAX_PARALLELISM`, `…_BUILDER_CONCURRENT_BUILDS` (a cap),
 `…_BUILDKIT_HTTP_REGISTRIES`, `…_BUILDKIT_REGISTRY_MIRRORS`, likewise;
 `KernelLogSettings`: `…_KMSG`, qits-3206, where empty means off).
 `…_BUILDKIT_MAX_PARALLELISM` defaults to the runner's own slot total. It only sets how far the
