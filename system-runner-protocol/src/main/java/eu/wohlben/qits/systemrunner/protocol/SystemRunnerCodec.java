@@ -173,6 +173,16 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           map.put(Field.NODE, node);
         }
       }
+      case NodeUsage m -> {
+        // qits-3963: every reading left out when null, like the inventory's node facts
+        map.put(Field.TYPE, Type.USAGE);
+        putPresent(map, Field.CPU_BUSY_PERCENT, m.cpuBusyPercent());
+        putPresent(map, Field.CPU_COUNT, m.cpuCount());
+        putPresent(map, Field.MEMORY_TOTAL_BYTES, m.memoryTotalBytes());
+        putPresent(map, Field.MEMORY_AVAILABLE_BYTES, m.memoryAvailableBytes());
+        putPresent(map, Field.DISK_TOTAL_BYTES, m.diskTotalBytes());
+        putPresent(map, Field.DISK_USED_BYTES, m.diskUsedBytes());
+      }
       case LoginState m -> {
         map.put(Field.TYPE, Type.LOGIN_STATE);
         map.put(Field.CLAUDE, m.claude().name());
@@ -291,6 +301,14 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
                   WireMaps.str(map, Field.DETAIL)));
       case Type.INVENTORY ->
           new Inventory(reports(map), requiredStrings(map, Field.VOLUMES), node(map));
+      case Type.USAGE ->
+          new NodeUsage(
+              doubleValue(map, Field.CPU_BUSY_PERCENT),
+              integer(map, Field.CPU_COUNT),
+              longValue(map, Field.MEMORY_TOTAL_BYTES),
+              longValue(map, Field.MEMORY_AVAILABLE_BYTES),
+              longValue(map, Field.DISK_TOTAL_BYTES),
+              longValue(map, Field.DISK_USED_BYTES));
       case Type.LOGIN_STATE ->
           new LoginState(
               LoginPresence.fromWire(WireMaps.str(map, Field.CLAUDE)),

@@ -34,6 +34,8 @@ import java.util.Set;
  *     → SignInProgress{signInId, harness, state, url, userCode, detail} … (LoginState after SUCCEEDED)
  *   Docker{requestId, op, name, tail, since, argv, timeoutSeconds}
  *     → DockerResult{requestId, status, body, truncated, exitCode, stderr}
+ *   ← Usage{cpuBusyPercent?, cpuCount?, memoryTotalBytes?, memoryAvailableBytes?,
+ *       diskTotalBytes?, diskUsedBytes?} every 5 s, unasked (qits-3963)
  * </pre>
  *
  * <p><b>Identity is not on the wire.</b> The runner presents a bearer minted from the idp client it
@@ -207,6 +209,8 @@ public final class SystemRunnerProtocol {
     public static final String DOCKER_RESULT = "docker-result";
     public static final String EXEC_RESULT = "exec-result";
     public static final String EXEC_EXITED = "exec-exited";
+    // qits-3963: the node's live CPU, memory and disk use, every few seconds
+    public static final String USAGE = "usage";
 
     /** Every target type — what {@link SystemRunnerCodec#types()} answers. */
     public static final Set<String> ALL =
@@ -225,7 +229,8 @@ public final class SystemRunnerProtocol {
             SIGN_IN_PROGRESS,
             DOCKER_RESULT,
             EXEC_RESULT,
-            EXEC_EXITED);
+            EXEC_EXITED,
+            USAGE);
 
     private Type() {}
   }
@@ -310,6 +315,10 @@ public final class SystemRunnerProtocol {
     // inventory, qits-3958: the node's online CPUs and 1-minute load, appended last as well
     public static final String CPU_COUNT = "cpuCount";
     public static final String CPU_LOAD1 = "cpuLoad1";
+    // usage, qits-3963 (CPU_COUNT, MEMORY_TOTAL_BYTES and MEMORY_AVAILABLE_BYTES above)
+    public static final String CPU_BUSY_PERCENT = "cpuBusyPercent";
+    public static final String DISK_TOTAL_BYTES = "diskTotalBytes";
+    public static final String DISK_USED_BYTES = "diskUsedBytes";
     // inventory, qits-2091: a lease report's resolvers — left out when empty, and false
     public static final String RESOLVERS = "resolvers";
     public static final String RESOLVERS_STALE = "resolversStale";

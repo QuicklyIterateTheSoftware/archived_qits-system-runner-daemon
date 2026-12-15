@@ -26,4 +26,5 @@ public sealed interface SystemRunnerMessage extends RunnerMessage
         SignInProgress,
         DockerResult,
         ExecResult,
-        ExecExited {}
+        ExecExited,
+        NodeUsage {}
