@@ -141,13 +141,24 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   static final String TARGET_ID = "qits.target.id";
 
   /**
-   * The node's clocks: how often docker is looked at for a change to report, and the login probe's
-   * — every five minutes while either login is not PRESENT, hourly otherwise.
+   * The node's clocks: how often docker is looked at for a change to report, the login probe's —
+   * every five minutes while either login is not PRESENT, hourly otherwise — and how often the
+   * node's live use is sent ({@code usage}, qits-3963; zero sends none).
    */
-  record Timing(Duration lookEvery, Duration loginAbsentEvery, Duration loginPresentEvery) {
+  record Timing(
+      Duration lookEvery,
+      Duration loginAbsentEvery,
+      Duration loginPresentEvery,
+      Duration usageEvery) {
+
+    /** The three clocks before qits-3963: no {@code usage} frame, as a suite wants by default. */
+    Timing(Duration lookEvery, Duration loginAbsentEvery, Duration loginPresentEvery) {
+      this(lookEvery, loginAbsentEvery, loginPresentEvery, Duration.ZERO);
+    }
 
     static Timing defaults() {
-      return new Timing(Duration.ofSeconds(15), Duration.ofMinutes(5), Duration.ofHours(1));
+      return new Timing(
+          Duration.ofSeconds(15), Duration.ofMinutes(5), Duration.ofHours(1), Duration.ofSeconds(5));
     }
   }
 
@@ -167,6 +178,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /** The node's and the lease containers' memory facts, sampled before every inventory. */
   private final MemorySampler memory;
+
+  /** The node's live CPU, memory and disk use, sampled for each {@code usage} frame (qits-3963). */
+  private final HostUsage hostUsage;
 
   /** At most this many image pulls run at once; one per image reference ({@link ImagePulls}). */
   static final int PULL_THREADS = 2;
@@ -392,6 +406,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final Object inventoryLock = new Object();
 
   private ScheduledFuture<?> tick;
+  private ScheduledFuture<?> usageTick;
   private ScheduledFuture<?> nextProbe;
 
   /** Where the kernel log is read from (qits-3206). */
@@ -630,6 +645,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     BuildkitSettings.Budget environment = buildkit.budget(null);
     this.memory =
         new MemorySampler(cgroups, environment.memoryBytes(), environment.width());
+    this.hostUsage = new HostUsage(cgroups, settings.stateDir());
     this.docker = RunnerDocker.of(identity, settings);
     this.selfImage = NodeMirrorPlane.ownImage(docker);
     this.targetId = settings.runnerId();
@@ -1402,6 +1418,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (tick != null) {
         tick.cancel(false);
       }
+      if (usageTick != null) {
+        usageTick.cancel(false);
+      }
       if (nextProbe != null) {
         nextProbe.cancel(false);
       }
@@ -2027,6 +2046,28 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       }
       long every = timing.lookEvery().toMillis();
       tick = timer.scheduleWithFixedDelay(this::tickOnce, every, every, TimeUnit.MILLISECONDS);
+      long usage = timing.usageEvery() == null ? 0 : timing.usageEvery().toMillis();
+      if (usage > 0) {
+        usageTick =
+            timer.scheduleWithFixedDelay(this::sendUsage, 0, usage, TimeUnit.MILLISECONDS);
+      }
+    }
+  }
+
+  /**
+   * The node's live use (qits-3963), on its own clock and never under the converge lock: a reading
+   * of files, never a docker call, so it is sent while a convergence runs too. Nothing while the
+   * session is not live; a send that fails is dropped, the next sample follows.
+   */
+  private void sendUsage() {
+    RunnerSession s = session;
+    if (s == null || !live || decommissioning || closing) {
+      return;
+    }
+    try {
+      s.send(hostUsage.sample());
+    } catch (RuntimeException e) {
+      LOG.debugf("system-runner could not send its usage: %s", e.getMessage());
     }
   }
 

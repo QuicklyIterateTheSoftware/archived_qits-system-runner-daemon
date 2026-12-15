@@ -189,6 +189,8 @@ class SystemRunnerCodecTest {
             "2026-10-23T07:00:00Z",
             "qits_shared_dot_claude"),
         new LoginState(LoginPresence.UNKNOWN, LoginPresence.UNKNOWN, null, null),
+        new NodeUsage(37.5, 16, 32L << 30, 20L << 30, 512L << 30, 200L << 30),
+        new NodeUsage(null, null, null, null, null, null),
         new HealthChecked(
             true,
             "every check passed",
@@ -1294,6 +1296,17 @@ class SystemRunnerCodecTest {
             + "\"checks\":[{\"name\":\"login\",\"ok\":true,\"detail\":\"x\",\"data\":{}}]}",
         new HealthChecked(
             true, "fine", "req-1", List.of(new CheckResult("login", true, "x", Map.of()))));
+  }
+
+  @Test
+  void theUsageFrameSpellsEachReadingAndLeavesOutWhatTheRunnerCouldNotRead() {
+    assertJson(
+        "{\"type\":\"usage\",\"cpuBusyPercent\":37.5,\"cpuCount\":16,"
+            + "\"memoryTotalBytes\":34359738368,\"memoryAvailableBytes\":21474836480,"
+            + "\"diskTotalBytes\":549755813888,\"diskUsedBytes\":214748364800}",
+        new NodeUsage(37.5, 16, 32L << 30, 20L << 30, 512L << 30, 200L << 30));
+    assertJson(
+        "{\"type\":\"usage\",\"cpuCount\":4}", new NodeUsage(null, 4, null, null, null, null));
   }
 
   @Test
