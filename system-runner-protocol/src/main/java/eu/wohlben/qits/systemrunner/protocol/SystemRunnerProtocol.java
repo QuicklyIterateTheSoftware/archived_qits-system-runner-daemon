@@ -296,6 +296,9 @@ public final class SystemRunnerProtocol {
     public static final String SWAP_TOTAL_BYTES = "swapTotalBytes";
     public static final String SWAP_FREE_BYTES = "swapFreeBytes";
     public static final String MEMORY_PRESSURE_FULL_AVG300 = "memoryPressureFullAvg300";
+    // inventory, qits-3958: the node's online CPUs and 1-minute load, appended last as well
+    public static final String CPU_COUNT = "cpuCount";
+    public static final String CPU_LOAD1 = "cpuLoad1";
     // inventory, qits-2091: a lease report's resolvers — left out when empty, and false
     public static final String RESOLVERS = "resolvers";
     public static final String RESOLVERS_STALE = "resolversStale";

@@ -168,6 +168,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           putPresent(node, Field.SWAP_TOTAL_BYTES, m.node().swapTotalBytes());
           putPresent(node, Field.SWAP_FREE_BYTES, m.node().swapFreeBytes());
           putPresent(node, Field.MEMORY_PRESSURE_FULL_AVG300, m.node().memoryPressureFullAvg300());
+          putPresent(node, Field.CPU_COUNT, m.node().cpuCount());
+          putPresent(node, Field.CPU_LOAD1, m.node().cpuLoad1());
           map.put(Field.NODE, node);
         }
       }
@@ -526,7 +528,9 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         longValue(node, Field.MEMORY_AVAILABLE_BYTES),
         longValue(node, Field.SWAP_TOTAL_BYTES),
         longValue(node, Field.SWAP_FREE_BYTES),
-        doubleValue(node, Field.MEMORY_PRESSURE_FULL_AVG300));
+        doubleValue(node, Field.MEMORY_PRESSURE_FULL_AVG300),
+        integer(node, Field.CPU_COUNT),
+        doubleValue(node, Field.CPU_LOAD1));
   }
 
   // --- the spec ----------------------------------------------------------------------------------

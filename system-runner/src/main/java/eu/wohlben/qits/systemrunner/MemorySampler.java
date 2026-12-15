@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -53,6 +54,12 @@ import java.util.function.Supplier;
  * kernel does not namespace either one, which is exactly what placement needs to see host memory
  * pressure at all.
  *
+ * <p><b>The node's CPU count and load ride beside the rest</b> (qits-3958), for release
+ * admission: {@code cpuCount} out of {@code /sys/devices/system/cpu/online}, else the JVM's {@link
+ * Runtime#availableProcessors()}, and {@code cpuLoad1}, the first field of {@code /proc/loadavg},
+ * the host's figure. The load is coarse like the peak: rounded to one decimal, and the reported
+ * value moves only when the read one differs from it by {@link #LOAD_STEP} or more.
+ *
  * <p><b>A kill inside a lease's image build is the lease's</b> (qits-3739). A {@code RUN} step a
  * CI or IMAGE_BUILD lease sends to the target's builder ({@link BuildPlane}) is not in the lease's
  * container: buildkitd's runc worker puts it in a cgroup of its own below the builder's — {@code
@@ -76,6 +83,9 @@ final class MemorySampler {
   /** The reported peak moves only by this much or more. */
   static final long PEAK_STEP = 64L << 20;
 
+  /** The reported load moves only by this much or more. */
+  static final double LOAD_STEP = 0.5;
+
   /** How deep below the root the fallback search looks for a lease's cgroup. */
   static final int SEARCH_DEPTH = 3;
 
@@ -92,6 +102,9 @@ final class MemorySampler {
   private final Path vmstat;
   private final Path meminfo;
   private final Path pressureMemory;
+  private final Path cpuOnline;
+  private final Path loadavg;
+  private final IntSupplier processors;
   private final Map<String, Sample> samples = new HashMap<>();
   private volatile Map<String, String> leaseByContainer = Map.of();
 
@@ -149,6 +162,9 @@ final class MemorySampler {
     this.vmstat = settings.vmstat();
     this.meminfo = settings.meminfo();
     this.pressureMemory = settings.pressureMemory();
+    this.cpuOnline = settings.cpuOnline();
+    this.loadavg = settings.loadavg();
+    this.processors = () -> Runtime.getRuntime().availableProcessors();
     this.builderMemoryBytes = builderMemoryBytes;
     this.builderConcurrentBuilds = builderConcurrentBuilds;
   }
@@ -364,6 +380,36 @@ final class MemorySampler {
     return reported;
   }
 
+  /**
+   * The load to report: null when none was read, else the read one rounded to one decimal when it
+   * is the first or differs from the reported one by {@link #LOAD_STEP} or more.
+   */
+  static Double coarseLoad(Double reported, Double read) {
+    if (read == null) {
+      return null;
+    }
+    if (reported == null || Math.abs(read - reported) >= LOAD_STEP) {
+      return Math.round(read * 10) / 10.0;
+    }
+    return reported;
+  }
+
+  /**
+   * The node's online CPUs (qits-3958): the {@code online} file's count, else {@code processors};
+   * null when the settings read no CPU count or neither answers.
+   */
+  static Integer cpuCount(Path online, IntSupplier processors) {
+    if (online == null) {
+      return null;
+    }
+    Integer count = CgroupMemory.onlineCpus(online);
+    if (count != null && count > 0) {
+      return count;
+    }
+    int jvm = processors.getAsInt();
+    return jvm > 0 ? jvm : null;
+  }
+
   private NodeMemory readNode() {
     Long nodeOomKills = null;
     Long memoryMax = null;
@@ -384,6 +430,9 @@ final class MemorySampler {
     Long swapTotal = CgroupMemory.swapTotalBytes(meminfo);
     Long swapFree = CgroupMemory.swapFreeBytes(meminfo);
     Double pressure = CgroupMemory.pressureFullAvg300(pressureMemory);
+    Integer cpuCount = cpuCount(cpuOnline, processors);
+    Double cpuLoad1 =
+        coarseLoad(node == null ? null : node.cpuLoad1(), CgroupMemory.load1(loadavg));
     Long builderMemoryBytes = this.builderMemoryBytes;
     Integer builderConcurrentBuilds = this.builderConcurrentBuilds;
     BuildkitSettings.Budget now = budget == null ? null : budget.get();
@@ -402,7 +451,9 @@ final class MemorySampler {
         && memoryAvailable == null
         && swapTotal == null
         && swapFree == null
-        && pressure == null) {
+        && pressure == null
+        && cpuCount == null
+        && cpuLoad1 == null) {
       return null;
     }
     return new NodeMemory(
@@ -415,7 +466,9 @@ final class MemorySampler {
         memoryAvailable,
         swapTotal,
         swapFree,
-        pressure);
+        pressure,
+        cpuCount,
+        cpuLoad1);
   }
 
   /** Where the container's cgroup is: the driver's path, else a bounded search; null when absent. */

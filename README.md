@@ -125,10 +125,13 @@ read-only); without it every cgroup-derived fact is null, never an error.
   platform sees host memory pressure, not only an OOM kill after the fact. Read from `meminfo` and
   `pressure/memory` beside `vmstat` (`CgroupSettings`); inside the runner's own container both
   report the HOST's figures, since neither file is namespaced by the kernel, which is exactly what
-  this is for.
+  this is for. Then `node.cpuCount` (qits-3958: the CPUs in `/sys/devices/system/cpu/online`, else
+  the JVM's count) and `node.cpuLoad1` (`/proc/loadavg`'s first field, the host's), which release
+  admission counts CPU by.
 
 A change in any OOM counter sends an `inventory`; the peak does not, until it grew by 64 MiB from
-the value last reported — so a growing lease costs one frame per 64 MiB, not one per look.
+the value last reported — so a growing lease costs one frame per 64 MiB, not one per look. The load
+is rounded to one decimal and moves only by 0.5 or more, for the same reason.
 
 ### Docker events and kernel lines
 
@@ -1006,7 +1009,8 @@ frames are this repository's (`SystemRunnerCodec`).
                        oomKills?, oomEvents?, memoryPeakBytes?, oomKilled?}], volumes:[name],
                        node?{nodeOomKills?, kernelOomKills?, memoryMaxBytes?, memoryTotalBytes?,
                              builderMemoryBytes?, builderConcurrentBuilds?, memoryAvailableBytes?,
-                             swapTotalBytes?, swapFreeBytes?, memoryPressureFullAvg300?}}
+                             swapTotalBytes?, swapFreeBytes?, memoryPressureFullAvg300?,
+                             cpuCount?, cpuLoad1?}}
     probeLogin → loginState{claude, kimi, checkedAt, volume}                (PRESENT|ABSENT|UNKNOWN)
     healthCheck{requestId} → healthChecked{ok, detail, requestId, checks:[{name, ok, detail, data}]}
     signIn{signInId, harness} → signInProgress{signInId, harness, state, url, userCode, detail} …
