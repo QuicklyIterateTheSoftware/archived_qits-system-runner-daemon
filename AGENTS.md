@@ -138,6 +138,16 @@ change to that table, reviewed as one, with the test cell beside it.
   turns each secret variable into a 0400 file in `/dev/shm/qits-exec.<execId>/` and `<KEY>_FILE`,
   exit 73 when `/dev/shm` is no tmpfs. Both are closed: an unknown policy or a non-boolean flag is
   a malformed frame, never ignored.
+- **A release request lease may build its own images** (qits-3959, `SlotPolicy.imageBuilder`): spec
+  env `QITS_RELEASE_IMAGE_BUILDER=rootless-buildkit` on a RELEASE request lease with a numeric uid
+  that is not 0 — refused on the preparer, on every other type, for any other value or a named user.
+  The container runs as `uid:uid`, without no-new-privileges, and gets the driver's
+  `UserNamespaces` beside the spec: `--cap-add` SETGID and SETUID after the drop and docker's
+  default seccomp profile plus what runc needs in a user namespace (`UserNamespaceProfile` writes
+  it to the state directory, where the docker CLI reads it). On a host with AppArmor on (or
+  unreadable) it also runs `apparmor=unconfined`, as docker-default denies runc's mounts: the release
+  pipeline is the owner's trusted pipeline (owner ruling 2026-12-09). Rootless BuildKit in the image then
+  builds the request's images under the lease's own memory.
 - **An image build that names a repository builds from git** (qits-3952, `SlotPolicy.IMAGE_BUILD_GIT`):
   no work volume. Its wrapper fetches the one commit `QITS_IMAGE_BUILD_GIT_SHA` of
   `QITS_IMAGE_BUILD_GIT_URL` with `QITS_IMAGE_BUILD_GIT_TOKEN` into the container's `/tmp`, drops

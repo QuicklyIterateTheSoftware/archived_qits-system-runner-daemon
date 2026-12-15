@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.LifecyclePolicy;
+import eu.wohlben.qits.containers.driver.spec.UserNamespaces;
 import eu.wohlben.qits.containers.driver.spec.VolumeView;
 import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
@@ -94,6 +95,15 @@ import java.util.Set;
  *   qits-system-runner-work-<work key>-git-<id8>}) read-only at /workspace/git and at
  *   /work/<work key>/git ({@link #gitViews}). Refused on the preparer, which writes the store, and
  *   on every other type. Decided by the spec, so in its hash, and in the mounts label
+ *
+ *   IMAGE BUILDER (qits-3959): a RELEASE request lease whose spec env says
+ *   QITS_RELEASE_IMAGE_BUILDER=rootless-buildkit ({@link #imageBuilder}). RELEASE in every cell but
+ *   these: a numeric uid (refused otherwise) run as uid:uid, no no-new-privileges, and after
+ *   cap-drop ALL the driver's UserNamespaces (--cap-add SETGID/SETUID, docker's default seccomp
+ *   profile plus the calls runc needs in a user namespace; {@link UserNamespaceProfile}: with
+ *   apparmor=unconfined on an AppArmor host), so rootless BuildKit in the
+ *   container builds the request's images under its own memory. Refused on the preparer and on
+ *   every other type, and for any other value. Decided by the spec, so in its hash
  *
  *   IMAGE_BUILD_GIT (qits-3952): an IMAGE_BUILD lease whose entry names a repository. IMAGE_BUILD
  *   in every cell but these: no work volume and no work key, and its wrapper first fetches the
@@ -689,6 +699,28 @@ enum SlotPolicy {
             "a " + type + " lease needs a work key " + workKeyPrefix + "<id>, not " + key);
       }
     }
+    String builder = spec.env().get(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER);
+    if (builder != null) {
+      if (this != RELEASE) {
+        return Optional.of(
+            SystemRunnerProtocol.RELEASE_IMAGE_BUILDER
+                + " is a RELEASE request lease's alone, not a "
+                + (preparer() ? "release preparer's" : type + " lease's"));
+      }
+      if (!spec.user().matches("[1-9][0-9]*")) {
+        return Optional.of(
+            "a RELEASE lease with its own image builder runs as a numeric uid that is not 0, not "
+                + spec.user());
+      }
+      if (!SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS.equals(builder)) {
+        return Optional.of(
+            SystemRunnerProtocol.RELEASE_IMAGE_BUILDER
+                + " takes only "
+                + SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS
+                + ", not "
+                + builder);
+      }
+    }
     if (spec.mountPolicy() != null) {
       if (preparer()) {
         return Optional.of(
@@ -719,6 +751,24 @@ enum SlotPolicy {
         && entry.spec() != null
         && entry.spec().mountPolicy() == MountPolicy.GIT_READ_ONLY;
   }
+
+  /**
+   * Whether a lease of {@code spec} under this policy builds its images itself (qits-3959): a
+   * RELEASE request lease whose spec says {@link SystemRunnerProtocol#RELEASE_IMAGE_BUILDER} {@link
+   * SystemRunnerProtocol#IMAGE_BUILDER_ROOTLESS}. Its container may make user namespaces (the
+   * driver's {@link UserNamespaces}: a numeric uid and its gid, SETGID and SETUID back in the
+   * bounding set, docker's default seccomp profile plus what runc needs in one; {@link
+   * UserNamespaceProfile}, apparmor=unconfined on an AppArmor host) and runs without
+   * no-new-privileges, which would make newuidmap's file capabilities do
+   * nothing; every other cell stays RELEASE's. Decided by the spec, so in its hash.
+   */
+  boolean imageBuilder(LeaseSpec spec) {
+    return this == RELEASE
+        && spec != null
+        && SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS.equals(
+            spec.env().get(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER));
+  }
+
 
   /**
    * The read-only views of a request's git volume (qits-3510): over its work volume at {@code
@@ -841,7 +891,7 @@ enum SlotPolicy {
             .security(
                 new ContainerSpec.SecurityPosture(
                     capDropAll,
-                    noNewPrivileges,
+                    noNewPrivileges && !imageBuilder(spec),
                     spec.limits().memory(),
                     spec.limits().memorySwap(),
                     spec.limits().pidsLimit(),

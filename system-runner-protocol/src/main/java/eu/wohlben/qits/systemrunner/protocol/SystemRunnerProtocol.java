@@ -132,6 +132,17 @@ public final class SystemRunnerProtocol {
   /** The token a git-context image build fetches with (qits-3952). */
   public static final String IMAGE_BUILD_GIT_TOKEN = "QITS_IMAGE_BUILD_GIT_TOKEN";
 
+  /**
+   * The spec variable by which a RELEASE request lease asks for its own image builder (qits-3959):
+   * {@link #IMAGE_BUILDER_ROOTLESS} lets its container make user namespaces, so rootless BuildKit
+   * builds the request's images inside it, charged to its own memory, instead of on the node's
+   * shared builder. Any other value, or the key on any other lease, is refused.
+   */
+  public static final String RELEASE_IMAGE_BUILDER = "QITS_RELEASE_IMAGE_BUILDER";
+
+  /** The one value of {@link #RELEASE_IMAGE_BUILDER} (qits-3959). */
+  public static final String IMAGE_BUILDER_ROOTLESS = "rootless-buildkit";
+
   /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
   public static final int MAX_RUNNING_EXECS = 4;
 

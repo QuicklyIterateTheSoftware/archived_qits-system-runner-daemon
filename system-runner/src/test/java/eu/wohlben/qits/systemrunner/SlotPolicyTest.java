@@ -1189,6 +1189,101 @@ class SlotPolicyTest {
         "a release request's volume is never a workspace's");
   }
 
+  // --- the request's own image builder (qits-3959) ----------------------------------------------
+
+  private static Map<String, String> builderEnv(String value) {
+    Map<String, String> env = new LinkedHashMap<>(env());
+    env.put(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER, value);
+    return env;
+  }
+
+  @Test
+  void aRequestLeaseThatAsksForItsBuilderDropsNoNewPrivilegesAndMayMakeUserNamespaces() {
+    LeaseSpec builder =
+        spec(RELEASE_IMAGE, builderEnv(SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS), "1001");
+    LeaseEntry entry = entry(SlotType.RELEASE, builder, RELEASE_KEY);
+    assertEquals(Optional.empty(), SlotPolicy.RELEASE.refusal(entry, IMAGES));
+    assertTrue(SlotPolicy.RELEASE.imageBuilder(builder));
+
+    ContainerSpec c =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, builder, releaseMounts().withWorkKey(RELEASE_KEY), null, LEASES);
+    assertTrue(c.security().capDropAll(), "cap-drop ALL stays");
+    assertFalse(c.security().noNewPrivileges(), "newuidmap's file capabilities need it off");
+
+    LeaseSpec plain = spec(RELEASE_IMAGE, env(), "1001");
+    assertFalse(SlotPolicy.RELEASE.imageBuilder(plain), "absent is the policy as it always was");
+    ContainerSpec p =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, plain, releaseMounts().withWorkKey(RELEASE_KEY), null, LEASES);
+    assertTrue(p.security().noNewPrivileges());
+    assertEquals(p.volumeMounts(), c.volumeMounts(), "every other cell stays RELEASE's");
+    assertEquals(p.network(), c.network());
+    assertEquals(p.init(), c.init());
+  }
+
+  @Test
+  void anImageBuilderNeedsANumericUidThatIsNotZero() {
+    for (String user : List.of("build", "root", "0", "1001:1001")) {
+      Optional<String> refused =
+          SlotPolicy.RELEASE.refusal(
+              entry(
+                  SlotType.RELEASE,
+                  spec(RELEASE_IMAGE, builderEnv(SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS), user),
+                  RELEASE_KEY),
+              IMAGES);
+      assertTrue(refused.isPresent(), user);
+    }
+    Optional<String> named =
+        SlotPolicy.RELEASE.refusal(
+            entry(
+                SlotType.RELEASE,
+                spec(RELEASE_IMAGE, builderEnv(SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS), "build"),
+                RELEASE_KEY),
+            IMAGES);
+    assertTrue(named.orElseThrow().contains("numeric uid"), named::toString);
+  }
+
+  @Test
+  void anImageBuilderOfAnotherKindIsRefused() {
+    Optional<String> refused =
+        SlotPolicy.RELEASE.refusal(
+            entry(SlotType.RELEASE, spec(RELEASE_IMAGE, builderEnv("privileged"), "1001"),
+                RELEASE_KEY),
+            IMAGES);
+    assertTrue(refused.orElseThrow().contains("takes only rootless-buildkit"), refused::toString);
+  }
+
+  @Test
+  void thePreparerAndEveryOtherTypeAreRefusedAnImageBuilder() {
+    Optional<String> refused =
+        SlotPolicy.PREPARER.refusal(
+            preparerEntry(
+                new LeaseSpec(
+                    RELEASE_IMAGE, builderEnv(SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS), "1001",
+                    new Limits("4g", null, null, null, null))),
+            IMAGES);
+    assertTrue(refused.orElseThrow().contains("release preparer's"), refused::toString);
+    for (SlotType type : SlotType.values()) {
+      if (type == SlotType.RELEASE) {
+        continue;
+      }
+      Map<String, String> env = new LinkedHashMap<>(envOf(type));
+      env.put(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER, SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS);
+      LeaseSpec spec =
+          new LeaseSpec(imageOf(type), env, "1001", new Limits("4g", null, null, null, null));
+      LeaseEntry entry = entry(type, spec, key(type));
+      SlotPolicy policy = SlotPolicy.of(entry);
+      if (!policy.enabled) {
+        continue;
+      }
+      Optional<String> other = policy.refusal(entry, IMAGES);
+      assertTrue(
+          other.orElseThrow().contains("RELEASE request lease's alone"), type + ": " + other);
+      assertFalse(policy.imageBuilder(spec), type.toString());
+    }
+  }
+
   // --- the request's git store read-only (qits-3510) ---------------------------------------------
 
   private static LeaseSpec gitReadOnly(Map<String, String> env) {

@@ -772,7 +772,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             () -> ack.probeImage(),
             mirror::artifactsFor,
             releaseWork,
-            new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()));
+            new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()),
+            new UserNamespaceProfile(settings.stateDir()));
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(

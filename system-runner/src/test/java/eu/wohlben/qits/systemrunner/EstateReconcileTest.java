@@ -1362,6 +1362,90 @@ class EstateReconcileTest {
     assertTrue(runsOf(lease(L1)).isEmpty(), "no container");
   }
 
+  private static LeaseEntry builderLease(String leaseId, String hash) {
+    Map<String, String> env = new LinkedHashMap<>(env());
+    env.put(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER, SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS);
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env, "1001", new Limits("1g", null, null, null, null)),
+        hash,
+        RR,
+        null,
+        0,
+        "2048m",
+        null);
+  }
+
+  /**
+   * qits-3959: on a host without AppArmor, a request lease that asks for its own image builder runs
+   * as uid:gid without no-new-privileges, with the driver's user-namespace flags after the drop and
+   * the driver's seccomp profile in the state directory; a plain one keeps RELEASE's sandbox.
+   */
+  @Test
+  void aRequestLeaseWithItsOwnImageBuilderMayMakeUserNamespaces() throws Exception {
+    Path appArmor = Files.createTempFile("apparmor", ".enabled");
+    Files.delete(appArmor);
+    UserNamespaceProfile.appArmorState = appArmor;
+    try {
+      estateThenAck(builderLease(L1, H1), pipeline(L2, H2, "1024m"));
+      start();
+
+      awaitTrue(() -> !runsOf(lease(L1)).isEmpty() && !runsOf(lease(L2)).isEmpty());
+      List<String> builder = runOf(lease(L1));
+      assertEquals("1001:1001", builder.get(builder.indexOf("--user") + 1));
+      int drop = builder.indexOf("--cap-drop=ALL");
+      assertTrue(drop > 0, builder::toString);
+      assertEquals(
+          List.of("--cap-add=SETGID", "--cap-add=SETUID"), builder.subList(drop + 1, drop + 3));
+      String seccomp = builder.get(drop + 3);
+      assertTrue(
+          seccomp.startsWith("--security-opt=seccomp=/")
+              && seccomp.endsWith("/" + UserNamespaceProfile.FILE),
+          seccomp);
+      assertEquals(
+          eu.wohlben.qits.containers.driver.spec.UserNamespaces.SECCOMP_PROFILE,
+          Files.readString(Path.of(seccomp.substring("--security-opt=seccomp=".length()))),
+          "the file the docker CLI reads holds the driver's profile");
+      assertTrue(builder.stream().noneMatch(a -> a.contains("apparmor")), builder::toString);
+      assertFalse(builder.contains("--security-opt=no-new-privileges"), builder::toString);
+
+      List<String> plain = runOf(lease(L2));
+      assertTrue(plain.contains("--security-opt=no-new-privileges"), plain::toString);
+      assertFalse(plain.contains("--cap-add=SETUID"), plain::toString);
+      assertTrue(plain.stream().noneMatch(a -> a.startsWith("--security-opt=seccomp=")), plain::toString);
+    } finally {
+      UserNamespaceProfile.appArmorState = Path.of(UserNamespaceProfile.APPARMOR);
+    }
+  }
+
+  /**
+   * qits-3959: on an AppArmor host the runner never lifts the sandbox: the lease runs as plain
+   * RELEASE, without the builder variable, so its builds take the shared builder.
+   */
+  @Test
+  void onAnAppArmorHostARequestLeasesImageBuilderRunsUnconfined() throws Exception {
+    Path appArmor = Files.createTempFile("apparmor", ".enabled");
+    Files.writeString(appArmor, "Y\n");
+    UserNamespaceProfile.appArmorState = appArmor;
+    try {
+      estateThenAck(builderLease(L1, H1));
+      start();
+
+      awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+      List<String> run = runOf(lease(L1));
+      assertFalse(run.contains("--security-opt=no-new-privileges"), run::toString);
+      assertTrue(run.contains("--cap-add=SETUID"), run::toString);
+      assertTrue(run.stream().anyMatch(a -> a.startsWith("--security-opt=seccomp=")), run::toString);
+      assertTrue(run.contains("--security-opt=apparmor=unconfined"), run::toString);
+      assertEquals("1001:1001", run.get(run.indexOf("--user") + 1));
+    } finally {
+      UserNamespaceProfile.appArmorState = Path.of(UserNamespaceProfile.APPARMOR);
+      Files.deleteIfExists(appArmor);
+    }
+  }
+
   @Test
   void aReleaseLeaseWithoutAStepIsHeldOpenWithTheEntrysMemory() throws Exception {
     estateThenAck(pipeline(L1, H1, "3000m"));

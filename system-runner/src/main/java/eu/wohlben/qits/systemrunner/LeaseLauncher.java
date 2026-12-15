@@ -5,6 +5,7 @@ import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.spec.ContainerSpec;
 import eu.wohlben.qits.containers.driver.spec.LabelNamespace;
 import eu.wohlben.qits.containers.driver.spec.LifecyclePolicy;
+import eu.wohlben.qits.containers.driver.spec.UserNamespaces;
 import eu.wohlben.qits.containers.driver.spec.VolumeView;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
@@ -162,6 +163,9 @@ final class LeaseLauncher {
    * @param nodeGit what of the node git mirror a release container sees (qits-3545), decided at
    *     each create; null gives none
    */
+  /** The image builder's seccomp profile (qits-3959). */
+  private final UserNamespaceProfile userNamespaces;
+
   LeaseLauncher(
       RunnerIdentity identity,
       RunnerDocker docker,
@@ -177,7 +181,9 @@ final class LeaseLauncher {
       Supplier<String> probeImage,
       Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
       ReleaseWork releaseWork,
-      NodeGitObjectsView nodeGit) {
+      NodeGitObjectsView nodeGit,
+      UserNamespaceProfile userNamespaces) {
+    this.userNamespaces = userNamespaces;
     this.releaseWork = releaseWork;
     this.nodeGit = nodeGit;
     this.identity = identity;
@@ -496,6 +502,24 @@ final class LeaseLauncher {
               new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()),
               spec.mountPolicy());
     }
+    // qits-3959: a request lease that builds its images itself, with user namespaces of its own
+    // (apparmor=unconfined on a host with AppArmor). Should none be given, it runs as a plain
+    // RELEASE lease: its builds then take the shared builder.
+    UserNamespaces nested = null;
+    if (policy.imageBuilder(spec)) {
+      try {
+        nested = userNamespaces.get(Integer.parseInt(spec.user())).orElse(null);
+      } catch (java.io.UncheckedIOException e) {
+        return failed(leaseId, "its image builder cannot be given user namespaces: " + e.getMessage());
+      }
+      if (nested == null) {
+        LOG.warnf(
+            "system-runner runs lease %s without its own image builder", leaseId);
+        Map<String, String> env = new java.util.LinkedHashMap<>(spec.env());
+        env.remove(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER);
+        spec = new LeaseSpec(spec.image(), env, spec.user(), spec.limits(), spec.mountPolicy());
+      }
+    }
     // qits-3545: decided here, never hashed, so a running lease keeps what it was created with
     NodeGitObjectsView.Seen mirrorObjects =
         nodeGit == null ? NodeGitObjectsView.Seen.NONE : nodeGit.of(policy, entry);
@@ -625,7 +649,7 @@ final class LeaseLauncher {
     ContainerSpec run = nodeTunnel.apply(platform.spec(), name);
     boolean onOverlay = run.extraNetworks().contains(PlatformDns.NETWORK);
     Optional<String> notUp =
-        launch(run, name, labels, policy.lifecycle(), views, plane, driver, deadline);
+        launch(run, name, labels, policy.lifecycle(), views, nested, plane, driver, deadline);
     if (notUp.isPresent()) {
       return failed(leaseId, notUp.get());
     }
@@ -664,6 +688,7 @@ final class LeaseLauncher {
       Map<String, String> labels,
       LifecyclePolicy lifecycle,
       List<VolumeView> views,
+      UserNamespaces userNamespaces,
       BuildPlane plane,
       ContainersDriver driver,
       Duration deadline) {
@@ -678,7 +703,8 @@ final class LeaseLauncher {
               labels,
               lifecycle,
               "",
-              views);
+              views,
+              userNamespaces);
     } catch (RuntimeException refused) {
       return Optional.of("docker could not run " + name + ": " + refused.getMessage());
     }
