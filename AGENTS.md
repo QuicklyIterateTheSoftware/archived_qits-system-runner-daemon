@@ -147,7 +147,13 @@ change to that table, reviewed as one, with the test cell beside it.
   it to the state directory, where the docker CLI reads it). On a host with AppArmor on (or
   unreadable) it also runs `apparmor=unconfined`, as docker-default denies runc's mounts: the release
   pipeline is the owner's trusted pipeline (owner ruling 2026-12-09). Rootless BuildKit in the image then
-  builds the request's images under the lease's own memory.
+  builds the request's images under the lease's own memory. Such a lease also gets
+  `QITS_RELEASE_BUILDKIT_REGISTRY_CONFIG`: base64 of `BuildPlane.registryToml()`, the
+  `[registry."<host>"]` tables of the shared builder's toml as the current plane renders them (the
+  node cache first while it serves, the `Ack`'s and the environment's mirrors, the http registries)
+  and nothing else, so its buildkitd pulls as a shared build does. Decided at the create, never
+  hashed; a spec's own is dropped. The cache's `<build gateway>:47381` is a host address, so the lease
+  network reaches it as a CI lease on `bridge` reaches the lease gateway's 47380.
 - **An image build that names a repository builds from git** (qits-3952, `SlotPolicy.IMAGE_BUILD_GIT`):
   no work volume. Its wrapper fetches the one commit `QITS_IMAGE_BUILD_GIT_SHA` of
   `QITS_IMAGE_BUILD_GIT_URL` with `QITS_IMAGE_BUILD_GIT_TOKEN` into the container's `/tmp`, drops

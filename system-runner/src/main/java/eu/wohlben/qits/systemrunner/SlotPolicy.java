@@ -11,6 +11,8 @@ import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -872,6 +874,29 @@ enum SlotPolicy {
       Map<String, String> nodeArtifacts,
       Map<String, String> nodeGitEnv,
       ImageBuild imageBuild) {
+    return containerSpec(
+        name, spec, mounts, build, leaseNetwork, nodeArtifacts, nodeGitEnv, imageBuild, null);
+  }
+
+  /**
+   * The same, with the node's buildkitd registry tables for a lease that builds its own images
+   * (qits-3959, {@link #imageBuilder}): {@code builderRegistries} — {@link
+   * BuildPlane#registryToml()} of the plane the shared builder runs under now — is added as {@link
+   * SystemRunnerProtocol#RELEASE_BUILDKIT_REGISTRY_CONFIG}, base64 of the TOML so the value is one
+   * line. Only the runner says it: a spec's own is dropped on such a lease, and nothing is added for
+   * any other lease, nor for null or empty tables. Decided at the create and never hashed, as
+   * {@code nodeArtifacts} is: a running lease keeps the registries it was created with.
+   */
+  ContainerSpec containerSpec(
+      String name,
+      LeaseSpec spec,
+      Mounts mounts,
+      Build build,
+      String leaseNetwork,
+      Map<String, String> nodeArtifacts,
+      Map<String, String> nodeGitEnv,
+      ImageBuild imageBuild,
+      String builderRegistries) {
     if (!enabled) {
       throw new IllegalStateException(SystemRunnerProtocol.CI_NOT_ENABLED);
     }
@@ -898,6 +923,7 @@ enum SlotPolicy {
                     spec.limits().cpus(),
                     spec.limits().oomScoreAdj()));
     boolean nodeValues = this.nodeArtifacts.inEnvironment();
+    boolean ownBuilder = imageBuilder(spec);
     spec.env()
         .forEach(
             (key, value) -> {
@@ -909,6 +935,10 @@ enum SlotPolicy {
               if (nodeGitObjects() != NodeGitObjects.NONE
                   && (SystemRunnerProtocol.NODE_GIT_OBJECTS.equals(key)
                       || SystemRunnerProtocol.NODE_GIT_MIRROR.equals(key))) {
+                return;
+              }
+              if (ownBuilder
+                  && SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG.equals(key)) {
                 return;
               }
               b.env(
@@ -931,6 +961,12 @@ enum SlotPolicy {
           b.env(key, nodeGitEnv.get(key));
         }
       }
+    }
+    if (ownBuilder && builderRegistries != null && !builderRegistries.isEmpty()) {
+      // qits-3959: the shared builder's registry tables, for the request's rootless buildkitd
+      b.env(
+          SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG,
+          Base64.getEncoder().encodeToString(builderRegistries.getBytes(StandardCharsets.UTF_8)));
     }
     if (credentialHome) {
       b.env(CLAUDE_CONFIG_DIR, CLAUDE_CONFIG_DIR_VALUE);

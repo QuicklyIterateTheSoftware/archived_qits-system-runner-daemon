@@ -506,6 +506,7 @@ final class LeaseLauncher {
     // (apparmor=unconfined on a host with AppArmor). Should none be given, it runs as a plain
     // RELEASE lease: its builds then take the shared builder.
     UserNamespaces nested = null;
+    String builderRegistries = null;
     if (policy.imageBuilder(spec)) {
       try {
         nested = userNamespaces.get(Integer.parseInt(spec.user())).orElse(null);
@@ -518,6 +519,11 @@ final class LeaseLauncher {
         Map<String, String> env = new java.util.LinkedHashMap<>(spec.env());
         env.remove(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER);
         spec = new LeaseSpec(spec.image(), env, spec.user(), spec.limits(), spec.mountPolicy());
+      } else {
+        // qits-3959: the registry tables the shared builder pulls with now — the node cache first
+        // while it serves — so the request's own buildkitd pulls as a shared build does. Decided
+        // here, never hashed, like the node's artifacts values.
+        builderRegistries = buildPlane.get().registryToml();
       }
     }
     // qits-3545: decided here, never hashed, so a running lease keeps what it was created with
@@ -537,7 +543,8 @@ final class LeaseLauncher {
               leaseNetwork.name(),
               nodeArtifacts.apply(policy.nodeArtifacts),
               mirrorObjects.env(),
-              entry.imageBuild());
+              entry.imageBuild(),
+              builderRegistries);
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }

@@ -1421,6 +1421,86 @@ class EstateReconcileTest {
   }
 
   /**
+   * qits-3959: a request lease with its own image builder is created with the registry tables the
+   * shared builder pulls with right then — the node cache first, as its toml has it — and nothing
+   * else of that toml; a plain request lease beside it gets none.
+   */
+  @Test
+  void aRequestLeasesOwnBuilderGetsTheSharedBuildersRegistryTablesWithTheNodeCache()
+      throws Exception {
+    Path appArmor = Files.createTempFile("apparmor", ".enabled");
+    Files.delete(appArmor);
+    UserNamespaceProfile.appArmorState = appArmor;
+    try {
+      NodeMirror images =
+          new NodeMirror(
+              false,
+              false,
+              true,
+              REGISTRY + "qits-mirror-node:2026.1206.1",
+              "node-mirror-client",
+              "s3cr3t",
+              "https://idp.qits.example.eu/idp/token",
+              null,
+              null,
+              null,
+              "https://registry.qits.example.eu",
+              null,
+              "https://mirror.qits.example.eu");
+      SystemRunnerAck withImages =
+          new SystemRunnerAck(
+              ACK.slotImages(),
+              ACK.probeImage(),
+              Map.of("quay.io", "mirror.qits.example.eu/quay"),
+              images);
+      String mirror = "qits-system-runner-mirror-r1";
+      docker.answerFor("inspect", mirror, 1, "", "Error: No such object: " + mirror);
+      docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
+      docker.answerFor("network-inspect", BUILD_NET, 0, "172.31.0.1 \n", "");
+      host.script =
+          (h, message) -> {
+            if (message instanceof Hello) {
+              h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withImages.extensions()));
+              h.send(new Estate(List.of(), List.of()));
+            }
+          };
+      start();
+      awaitTrue(() -> domain.buildPlane().toml().contains("172.31.0.1:47381/m/quay"));
+
+      host.send(new Estate(List.of(builderLease(L1, H1), pipeline(L2, H2, "1024m")), List.of()));
+      awaitTrue(() -> !runsOf(lease(L1)).isEmpty() && !runsOf(lease(L2)).isEmpty());
+
+      String key = SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG + "=";
+      List<String> builder = runOf(lease(L1));
+      String value =
+          builder.stream().filter(a -> a.startsWith(key)).findFirst().orElseThrow()
+              .substring(key.length());
+      String registries =
+          new String(java.util.Base64.getDecoder().decode(value), java.nio.charset.StandardCharsets.UTF_8);
+      BuildPlane shared = domain.buildPlane();
+      assertEquals(shared.registryToml(), registries);
+      assertTrue(shared.toml().endsWith(registries), "the shared builder's own tables");
+      assertTrue(
+          registries.contains(
+              "[registry.\"quay.io\"]\n"
+                  + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+          registries);
+      assertTrue(
+          registries.contains(
+              "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+          registries);
+      assertTrue(registries.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"));
+      assertFalse(registries.contains("[worker"), registries);
+      assertFalse(registries.contains("[dns]"), registries);
+
+      assertTrue(
+          runOf(lease(L2)).stream().noneMatch(a -> a.startsWith(key)), "a plain request lease");
+    } finally {
+      UserNamespaceProfile.appArmorState = Path.of(UserNamespaceProfile.APPARMOR);
+    }
+  }
+
+  /**
    * qits-3959: on an AppArmor host the runner never lifts the sandbox: the lease runs as plain
    * RELEASE, without the builder variable, so its builds take the shared builder.
    */

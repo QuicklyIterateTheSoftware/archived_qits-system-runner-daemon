@@ -1223,6 +1223,37 @@ class SlotPolicyTest {
   }
 
   @Test
+  void onlyARequestLeaseWithItsOwnBuilderGetsTheNodesRegistryTablesAndNeverTheSpecsOwn() {
+    String registries = "[registry.\"quay.io\"]\n  mirrors = [\"172.31.0.1:47381/m/quay\"]\n";
+    String key = SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG;
+    String encoded =
+        java.util.Base64.getEncoder()
+            .encodeToString(registries.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    Map<String, String> ownEnv = builderEnv(SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS);
+    ownEnv.put(key, "c3BlYw==");
+    LeaseSpec builder = spec(RELEASE_IMAGE, ownEnv, "1001");
+
+    ContainerSpec c =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, builder, releaseMounts().withWorkKey(RELEASE_KEY), null, LEASES, Map.of(),
+            Map.of(), null, registries);
+    assertEquals(encoded, c.env().get(key), "the runner's, base64, never the spec's");
+    assertFalse(c.env().get(key).contains("\n"), "one line");
+
+    ContainerSpec none =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, builder, releaseMounts().withWorkKey(RELEASE_KEY), null, LEASES, Map.of(),
+            Map.of(), null, null);
+    assertFalse(none.env().containsKey(key), "no tables, nothing: not even the spec's own");
+
+    ContainerSpec plain =
+        SlotPolicy.RELEASE.containerSpec(
+            NAME, spec(RELEASE_IMAGE, env(), "1001"), releaseMounts().withWorkKey(RELEASE_KEY),
+            null, LEASES, Map.of(), Map.of(), null, registries);
+    assertFalse(plain.env().containsKey(key), "a plain request lease builds on the shared builder");
+  }
+
+  @Test
   void anImageBuilderNeedsANumericUidThatIsNotZero() {
     for (String user : List.of("build", "root", "0", "1001:1001")) {
       Optional<String> refused =

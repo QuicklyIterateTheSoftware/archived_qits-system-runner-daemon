@@ -380,6 +380,9 @@ final class BuildPlane {
 
   private final Names names;
   private final String toml;
+
+  /** The {@code [registry."<host>"]} tables of {@link #toml}, alone (qits-3959). */
+  private final String registryToml;
   private final Supplier<List<String>> resolvers;
 
   /** The last stale stamp pair {@link #ensure} kept the builder for, so it is logged once. */
@@ -444,13 +447,13 @@ final class BuildPlane {
     this.registryMirrors = List.copyOf(registryMirrors);
     this.nodeCache = nodeCache;
     this.names = Names.of(identity, targetId);
-    this.toml =
+    this.registryToml =
         nodeCache == null
-            ? renderToml(settings.httpRegistries(), this.registryMirrors, maxParallelism())
-            : renderToml(
+            ? renderRegistries(settings.httpRegistries(), this.registryMirrors)
+            : renderRegistries(
                 nodeCache.httpRegistries(settings.httpRegistries()),
-                nodeCache.mirrors(this.registryMirrors),
-                maxParallelism());
+                nodeCache.mirrors(this.registryMirrors));
+    this.toml = header(maxParallelism()) + registryToml;
   }
 
   /**
@@ -577,6 +580,22 @@ final class BuildPlane {
   /** buildkitd.toml: the worker table, the DNS override, then one merged table per registry host. */
   static String renderToml(
       List<String> httpRegistries, List<String> registryMirrors, int maxParallelism) {
+    return header(maxParallelism) + renderRegistries(httpRegistries, registryMirrors);
+  }
+
+  /** The worker table and the DNS override: everything of the toml that is not a registry's. */
+  private static String header(int maxParallelism) {
+    return WORKER_TOML.formatted(maxParallelism)
+        + "[dns]\n  nameservers = [\""
+        + EXEC_NAMESERVER
+        + "\"]\n";
+  }
+
+  /**
+   * One merged {@code [registry."<host>"]} table per registry host, the mirror hosts first in their
+   * order and then the http registries no mirror named: the toml's tail after {@link #header}.
+   */
+  static String renderRegistries(List<String> httpRegistries, List<String> registryMirrors) {
     Map<String, List<String>> mirrors = new LinkedHashMap<>();
     Set<String> http = new LinkedHashSet<>(httpRegistries);
     Set<String> hosts = new LinkedHashSet<>();
@@ -587,11 +606,7 @@ final class BuildPlane {
       hosts.add(from);
     }
     hosts.addAll(http);
-    StringBuilder out =
-        new StringBuilder(WORKER_TOML.formatted(maxParallelism))
-            .append("[dns]\n  nameservers = [\"")
-            .append(EXEC_NAMESERVER)
-            .append("\"]\n");
+    StringBuilder out = new StringBuilder();
     for (String host : hosts) {
       out.append("[registry.\"").append(host).append("\"]\n");
       List<String> targets = mirrors.get(host);
@@ -633,6 +648,18 @@ final class BuildPlane {
 
   String toml() {
     return toml;
+  }
+
+  /**
+   * The registry tables of this plane's {@link #toml} and nothing else — no worker, GC or DNS
+   * setting (qits-3959): the mirrors, the node cache first while it serves ({@link NodeCache}), and
+   * the http registries, exactly as the shared builder pulls with them. A request lease that builds
+   * its own images starts its rootless buildkitd with these, so an own build pulls as a shared one
+   * does; rendered by the same code as the toml, the two cannot drift. Empty when the node names no
+   * registry at all.
+   */
+  String registryToml() {
+    return registryToml;
   }
 
   /** {@code qits.system.runner.buildkitd}. */

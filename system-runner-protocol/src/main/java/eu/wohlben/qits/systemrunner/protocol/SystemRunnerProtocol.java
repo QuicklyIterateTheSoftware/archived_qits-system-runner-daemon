@@ -145,6 +145,17 @@ public final class SystemRunnerProtocol {
   /** The one value of {@link #RELEASE_IMAGE_BUILDER} (qits-3959). */
   public static final String IMAGE_BUILDER_ROOTLESS = "rootless-buildkit";
 
+  /**
+   * The variable the runner gives a lease with its own image builder (qits-3959): the node's
+   * buildkitd registry tables — the {@code [registry."<host>"]} sections of the shared builder's
+   * buildkitd.toml, the node's image cache first while it serves, and nothing else — as base64 of
+   * the TOML, one line. The request's rootless buildkitd starts with it as its {@code --config}, so
+   * it pulls as the shared builder does. Decided by the runner at the lease's create, never part of
+   * the spec or its hash; a spec's own is dropped. Absent when the node names no registry.
+   */
+  public static final String RELEASE_BUILDKIT_REGISTRY_CONFIG =
+      "QITS_RELEASE_BUILDKIT_REGISTRY_CONFIG";
+
   /** At most this many commands run at once in one lease ({@link Exec}, qits-3601). */
   public static final int MAX_RUNNING_EXECS = 4;
 

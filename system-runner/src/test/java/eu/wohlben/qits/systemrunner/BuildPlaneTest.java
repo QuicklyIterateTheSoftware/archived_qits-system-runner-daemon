@@ -492,6 +492,45 @@ class BuildPlaneTest {
         cached.toml());
   }
 
+  /**
+   * qits-3959: the registry tables a request's own buildkitd gets are the shared builder's toml
+   * after its worker and DNS tables, byte for byte — the node cache first while it serves — and
+   * nothing that is not a registry's.
+   */
+  @Test
+  void theRegistryTomlIsTheBuildersRegistryTablesAndNothingElse() {
+    BuildPlane cached =
+        base(List.of("registry.lan:5000"), List.of("ghcr.io=registry.lan:5000/ghcr"))
+            .withRegistryMirrors(platformMirrors())
+            .withNodeCache(CACHE);
+    for (BuildPlane plane : List.of(cached, cached.withNodeCache(null), cached.withSlots(6))) {
+      String registries = plane.registryToml();
+      assertTrue(plane.toml().endsWith(registries), plane.toml());
+      assertTrue(registries.startsWith("[registry.\""), registries);
+      assertEquals(
+          plane.toml().indexOf("[registry."),
+          plane.toml().length() - registries.length(),
+          "every registry table, from the first");
+      for (String other : List.of("[worker", "gc", "max-parallelism", "[dns]", "nameservers")) {
+        assertFalse(registries.contains(other), other + " in " + registries);
+      }
+    }
+    String registries = cached.registryToml();
+    assertTrue(
+        registries.contains(
+            "[registry.\"quay.io\"]\n"
+                + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+        registries);
+    assertTrue(
+        registries.contains(
+            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+        registries);
+    assertTrue(registries.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"), registries);
+    assertTrue(registries.contains("[registry.\"registry.lan:5000\"]\n  http = true\n"), registries);
+    assertFalse(cached.withNodeCache(null).registryToml().contains("47381"));
+    assertEquals("", base(List.of(), List.of()).registryToml(), "no registry, no tables");
+  }
+
   @Test
   void theNodeCacheRidesAcrossTheSlotsAndAFreshMirrorMerge() {
     BuildPlane base = base(List.of(), List.of());
