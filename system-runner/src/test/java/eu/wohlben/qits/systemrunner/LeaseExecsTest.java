@@ -1057,6 +1057,143 @@ class LeaseExecsTest {
         outOff);
   }
 
+  /**
+   * qits-3986: while the node mirror is on but not routed yet (right after a runner start, as on
+   * 2026-12-16 11:19Z for steps 77135 and 77113), a release command is refused for now, naming the
+   * mirror, and never started with the platform's URLs; once routed it starts with the node's.
+   */
+  @Test
+  void aCommandWaitsWhileTheNodeMirrorIsOnButNotRoutedAndStartsOnceItIs() throws Exception {
+    Map<String, String> specEnv = new LinkedHashMap<>();
+    specEnv.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.example/mirror/maven/central");
+    estate.put(
+        L1,
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(IMAGE, specEnv, "1001", new Limits("1g", null, null, null, null)),
+            "h",
+            null,
+            null,
+            0,
+            null,
+            SystemRunnerProtocol.ROLE_PREPARER));
+    java.util.concurrent.atomic.AtomicReference<Map<String, String>> routed =
+        new java.util.concurrent.atomic.AtomicReference<>(Map.of());
+    java.util.concurrent.atomic.AtomicReference<Optional<String>> waits =
+        new java.util.concurrent.atomic.AtomicReference<>(
+            Optional.of("the node mirror does not serve its artifacts yet"));
+    RunnerDocker runner =
+        new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20));
+    LeaseExecs withMirror =
+        new LeaseExecs(
+                runner,
+                new TargetNames(IDENTITY, TARGET),
+                new LeaseContainers(IDENTITY, TARGET, runner),
+                id -> Optional.ofNullable(estate.get(id)),
+                held::contains,
+                route -> route == SlotPolicy.NodeArtifacts.LEASE_NETWORK ? routed.get() : Map.of(),
+                base)
+            .nodeMirror(waits::get, () -> null);
+    java.util.function.Function<String, Exec> start =
+        id ->
+            new Exec(
+                UUID.randomUUID(),
+                ExecOp.START,
+                L1,
+                id,
+                List.of("sh", "-c", "printf '%s\\n' \"$QITS_MAVEN_CENTRAL_URL\""),
+                Map.of(),
+                work.toString(),
+                null,
+                "rel-me",
+                null);
+
+    ExecResult refused = withMirror.answer(start.apply("e-waits"));
+    assertEquals(DockerStatus.REFUSED, refused.status(), refused::toString);
+    assertTrue(refused.detail().contains("node mirror"), refused.detail());
+    assertFalse(Files.exists(ed("e-waits")), "nothing started");
+
+    routed.set(NodeMirrorPlane.nodeArtifacts("172.18.0.1"));
+    waits.set(Optional.empty());
+    ExecResult started = withMirror.answer(start.apply("e-routed"));
+    assertEquals(DockerStatus.OK, started.status(), started::toString);
+    awaitTrue(() -> Files.exists(ed("e-routed").resolve("exit")));
+    assertEquals(
+        "http://172.18.0.1:47380/artifacts/mirror/mirror/maven/central",
+        Files.readString(ed("e-routed").resolve("log")).trim());
+  }
+
+  /**
+   * qits-3986: a lease with its own image builder gets the shared builder's registry tables of
+   * now in every command, not those of its create, which may predate the node's image cache; a
+   * caller's own value is replaced.
+   */
+  @Test
+  void anOwnBuilderCommandGetsTheBuildersRegistryTablesOfNow() throws Exception {
+    Map<String, String> specEnv = new LinkedHashMap<>();
+    specEnv.put(
+        SystemRunnerProtocol.RELEASE_IMAGE_BUILDER, SystemRunnerProtocol.IMAGE_BUILDER_ROOTLESS);
+    estate.put(
+        L1,
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(IMAGE, specEnv, "1001", new Limits("1g", null, null, null, null)),
+            "h",
+            null,
+            null,
+            0,
+            null,
+            null));
+    java.util.concurrent.atomic.AtomicReference<String> tables =
+        new java.util.concurrent.atomic.AtomicReference<>("[registry.\"a\"]\n");
+    RunnerDocker runner =
+        new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20));
+    LeaseExecs withBuilder =
+        new LeaseExecs(
+                runner,
+                new TargetNames(IDENTITY, TARGET),
+                new LeaseContainers(IDENTITY, TARGET, runner),
+                id -> Optional.ofNullable(estate.get(id)),
+                held::contains,
+                route -> Map.of(),
+                base)
+            .nodeMirror(Optional::empty, tables::get);
+    String key = SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG;
+    java.util.function.Function<String, Exec> start =
+        id ->
+            new Exec(
+                UUID.randomUUID(),
+                ExecOp.START,
+                L1,
+                id,
+                List.of("sh", "-c", "printf '%s\\n' \"${" + key + "-unset}\""),
+                Map.of(key, "c3Bvb2Y="),
+                work.toString(),
+                null,
+                "rel-me",
+                null);
+
+    assertEquals(DockerStatus.OK, withBuilder.answer(start.apply("e-b1")).status());
+    awaitTrue(() -> Files.exists(ed("e-b1").resolve("exit")));
+    assertEquals(
+        java.util.Base64.getEncoder()
+            .encodeToString("[registry.\"a\"]\n".getBytes(StandardCharsets.UTF_8)),
+        Files.readString(ed("e-b1").resolve("log")).trim());
+
+    tables.set("[registry.\"cache\"]\n[registry.\"a\"]\n");
+    assertEquals(DockerStatus.OK, withBuilder.answer(start.apply("e-b2")).status());
+    awaitTrue(() -> Files.exists(ed("e-b2").resolve("exit")));
+    assertEquals(
+        java.util.Base64.getEncoder()
+            .encodeToString(
+                "[registry.\"cache\"]\n[registry.\"a\"]\n".getBytes(StandardCharsets.UTF_8)),
+        Files.readString(ed("e-b2").resolve("log")).trim());
+  }
+
   @Test
   void anExceptionIsAFailedAnswerNamingIt() {
     LeaseExecs throwing =

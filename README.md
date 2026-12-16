@@ -929,6 +929,18 @@ network fails until it does). Publishing never reads these variables. **RELEASE 
 same way, but gated only on the lease-network probe that writes `artifacts.env`: a RELEASE lease
 runs on the lease network, never on `bridge` or the build network.
 
+**A release command never reads from the platform while the node mirror is on** (qits-3986, owner
+rule: release nodes always use the local proxy). Each command a RELEASE lease or the preparer
+starts gets the mirror's addresses of that moment (`LeaseExecs.envOf`). While the `Ack` turns a
+part on (artifacts, git, images) that is not routed yet — right after a runner start, a mirror
+replacement or an unhealthy look — the runner refuses the command for now (`EXEC_REFUSED`, naming
+the node mirror, `NodeMirrorPlane.releaseWaits`), and qits-release runs it again later. Only with
+the mirror off, or refused, does a command get the platform's URLs. A lease with its own image
+builder gets the shared builder's registry tables of that moment in each command too, not those of
+its create. Before the git routing names the mirror, the runner makes the git state volume's root
+`0755` (the mirror image's data directory is `0750` for its own uid, and a new volume copies that),
+once per mirror container, so the preparer can read `/qits-node-git`.
+
 With both options on, the container's health is both parts' readiness: a part that is not ready
 makes the container `unhealthy` and withdraws both routings until it is.
 

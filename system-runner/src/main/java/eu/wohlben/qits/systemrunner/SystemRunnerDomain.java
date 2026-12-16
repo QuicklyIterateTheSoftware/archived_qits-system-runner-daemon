@@ -742,7 +742,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             this::holdsReleaseWork,
             mirror::artifactsFor,
             LeaseExecs.BASE,
-            this::sendExecExited);
+            this::sendExecExited)
+            .nodeMirror(
+                () -> mirror.releaseWaits(ack.nodeMirror()),
+                () -> {
+                  BuildPlane plane = buildPlane;
+                  return plane == null ? null : plane.registryToml();
+                });
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);

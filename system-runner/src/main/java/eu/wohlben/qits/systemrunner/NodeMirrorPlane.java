@@ -268,6 +268,20 @@ final class NodeMirrorPlane {
   /** The artifacts writer's last argument: its script's {@code $0}. */
   static final String ARTIFACTS_WRITER_ARG0 = "qits-node-artifacts-env";
 
+  /** Where the opener mounts the git state volume (qits-3986). */
+  static final String OPENER_TARGET = "/state";
+
+  /** The opener's last argument: its script's {@code $0}. */
+  static final String OPENER_ARG0 = "qits-node-git-open";
+
+  /**
+   * Makes the git state volume's root {@code 0755} (qits-3986). The mirror image makes {@value
+   * #DATA_DIR} {@code 0750} for its own uid, and docker copies that mode into a new volume, so the
+   * preparer, which mounts the volume whole at {@code /qits-node-git} as another uid, could not
+   * read it and every checkout fetched the whole repository again. Root's, as the writer's.
+   */
+  static final String OPEN_SCRIPT = "chmod 0755 " + OPENER_TARGET + "\n";
+
   /** Writes {@code $QITS_NODE_ARTIFACTS_ENV} to {@value #ARTIFACTS_FILE} the same way. */
   static final String ARTIFACTS_WRITE_SCRIPT = writeScript(ARTIFACTS_CONTENT_ENV, ARTIFACTS_FILE);
 
@@ -520,6 +534,12 @@ final class NodeMirrorPlane {
    * network. Read by {@link LeaseLauncher} on its own thread.
    */
   private volatile String leaseGit;
+
+  /**
+   * Whether this process made the git state volume's root readable for every user since the
+   * mirror container was last created ({@link #OPEN_SCRIPT}, qits-3986).
+   */
+  private volatile boolean stateOpen;
 
   /** The last configuration refused, so it is warned of once. */
   private NodeMirror refused;
@@ -1408,6 +1428,8 @@ final class NodeMirrorPlane {
       discard();
       return;
     }
+    // a new container may have filled a new state volume with the image's 0750 root
+    stateOpen = false;
     LOG.infof(
         "system-runner runs its node mirror %s on the host network at %s:%d, %s's gateway",
         container,
@@ -1699,6 +1721,10 @@ final class NodeMirrorPlane {
     boolean serving = serving(config, now, seen);
     String git = desiredRouting(config, now, serving);
     String artifacts = desiredArtifacts(config, now, serving);
+    if (!git.isEmpty()) {
+      // before a RELEASE lease is told the git base: the preparer reads the volume's objects
+      openState();
+    }
     if (git.isEmpty()) {
       // withdrawn from new RELEASE leases before the workspaces' file goes empty
       publishReleaseGit(null);
@@ -1713,6 +1739,84 @@ final class NodeMirrorPlane {
     boolean artifactsRouted = writeIfChanged(ARTIFACTS_ROUTING, artifacts) && !artifacts.isEmpty();
     publishCi(desiredCiArtifacts(now, artifactsRouted));
     publishRelease(artifactsRouted ? nodeArtifacts(now.gateway()) : Map.of());
+  }
+
+  /**
+   * The git state volume's root made {@code 0755} once per mirror container and process
+   * (qits-3986): {@link #OPEN_SCRIPT}, run by the writer's container. A failure is warned of and
+   * tried again at the next look; the routing goes on regardless, as only the borrowed objects
+   * need it.
+   */
+  private void openState() {
+    if (stateOpen) {
+      return;
+    }
+    Optional<String> image = helperImage.get();
+    if (image.isEmpty()) {
+      return;
+    }
+    RunnerDocker.Result opened = docker.run(openerArgv(image.get()));
+    if (!opened.ok() && String.valueOf(opened.detail()).contains("is already in use")) {
+      docker.run(DockerArgv.rm(docker.binary(), List.of(writer)));
+      opened = docker.run(openerArgv(image.get()));
+    }
+    if (!opened.ok()) {
+      LOG.warnf(
+          "system-runner could not make %s readable for its release leases, so their checkouts"
+              + " borrow no objects from it: %s",
+          stateVolume,
+          LeaseLauncher.brief(opened.detail()));
+      return;
+    }
+    stateOpen = true;
+    LOG.infof("system-runner made %s readable for its release leases", stateVolume);
+  }
+
+  /**
+   * {@code docker run --rm --name <writer> --network none -v <state>:/state --entrypoint /bin/sh
+   * <image> -c <OPEN_SCRIPT> qits-node-git-open}.
+   */
+  List<String> openerArgv(String image) {
+    return HostRunArgv.render(
+        docker.binary(),
+        HostRunSpec.removed(image)
+            .name(writer)
+            .network("none")
+            .volume(stateVolume + ":" + OPENER_TARGET)
+            .entrypoint("/bin/sh")
+            .args("-c", OPEN_SCRIPT, OPENER_ARG0)
+            .build());
+  }
+
+  /**
+   * Why a RELEASE command must not start now (qits-3986): the parts of the node mirror that {@code
+   * config} runs but that are not routed yet — artifacts, git, the image cache. Empty when every
+   * part it runs is routed, and when it runs none (off, or refused): only then does a command read
+   * from the platform. A command started in that gap got the platform's URLs: on 2026-12-16
+   * 11:19Z, right after the runners rolled over, steps 77135 and 77113 did, and a 401 of the
+   * platform failed both requests. So the command waits until the mirror serves.
+   */
+  Optional<String> releaseWaits(NodeMirror config) {
+    if (config == null || !config.any() || refusal(config).isPresent()) {
+      return Optional.empty();
+    }
+    List<String> parts = new java.util.ArrayList<>();
+    if (config.artifacts() && leaseArtifacts.isEmpty()) {
+      parts.add("artifacts");
+    }
+    if (config.git() && leaseGit == null) {
+      parts.add("git");
+    }
+    if (config.images() && nodeCache(config) == null) {
+      parts.add("image cache");
+    }
+    if (parts.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        "the node mirror does not serve its "
+            + String.join(", ", parts)
+            + " yet; a release command reads through it only, so it waits");
   }
 
   /** {@code http://<gateway>:47380/git/}: the git base the routing reads through. */

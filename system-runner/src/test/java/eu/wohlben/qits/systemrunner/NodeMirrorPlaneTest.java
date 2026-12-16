@@ -96,6 +96,7 @@ class NodeMirrorPlaneTest {
     // the writer is a --rm container: answered, so the fake keeps no state of it
     docker.answerFor("run", NodeMirrorPlane.WRITER_ARG0, 0, "", "");
     docker.answerFor("run", NodeMirrorPlane.ARTIFACTS_WRITER_ARG0, 0, "", "");
+    docker.answerFor("run", NodeMirrorPlane.OPENER_ARG0, 0, "", "");
     // the lease network's inspect: present (ensure) and its gateway, one answer for both
     docker.answerFor("network-inspect", LEASE_NET, 0, GATEWAY + " \n", "");
     // the reachability probe from the lease network: reached unless a test says otherwise
@@ -706,6 +707,98 @@ class NodeMirrorPlaneTest {
         FakeDocker.withoutConfig(write));
     assertTrue(NodeMirrorPlane.WRITE_SCRIPT.contains("chmod 0644"));
     assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(NODE_GIT));
+  }
+
+  /**
+   * qits-3986: the mirror image makes its data directory 0750 for its own uid, and a new state
+   * volume copies that, so the preparer could not read {@code /qits-node-git}. Before the git
+   * routing is written, the runner makes the volume's root 0755 — once per mirror container and
+   * process, and again after the mirror is created anew (a reset makes a new volume).
+   */
+  @Test
+  void theGitStateVolumeIsMadeReadableBeforeTheGitRoutingOncePerMirrorContainer()
+      throws Exception {
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+
+    plane.converge(ON);
+
+    assertEquals(
+        List.of(
+            List.of(
+                "run",
+                "--rm",
+                "--name",
+                WRITER,
+                "--network",
+                "none",
+                "-v",
+                STATE + ":/state",
+                "--entrypoint",
+                "/bin/sh",
+                RUNNER_IMAGE,
+                "-c",
+                "chmod 0755 /state\n",
+                "qits-node-git-open")),
+        opens().stream().map(FakeDocker::withoutConfig).toList());
+    List<List<String>> runs = docker.calls("run");
+    assertTrue(
+        runs.indexOf(opens().getFirst()) < runs.indexOf(writes().getFirst()),
+        "opened before the routing names the mirror: " + runs);
+
+    plane.converge(ON);
+    assertEquals(1, opens().size(), "once per mirror container");
+
+    mirrorAbsent();
+    plane.converge(ON);
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(ON);
+    assertEquals(2, opens().size(), "again for a new mirror container");
+  }
+
+  @Test
+  void aStateVolumeThatCannotBeOpenedStillRoutesAndIsTriedAgain() throws Exception {
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", NodeMirrorPlane.OPENER_ARG0, 125, "", "docker: no space left on device");
+
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written(), "the routing goes on regardless");
+
+    docker.answerFor("run", NodeMirrorPlane.OPENER_ARG0, 0, "", "");
+    plane.converge(ON);
+    assertEquals(2, opens().size(), "tried again at the next look");
+    plane.converge(ON);
+    assertEquals(2, opens().size());
+  }
+
+  /**
+   * qits-3986: a release command waits while a part the mirror runs is not routed yet — the gap
+   * after a runner start in which steps 77135 and 77113 got the platform's URLs — and never while
+   * the mirror is off or refused, when the platform is the only source.
+   */
+  @Test
+  void aReleaseCommandWaitsExactlyWhileAPartTheMirrorRunsIsNotRouted() throws Exception {
+    assertEquals(Optional.empty(), plane.releaseWaits(null), "no Ack yet: nothing to wait for");
+    assertEquals(Optional.empty(), plane.releaseWaits(NodeMirror.OFF), "off: the platform's");
+    String gitWaits = plane.releaseWaits(ON).orElseThrow();
+    assertTrue(gitWaits.contains("node mirror") && gitWaits.contains("git"), gitWaits);
+    String both = plane.releaseWaits(BOTH).orElseThrow();
+    assertTrue(both.contains("artifacts, git"), both);
+
+    String stamp = plane.desired(BOTH, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY_ARTIFACTS, 1, "", "wget: server returned error: HTTP/1.1 503");
+    plane.converge(BOTH);
+    String artifacts = plane.releaseWaits(BOTH).orElseThrow();
+    assertTrue(artifacts.contains("artifacts") && !artifacts.contains("git"), artifacts);
+
+    docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
+    plane.converge(BOTH);
+    assertEquals(Optional.empty(), plane.releaseWaits(BOTH), "every part routed");
+
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(BOTH);
+    assertTrue(plane.releaseWaits(BOTH).isPresent(), "unhealthy: it waits again");
   }
 
   @Test
@@ -1782,6 +1875,12 @@ class NodeMirrorPlaneTest {
   private List<List<String>> writes() {
     return docker.calls("run").stream()
         .filter(c -> c.contains(NodeMirrorPlane.WRITER_ARG0))
+        .toList();
+  }
+
+  private List<List<String>> opens() {
+    return docker.calls("run").stream()
+        .filter(c -> c.contains(NodeMirrorPlane.OPENER_ARG0))
         .toList();
   }
 

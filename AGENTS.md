@@ -174,7 +174,10 @@ change to that table, reviewed as one, with the test cell beside it.
   (`NodeMirrorPlane.leaseArtifacts`) for RELEASE, `SPEC` for the agent types, which read
   `artifacts.env`. Never branch on the slot type for this; change the cell. `LEASE_NETWORK` also
   carries `QITS_NODE_GIT_URL` while the git routing is written (`NodeMirrorPlane.leaseGit`), so the
-  release checkout fetches from the node mirror first. `SlotPolicyGoldenTest` holds the create argv
+  release checkout fetches from the node mirror first. A RELEASE command never starts with the platform's URLs while
+  the `Ack` turns a mirror part on that is not routed yet (qits-3986, `NodeMirrorPlane.releaseWaits`):
+  it is refused for now, naming the mirror; an own-builder lease's commands get the builder's
+  registry tables of the moment. The git state volume's root is made `0755` before git is routed. `SlotPolicyGoldenTest` holds the create argv
   of CI, WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
 - **A release container borrows the node git mirror's objects, read-only** (qits-3545,
   `NodeGitObjectsView`, `SlotPolicy.nodeGitObjects`): a RELEASE entry's `repository` gets

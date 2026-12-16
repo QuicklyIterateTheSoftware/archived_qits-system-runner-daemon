@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
 
@@ -366,6 +367,12 @@ final class LeaseExecs {
   /** The prefix of the commands' secret directories (qits-3510); {@link #SHM} but in a suite. */
   private volatile String shm = SHM;
 
+  /** Why a release command waits for the node mirror now; empty: it may start (qits-3986). */
+  private volatile Supplier<Optional<String>> mirrorWaits = Optional::empty;
+
+  /** The shared builder's registry tables now ({@link BuildPlane#registryToml()}); null: none. */
+  private volatile Supplier<String> builderRegistries = () -> null;
+
   /**
    * @param estate the latest estate's entry for a lease id
    * @param bound whether a work key's volume is held, bound into the release work volume, on this
@@ -456,6 +463,18 @@ final class LeaseExecs {
     return this;
   }
 
+  /**
+   * These commands with the node mirror's live state (qits-3986): {@code waits} says why a command
+   * of a RELEASE lease that reads through the node mirror must not start now, and {@code
+   * registries} is the shared builder's registry tables, which each command of a lease with its
+   * own image builder gets afresh.
+   */
+  LeaseExecs nodeMirror(Supplier<Optional<String>> waits, Supplier<String> registries) {
+    this.mirrorWaits = waits;
+    this.builderRegistries = registries;
+    return this;
+  }
+
   /** The docker CLI forked with {@code stdin} fed to it: the only way a value reaches a START. */
   static RunnerDocker.Result forked(List<String> argv, String stdin, Duration deadline) {
     ContainerProcess.Separated ran =
@@ -531,6 +550,14 @@ final class LeaseExecs {
     for (String key : request.env().keySet()) {
       if (!ENV_KEY.matcher(key).matches()) {
         return refused(request, "not an environment key: " + key);
+      }
+    }
+    if (request.op() == ExecOp.START
+        && SlotPolicy.of(entry.get()).nodeArtifacts == SlotPolicy.NodeArtifacts.LEASE_NETWORK) {
+      // qits-3986: never the platform's URLs while the node's mirror is on but not routed yet
+      Optional<String> waits = mirrorWaits.get();
+      if (waits != null && waits.isPresent()) {
+        return refused(request, waits.get());
       }
     }
     if (request.workdir() != null && !request.workdir().startsWith("/")) {
@@ -1010,6 +1037,16 @@ final class LeaseExecs {
       env.put(NodeMirrorPlane.NODE_GIT_URL, node.get(NodeMirrorPlane.NODE_GIT_URL));
     } else {
       unset.add(NodeMirrorPlane.NODE_GIT_URL);
+    }
+    if (policy.imageBuilder(entry.spec())) {
+      // qits-3986: the tables of now, not of the container's create, which may predate the cache
+      env.remove(SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG);
+      String tables = builderRegistries.get();
+      if (tables != null && !tables.isEmpty()) {
+        env.put(
+            SystemRunnerProtocol.RELEASE_BUILDKIT_REGISTRY_CONFIG,
+            Base64.getEncoder().encodeToString(tables.getBytes(StandardCharsets.UTF_8)));
+      }
     }
     return new ExecEnv(env, unset);
   }
