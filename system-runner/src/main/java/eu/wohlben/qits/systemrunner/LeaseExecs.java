@@ -1119,6 +1119,11 @@ final class LeaseExecs {
     return request.leaseId() + "/" + request.execId();
   }
 
+  /**
+   * No directory of the command in the lease's container. qits-system reads the {@code "no exec "}
+   * prefix of its detail as a log that is gone (EXEC_LOG_GONE, qits-3969), its other NOT_FOUND
+   * answers as a lease this runner does not hold running now: keep it.
+   */
   private ExecResult noSuchExec(Exec request) {
     return ExecResult.of(
         request.requestId(),
