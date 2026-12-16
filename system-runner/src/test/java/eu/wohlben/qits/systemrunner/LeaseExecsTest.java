@@ -233,6 +233,33 @@ class LeaseExecsTest {
     return state(execId);
   }
 
+  /**
+   * qits-3969: a command that ran two seconds and exited answers its log after its exit code was
+   * read, in the preparer and in a request's lease alike, as long as its lease runs.
+   */
+  @Test
+  void anEndedCommandAnswersItsLogAfterItsExitCodeInAPreparerAndARequestsLease() throws Exception {
+    for (boolean inPreparer : List.of(true, false)) {
+      if (inPreparer) {
+        preparer();
+      } else {
+        estate.put(L1, release(L1, null));
+      }
+      String id = inPreparer ? "two-p" : "two-r";
+      ExecResult started =
+          start(id, Map.of(), "sh", "-c", "sleep 2; echo two seconds in; echo why >&2; exit 2");
+      assertEquals(DockerStatus.OK, started.status(), started::toString);
+      assertEquals(new ExecReport(id, ExecState.EXITED, 2, false, null), awaitEnd(id));
+      ExecResult page = ask(ExecOp.LOG_PAGE, id, null, null, null, 0L, null, false);
+      assertEquals(DockerStatus.OK, page.status(), page::toString);
+      assertEquals("two seconds in\nwhy\n", page.text());
+      assertEquals(ExecState.EXITED, state(id).state(), "the read changes nothing");
+    }
+    ExecResult unknown = ask(ExecOp.LOG_PAGE, "never-ran", null, null, null, 0L, null, false);
+    assertEquals(DockerStatus.NOT_FOUND, unknown.status());
+    assertTrue(unknown.detail().startsWith("no exec "), unknown.detail());
+  }
+
   @Test
   void aCommandRunsInItsWorkdirWithItsOwnEnvironmentAndEndsWithItsExitCode() throws Exception {
     preparer();
