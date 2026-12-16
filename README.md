@@ -1127,3 +1127,5 @@ A release request gates on `./mvnw verify` and a smoke test of the built native 
 step itself (no docker socket): it prints this tree's version with
 `QITS_SYSTEM_RUNNER_PRINT_VERSION=1` and exits 2 with no environment. The release pushes the image
 first and publishes the protocol jar after it. See `AGENTS.md` for the working rules.
+
+Release path verified 2026-12-16 (qits-3993).
