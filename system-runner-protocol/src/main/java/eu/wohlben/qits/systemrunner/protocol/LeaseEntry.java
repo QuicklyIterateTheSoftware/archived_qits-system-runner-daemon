@@ -34,6 +34,12 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     {@code memory}. Left out of the wire when null; a runner that does not know it ignores it
  * @param imageBuild the structured build specification of an {@link SlotType#IMAGE_BUILD} lease,
  *     or null for every other slot type (qits-3379). Left out of the wire when null
+ * @param memoryGeneration the owner's counter of {@code memory} (qits-3983): raised each time it
+ *     changes the memory it grants the lease. The runner echoes the generation whose memory it last
+ *     applied as {@link LeaseReport#memoryLimitGeneration}, because a bare limit cannot tell a
+ *     resize that happened from one that has not yet: a grant back to the limit the container still
+ *     has before an earlier shrink reached it reads as applied. {@code 0} is none; left out of the
+ *     wire when {@code 0}, and absent reads as {@code 0}; never negative
  */
 public record LeaseEntry(
     String leaseId,
@@ -47,7 +53,8 @@ public record LeaseEntry(
     String memory,
     String role,
     LeaseRepository repository,
-    ImageBuild imageBuild) {
+    ImageBuild imageBuild,
+    long memoryGeneration) {
 
   public LeaseEntry {
     if (leaseId == null || leaseId.isBlank()) {
@@ -70,8 +77,42 @@ public record LeaseEntry(
     if (generation < 0) {
       throw new IllegalArgumentException("a lease entry's generation is negative: " + generation);
     }
+    if (memoryGeneration < 0) {
+      throw new IllegalArgumentException(
+          "a lease entry's memory generation is negative: " + memoryGeneration);
+    }
     memory = memory == null || memory.isBlank() ? null : memory;
     role = role == null || role.isBlank() ? null : role;
+  }
+
+  /** An entry without a memory generation: the shape before qits-3983, generation {@code 0}. */
+  public LeaseEntry(
+      String leaseId,
+      SlotType slotType,
+      DesiredState desired,
+      LeaseSpec spec,
+      String specHash,
+      String workVolume,
+      Adopt adopt,
+      long generation,
+      String memory,
+      String role,
+      LeaseRepository repository,
+      ImageBuild imageBuild) {
+    this(
+        leaseId,
+        slotType,
+        desired,
+        spec,
+        specHash,
+        workVolume,
+        adopt,
+        generation,
+        memory,
+        role,
+        repository,
+        imageBuild,
+        0);
   }
 
   /** An entry without an image build: the shape before qits-3379. */

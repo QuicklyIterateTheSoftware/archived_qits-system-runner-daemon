@@ -37,6 +37,12 @@ import java.util.List;
  *     of the wire when null
  * @param digest the image digest an {@link SlotType#IMAGE_BUILD} lease built/pushed (qits-3379),
  *     or null. Left out of the wire when null
+ * @param memoryLimitGeneration the {@link LeaseEntry#memoryGeneration} of the last entry whose
+ *     {@code memory} the runner applied to the container — its {@code docker update} succeeded, or
+ *     the container already had it — when that memory is the {@code memoryLimitBytes} of this same
+ *     report (qits-3983); null otherwise, and whenever {@code memoryLimitBytes} is. It is what
+ *     tells the owner a limit equal to its grant is that grant applied, not a value left over from
+ *     before a resize the runner has not reached yet. Left out of the wire when null
  */
 public record LeaseReport(
     String leaseId,
@@ -51,7 +57,8 @@ public record LeaseReport(
     List<String> resolvers,
     boolean resolversStale,
     Long memoryLimitBytes,
-    String digest) {
+    String digest,
+    Long memoryLimitGeneration) {
 
   public LeaseReport {
     if (leaseId == null || leaseId.isBlank()) {
@@ -62,6 +69,38 @@ public record LeaseReport(
     }
     resolvers = resolvers == null ? List.of() : List.copyOf(resolvers);
     digest = digest == null || digest.isBlank() ? null : digest.strip();
+  }
+
+  /** A report without a memory limit generation: the shape before qits-3983. */
+  public LeaseReport(
+      String leaseId,
+      LeaseState state,
+      String specHash,
+      Integer exitCode,
+      String detail,
+      Long oomKills,
+      Long oomEvents,
+      Long memoryPeakBytes,
+      Boolean oomKilled,
+      List<String> resolvers,
+      boolean resolversStale,
+      Long memoryLimitBytes,
+      String digest) {
+    this(
+        leaseId,
+        state,
+        specHash,
+        exitCode,
+        detail,
+        oomKills,
+        oomEvents,
+        memoryPeakBytes,
+        oomKilled,
+        resolvers,
+        resolversStale,
+        memoryLimitBytes,
+        digest,
+        null);
   }
 
   /** A report without a digest: the shape before qits-3379. */

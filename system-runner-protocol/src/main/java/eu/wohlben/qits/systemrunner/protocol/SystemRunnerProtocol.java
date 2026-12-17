@@ -264,6 +264,8 @@ public final class SystemRunnerProtocol {
     // a lease entry, qits-3545: left out when null; {projectId, name}
     public static final String REPOSITORY = "repository";
     public static final String PROJECT_ID = "projectId";
+    // a lease entry, qits-3983: the owner's counter of its memory, left out when 0
+    public static final String MEMORY_GENERATION = "memoryGeneration";
     // a lease entry, qits-3379: left out when null; structured IMAGE_BUILD spec
     public static final String IMAGE_BUILD = "imageBuild";
     public static final String WORKTREE = "worktree";
@@ -329,6 +331,8 @@ public final class SystemRunnerProtocol {
     public static final String RESOLVERS_STALE = "resolversStale";
     // inventory, qits-3601: a lease report's memory limit, left out when null
     public static final String MEMORY_LIMIT_BYTES = "memoryLimitBytes";
+    // inventory, qits-3983: the memory generation that limit is, left out when null
+    public static final String MEMORY_LIMIT_GENERATION = "memoryLimitGeneration";
     // inventory, qits-3379: an IMAGE_BUILD lease report's image digest, left out when null
     public static final String DIGEST = "digest";
     // loginState (VOLUME above)

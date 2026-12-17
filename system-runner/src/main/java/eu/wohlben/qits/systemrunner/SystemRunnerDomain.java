@@ -1607,6 +1607,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       }
       releaseWork.active(preparer);
       execs.retain(running);
+      launcher.retainAppliedMemory(running);
       if (stopOutside(listed, session)) {
         session.own().reconcile(listed);
       }
@@ -2223,7 +2224,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               seen.dns(),
               resolversStale,
               state == LeaseState.EXITED ? null : seen.memoryBytes(),
-              digest));
+              digest,
+              // qits-3983: the generation only of the limit this same report carries
+              state == LeaseState.EXITED
+                  ? null
+                  : launcher.memoryGeneration(seen.leaseId(), seen.memoryBytes())));
     }
     warnStale(stale, choice);
     warnOffNetwork(offNetwork);
@@ -2246,7 +2251,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                       null,
                       seen.resolvers(),
                       seen.resolversStale(),
-                      seen.memoryLimitBytes()));
+                      seen.memoryLimitBytes(),
+                      null,
+                      seen.memoryLimitGeneration()));
         });
     Set<String> volumesHere = new TreeSet<>();
     Estate e = estate;

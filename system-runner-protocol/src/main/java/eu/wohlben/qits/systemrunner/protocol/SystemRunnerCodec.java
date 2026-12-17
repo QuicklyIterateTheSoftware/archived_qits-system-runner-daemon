@@ -56,7 +56,10 @@ import java.util.UUID;
  * or exec {@code state} this version knows, or a lease; an exec's {@code execs} absent is none.
  * qits-3510 added a spec's {@code mountPolicy}, after {@code limits}, and an exec's {@code
  * secretFiles}, after {@code execIds}: each left out when null or false, absent reads as none, and
- * a value this version does not know is a refusal.
+ * a value this version does not know is a refusal. qits-3983 added a lease entry's {@code
+ * memoryGeneration}, after {@code imageBuild} and left out when {@code 0}, and a lease report's
+ * {@code memoryLimitGeneration}, after {@code digest} and left out when null; absent reads as
+ * those.
  * {@code healthCheck} and {@code healthChecked} are {@link HealthWire}'s, every runner kind's.
  */
 public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage> {
@@ -152,6 +155,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
           }
           putPresent(lease, Field.MEMORY_LIMIT_BYTES, report.memoryLimitBytes());
           putPresent(lease, Field.DIGEST, report.digest());
+          putPresent(lease, Field.MEMORY_LIMIT_GENERATION, report.memoryLimitGeneration());
           leases.add(lease);
         }
         map.put(Field.LEASES, leases);
@@ -368,6 +372,9 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     if (e.imageBuild() != null) {
       map.put(Field.IMAGE_BUILD, imageBuild(e.imageBuild()));
     }
+    if (e.memoryGeneration() != 0) {
+      map.put(Field.MEMORY_GENERATION, e.memoryGeneration());
+    }
     return map;
   }
 
@@ -394,6 +401,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
             : new Adopt(WireMaps.str(adoptMap, Field.CONTAINER), WireMaps.str(adoptMap, Field.VOLUME));
     // A negative one is the record's refusal, so the frame is MALFORMED like any other.
     Long generation = longValue(map, Field.GENERATION);
+    Long memoryGeneration = longValue(map, Field.MEMORY_GENERATION);
     return new LeaseEntry(
         leaseId,
         slotType,
@@ -406,7 +414,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         WireMaps.str(map, Field.MEMORY),
         WireMaps.str(map, Field.ROLE),
         repository(map),
-        imageBuild(map));
+        imageBuild(map),
+        memoryGeneration == null ? 0 : memoryGeneration);
   }
 
   private static Map<String, Object> imageBuild(ImageBuild b) {
@@ -531,7 +540,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               WireMaps.stringList(lease, Field.RESOLVERS),
               WireMaps.boolVal(lease, Field.RESOLVERS_STALE),
               longValue(lease, Field.MEMORY_LIMIT_BYTES),
-              WireMaps.str(lease, Field.DIGEST)));
+              WireMaps.str(lease, Field.DIGEST),
+              longValue(lease, Field.MEMORY_LIMIT_GENERATION)));
     }
     return reports;
   }

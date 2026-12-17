@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.runner.protocol.Ack;
@@ -1675,6 +1676,115 @@ class EstateReconcileTest {
     host.send(new Estate(List.of(pipeline(L1, H1, "1g")), List.of()));
     awaitCall(calls -> has(calls, List.of(
         "update", "--memory", "1073741824", "--memory-swap", "2147483648", lease(L1))));
+  }
+
+  // ---- the memory generation the limit is (qits-3983) -----------------------------------------
+
+  /** A held-open RELEASE lease granted {@code memory} as the owner's {@code memoryGeneration}. */
+  private static LeaseEntry granted(String leaseId, String memory, long memoryGeneration) {
+    return new LeaseEntry(
+        leaseId,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(RELEASE_IMAGE, env(), "1001", new Limits("1g", null, null, null, null)),
+        H1,
+        RR,
+        null,
+        0,
+        memory,
+        null,
+        null,
+        null,
+        memoryGeneration);
+  }
+
+  /**
+   * The lease's running RELEASE container as the inspect answers it from now on, at {@code bytes}.
+   */
+  private void inspectedAt(String leaseId, long bytes) throws Exception {
+    docker.answerFor(
+        "inspect",
+        lease(leaseId),
+        0,
+        "c-" + leaseId + "|running|0|" + leaseId + "|RELEASE|" + H1 + "|"
+            + releaseMounts(work(RR)) + "|false|null|0|" + LEASE_NET + " |" + bytes + "\n",
+        "");
+  }
+
+  @Test
+  void theInventoryReportsTheMemoryGenerationOnlyOfTheLimitTheRunnerApplied() throws Exception {
+    long oneG = 1073741824L;
+    long twoG = 2147483648L;
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, oneG);
+    estateThenAck(granted(L1, "2048m", 5));
+    start();
+
+    // generation 5's update went through; until docker says the new limit, the old one has none
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", String.valueOf(twoG), "--memory-swap", "4294967296", lease(L1))));
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())));
+    assertTrue(
+        host.all(Inventory.class).stream()
+            .noneMatch(i -> leaseOf(i, L1, r -> r.memoryLimitGeneration() != null)),
+        "1g is no generation the runner applied");
+    inspectedAt(L1, twoG);
+    awaitInventory(
+        i -> leaseOf(i, L1, r -> Long.valueOf(twoG).equals(r.memoryLimitBytes())
+            && Long.valueOf(5).equals(r.memoryLimitGeneration())));
+
+    // generation 6's update fails: 6 is never reported, 5 only while docker still says 5's limit
+    docker.answer("update", 1, "", "Minimum memory limit allowed is 6MB");
+    int seen = host.all(Inventory.class).size();
+    host.send(new Estate(List.of(granted(L1, "1g", 6)), List.of()));
+    awaitCall(
+        calls ->
+            has(
+                calls,
+                List.of(
+                    "update",
+                    "--memory",
+                    String.valueOf(oneG),
+                    "--memory-swap",
+                    String.valueOf(twoG),
+                    lease(L1))));
+    // the convergence's own inventory, sent after the update failed
+    awaitTrue(() -> host.all(Inventory.class).size() > seen);
+    List<Inventory> after = host.all(Inventory.class);
+    for (Inventory i : after.subList(seen, after.size())) {
+      LeaseReport stillFive = report(i, L1);
+      assertEquals(twoG, stillFive.memoryLimitBytes());
+      assertEquals(5L, stillFive.memoryLimitGeneration(), "the record before the failure stands");
+    }
+    // docker's limit moves to 6's after all: still no generation, as none was recorded for it
+    int failedAt = host.all(Inventory.class).size();
+    inspectedAt(L1, oneG);
+    awaitTrue(
+        () -> {
+          List<Inventory> all = host.all(Inventory.class);
+          return all.subList(failedAt, all.size()).stream()
+              .anyMatch(i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())));
+        });
+    List<Inventory> moved = host.all(Inventory.class);
+    for (Inventory i : moved.subList(failedAt, moved.size())) {
+      LeaseReport r = report(i, L1);
+      if (Long.valueOf(oneG).equals(r.memoryLimitBytes())) {
+        assertNull(r.memoryLimitGeneration(), "1g is 6's, which never applied");
+      }
+    }
+    assertTrue(
+        host.all(Inventory.class).stream()
+            .noneMatch(i -> leaseOf(i, L1, r -> Long.valueOf(6).equals(r.memoryLimitGeneration()))),
+        "a failed update never reports its generation");
+
+    // generation 7 grants the limit the container already has: no update, and 7 is applied
+    int updates = docker.calls("update").size();
+    host.send(new Estate(List.of(granted(L1, "1g", 7)), List.of()));
+    awaitInventory(
+        i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
+            && Long.valueOf(7).equals(r.memoryLimitGeneration())));
+    assertEquals(updates, docker.calls("update").size());
   }
 
   @Test

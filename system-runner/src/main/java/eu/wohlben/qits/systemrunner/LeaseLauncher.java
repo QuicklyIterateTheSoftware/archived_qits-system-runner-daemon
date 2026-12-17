@@ -170,6 +170,21 @@ final class LeaseLauncher {
   /** Leases whose create waits for the node mirror's git (qits-4030), each logged once. */
   private final Set<String> awaitingMirror = ConcurrentHashMap.newKeySet();
 
+  /**
+   * The memory an entry had, and its {@link LeaseEntry#memoryGeneration}, once docker held its
+   * container at that memory (qits-3983): written only after the {@code docker update} for that
+   * same entry came back ok, or the container already had it, or a create made it with it — never
+   * when a newer entry merely arrived, and a failed update leaves the record before it in place.
+   */
+  record AppliedMemory(long generation, long bytes) {}
+
+  /**
+   * Per lease, the last {@link AppliedMemory} (qits-3983). Written by the convergence and read by
+   * the inventory, which run under different locks, so a concurrent map; dropped when the lease's
+   * container goes.
+   */
+  private final Map<String, AppliedMemory> appliedMemory = new ConcurrentHashMap<>();
+
   LeaseLauncher(
       RunnerIdentity identity,
       RunnerDocker docker,
@@ -231,6 +246,30 @@ final class LeaseLauncher {
     return any;
   }
 
+  /**
+   * The memory generation a lease's container has {@code limitBytes} as (qits-3983): the recorded
+   * {@link AppliedMemory}'s generation when its memory is that limit, else null — so a limit the
+   * runner did not set for the entry the owner raised, or one docker moved since, never reports a
+   * generation. Null when {@code limitBytes} is.
+   */
+  Long memoryGeneration(String leaseId, Long limitBytes) {
+    if (limitBytes == null) {
+      return null;
+    }
+    AppliedMemory applied = appliedMemory.get(leaseId);
+    return applied != null && applied.bytes() == limitBytes ? applied.generation() : null;
+  }
+
+  /** Forgets the applied memory of every lease not in {@code leaseIds} (qits-3983). */
+  void retainAppliedMemory(Set<String> leaseIds) {
+    appliedMemory.keySet().retainAll(leaseIds);
+  }
+
+  /** Records that docker holds the entry's container at the entry's memory (qits-3983). */
+  private void applied(LeaseEntry entry, long bytes) {
+    appliedMemory.put(entry.leaseId(), new AppliedMemory(entry.memoryGeneration(), bytes));
+  }
+
   /** Bring the node to the entry's desired state. Never throws: a failure is the outcome's. */
   Outcome converge(LeaseEntry entry, RunnerSession session, SlotImages images) {
     if (entry.desired() == DesiredState.ENDED) {
@@ -289,6 +328,7 @@ final class LeaseLauncher {
       if (gone.isPresent()) {
         return failed(leaseId, gone.get());
       }
+      appliedMemory.remove(leaseId);
       LOG.infof("system-runner recreates lease %s: %s", leaseId, why(entry, seen.get(), mounts));
     } else if (entry.adopt() != null) {
       Optional<String> adopted = takeOver(leaseId, entry.adopt(), driver, deadline);
@@ -305,15 +345,25 @@ final class LeaseLauncher {
    * gives a container created with a memory limit alone. Never recreates the container; a failure
    * is logged and tried again at the next convergence, and the inventory keeps reporting the limit
    * the container has.
+   *
+   * <p>The entry's memory generation is recorded once docker holds the container at the entry's
+   * memory — the update came back ok, or the limit already was it — and only then (qits-3983); a
+   * failed update records nothing, so the inventory keeps the generation it had, and only while
+   * the container's limit is still that generation's.
    */
   private void resize(LeaseEntry entry, LeaseContainers.Seen seen, String name) {
     Long wanted = bytes(entry.memory());
-    if (wanted == null || wanted.equals(seen.memoryBytes())) {
+    if (wanted == null) {
+      return;
+    }
+    if (wanted.equals(seen.memoryBytes())) {
+      applied(entry, wanted);
       return;
     }
     RunnerDocker.Result updated =
         docker.run(DockerArgv.updateMemory(docker.binary(), name, wanted, wanted * 2));
     if (updated.ok()) {
+      applied(entry, wanted);
       LOG.infof(
           "system-runner set lease %s's memory to %s (was %s bytes)",
           entry.leaseId(), entry.memory(), seen.memoryBytes());
@@ -444,6 +494,7 @@ final class LeaseLauncher {
     }
     try {
       if (containers.inspect(name).isEmpty()) {
+        appliedMemory.remove(leaseId);
         return Outcome.of(LeaseState.ENDED);
       }
     } catch (RuntimeException e) {
@@ -453,6 +504,7 @@ final class LeaseLauncher {
     if (gone.isPresent()) {
       return failed(leaseId, gone.get());
     }
+    appliedMemory.remove(leaseId);
     return Outcome.of(LeaseState.ENDED);
   }
 
@@ -671,6 +723,11 @@ final class LeaseLauncher {
         launch(run, name, labels, policy.lifecycle(), views, nested, plane, driver, deadline);
     if (notUp.isPresent()) {
       return failed(leaseId, notUp.get());
+    }
+    // qits-3983: created with the entry's memory, so docker holds it at that entry's generation
+    Long createdWith = bytes(entry.memory());
+    if (createdWith != null) {
+      applied(entry, createdWith);
     }
     LOG.infof(
         "system-runner runs %s lease %s as %s on %s%s",

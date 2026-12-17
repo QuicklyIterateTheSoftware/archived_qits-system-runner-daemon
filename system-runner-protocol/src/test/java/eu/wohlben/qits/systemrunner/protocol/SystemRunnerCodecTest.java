@@ -472,6 +472,82 @@ class SystemRunnerCodecTest {
     assertFalse(without.containsKey("memoryLimitBytes"));
   }
 
+  // --- the memory generation (qits-3983) ----------------------------------------------------
+
+  @Test
+  void aLeaseEntrysMemoryGenerationIsSpelledLastAndLeftOutWhenZero() {
+    LeaseEntry entry =
+        new LeaseEntry(
+            L1,
+            SlotType.RELEASE,
+            DesiredState.RUNNING,
+            new LeaseSpec(DESK_IMAGE, Map.of(), "1001", Limits.NONE),
+            "h",
+            "rel-r1",
+            null,
+            0,
+            "6000m",
+            null,
+            null,
+            null,
+            7);
+    Estate estate = new Estate(List.of(entry), List.of());
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    Map<?, ?> wire = (Map<?, ?>) ((List<?>) CODEC.encode(estate).get("leases")).getFirst();
+    assertEquals(
+        List.of(
+            "leaseId", "slotType", "desired", "spec", "specHash", "workVolume", "adopt", "memory",
+            "memoryGeneration"),
+        List.copyOf(wire.keySet()));
+    assertEquals(7L, ((Number) wire.get("memoryGeneration")).longValue());
+
+    LeaseEntry none =
+        new LeaseEntry(
+            L2, SlotType.RELEASE, DesiredState.ENDED, null, null, null, null, 0, "128m", null);
+    assertEquals(0, none.memoryGeneration());
+    Map<?, ?> noneWire =
+        (Map<?, ?>)
+            ((List<?>) CODEC.encode(new Estate(List.of(none), List.of())).get("leases")).getFirst();
+    assertFalse(noneWire.containsKey("memoryGeneration"));
+    Estate decoded = (Estate) CODEC.decode(CODEC.encode(new Estate(List.of(none), List.of())));
+    assertEquals(none, decoded.leases().getFirst(), "absent reads as 0");
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new LeaseEntry(
+                L1, SlotType.RELEASE, DesiredState.ENDED, null, null, null, null, 0, null, null,
+                null, null, -1));
+  }
+
+  @Test
+  void aLeaseReportsMemoryLimitGenerationIsSpelledLastAndLeftOutWhenNull() {
+    LeaseReport report =
+        new LeaseReport(
+            L1, LeaseState.RUNNING, "h", null, null, null, null, null, null, List.of(), false,
+            6291456000L, null, 7L);
+    Inventory inventory = new Inventory(List.of(report), List.of());
+    assertEquals(inventory, CODEC.decode(CODEC.encode(inventory)));
+    Map<?, ?> wire = (Map<?, ?>) ((List<?>) CODEC.encode(inventory).get("leases")).getFirst();
+    assertEquals(
+        List.of(
+            "leaseId", "state", "specHash", "exitCode", "detail", "memoryLimitBytes",
+            "memoryLimitGeneration"),
+        List.copyOf(wire.keySet()));
+    assertEquals(7L, ((Number) wire.get("memoryLimitGeneration")).longValue());
+
+    LeaseReport without =
+        new LeaseReport(
+            L1, LeaseState.RUNNING, "h", null, null, null, null, null, null, List.of(), false,
+            6291456000L);
+    assertNull(without.memoryLimitGeneration());
+    Inventory old = new Inventory(List.of(without), List.of());
+    Map<?, ?> withoutWire = (Map<?, ?>) ((List<?>) CODEC.encode(old).get("leases")).getFirst();
+    assertFalse(withoutWire.containsKey("memoryLimitGeneration"));
+    assertNull(
+        ((Inventory) CODEC.decode(CODEC.encode(old))).leases().getFirst().memoryLimitGeneration(),
+        "absent reads as null");
+  }
+
   @Test
   void everyFrameRoundTripsThroughTheBaseCodecAndTheDelegate() {
     for (SystemRunnerMessage frame : everyFrame()) {
