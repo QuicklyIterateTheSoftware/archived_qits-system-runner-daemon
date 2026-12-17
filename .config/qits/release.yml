@@ -37,8 +37,8 @@ artifacts:
 # THE CONSUMER PACTS (qits-1163): the REST calls qits-runner-toolkit makes on this daemon's behalf,
 # pacted as this daemon's own by ToolkitPactTest through eu.wohlben.qits:qits-runner-toolkit-contracts
 # and kept flat in `pacts/` as qits-system-runner-daemon_qits-runner-javalib_<provider>.json, one per
-# provider: qits-idp-service (token), qits-observability-service (log export) and
-# qits-system-service (register, operation `registerTarget`). The runner's own
+# provider: qits-idp-service (token), qits-observability-goservice (log export) and
+# qits-system-goservice (register, operation `registerTarget`). The runner's own
 # calls are pacted too: qits-egress's Claude credential doors (qits-2665, EgressCredentialPactTest),
 # as the two-part qits-system-runner-daemon_qits-egress-service.json. The platform packs
 # each file as eu.wohlben.qits:qits-system-runner-daemon-pacts-<provider> and publishes it only when
@@ -47,6 +47,6 @@ contracts:
   application: qits-system-runner
   pacts:
     qits-idp-service: { packages: [maven] }
-    qits-observability-service: { packages: [maven] }
+    qits-observability-goservice: { packages: [maven] }
     qits-egress-service: { packages: [maven] }
-    qits-system-service: { packages: [maven] }
+    qits-system-goservice: { packages: [maven] }

@@ -7,7 +7,7 @@
       "comments": {
         "references": {
           "qits-call": {
-            "app": "qits-observability-service",
+            "app": "qits-observability-goservice",
             "operationId": "exportLogs"
           },
           "qits-trigger": {
@@ -69,6 +69,6 @@
     "plugins": []
   },
   "provider": {
-    "name": "qits-observability-service"
+    "name": "qits-observability-goservice"
   }
 }
