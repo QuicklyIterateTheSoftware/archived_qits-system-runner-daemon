@@ -10,6 +10,7 @@ import eu.wohlben.qits.systemrunner.protocol.NodeMirror;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -47,6 +48,12 @@ import org.jboss.logging.Logger;
  * <p>Decided at create and never part of the spec hash or the mounts label, like {@link
  * PlatformDns}'s additions: a running lease keeps what it was created with. Never throws: a docker
  * that cannot say is no mount.
+ *
+ * <p><b>No such container is made while git is on but not routed yet</b> ({@link #waits},
+ * qits-4030): right after a runner start, or while the mirror is replaced, the mirror cannot say
+ * what it holds. A request's container made then lacked the objects mount, and the preparer's
+ * checkout made its store borrow them anyway, so every git read in it failed for its whole life.
+ * Each lease that names a repository and gets no objects says why in one line.
  */
 final class NodeGitObjectsView {
 
@@ -67,9 +74,6 @@ final class NodeGitObjectsView {
   /** docker's major version once read; null until a read answered one. */
   private volatile Integer engine;
 
-  /** The engine an older-docker line was logged for, so it is logged once. */
-  private volatile Integer warnedEngine;
-
   NodeGitObjectsView(RunnerDocker docker, NodeMirrorPlane mirror, Supplier<NodeMirror> config) {
     this.docker = docker;
     this.mirror = mirror;
@@ -88,6 +92,34 @@ final class NodeGitObjectsView {
       LOG.warnf(
           "system-runner gives lease %s no node git objects: %s", entry.leaseId(), e.getMessage());
       return Seen.NONE;
+    }
+  }
+
+  /**
+   * Why a lease of {@code entry} under {@code policy} is not made now (qits-4030): it would see the
+   * mirror's objects, and the mirror's git is on but not routed yet ({@link
+   * NodeMirrorPlane#gitWaits}). Empty for a type that sees none, a request's lease that names no
+   * repository, and a docker that cannot mount a volume subpath, which gets none either way.
+   */
+  Optional<String> waits(SlotPolicy policy, LeaseEntry entry) {
+    try {
+      return switch (policy.nodeGitObjects()) {
+        case NONE -> Optional.empty();
+        case WHOLE -> mirror.gitWaits(config.get());
+        case REPOSITORY -> {
+          if (entry.repository() == null) {
+            yield Optional.empty();
+          }
+          Optional<String> waits = mirror.gitWaits(config.get());
+          if (waits.isEmpty()) {
+            yield waits;
+          }
+          Integer major = engine();
+          yield major != null && major < SUBPATH_ENGINE ? Optional.empty() : waits;
+        }
+      };
+    } catch (RuntimeException e) {
+      return Optional.empty();
     }
   }
 
@@ -114,19 +146,23 @@ final class NodeGitObjectsView {
 
   private Seen repository(LeaseEntry entry) {
     LeaseRepository repository = entry.repository();
-    if (repository == null || !gitOn()) {
+    if (repository == null) {
+      return Seen.NONE;
+    }
+    if (!gitOn()) {
+      LOG.infof(
+          "system-runner gives lease %s no node git objects: the node mirror's git is off",
+          entry.leaseId());
       return Seen.NONE;
     }
     Integer major = engine();
     if (major == null || major < SUBPATH_ENGINE) {
-      if (major == null || !major.equals(warnedEngine)) {
-        warnedEngine = major;
-        LOG.infof(
-            "system-runner mounts no node git objects into release leases: docker %s cannot mount"
-                + " a volume subpath (%d or newer can)",
-            major == null ? "of an unknown version" : major,
-            SUBPATH_ENGINE);
-      }
+      LOG.infof(
+          "system-runner gives lease %s no node git objects: docker %s cannot mount a volume"
+              + " subpath (%d or newer can)",
+          entry.leaseId(),
+          major == null ? "of an unknown version" : major,
+          SUBPATH_ENGINE);
       return Seen.NONE;
     }
     String held = NodeMirrorPlane.DATA_DIR + "/" + repository.objectsSubpath();

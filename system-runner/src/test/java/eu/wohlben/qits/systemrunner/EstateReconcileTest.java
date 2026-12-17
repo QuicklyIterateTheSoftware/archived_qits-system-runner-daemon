@@ -78,6 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -183,6 +184,9 @@ class EstateReconcileTest {
 
   /** Run first in the domain's every {@code onAck}: nothing unless a test holds the Ack back. */
   private Runnable beforeAck = () -> {};
+
+  /** The node mirror's helper image: the runner's own (none here) unless a test names one. */
+  private Supplier<Optional<String>> mirrorHelper;
 
   @BeforeEach
   void setUp() throws Exception {
@@ -1056,13 +1060,28 @@ class EstateReconcileTest {
           "https://events.qits.example.eu",
           "https://projects.qits.example.eu");
 
-  /** An Ack with the node mirror's git option on, then {@code leases}; docker {@code version}. */
+  private static final String MIRROR = "qits-system-runner-mirror-r1";
+  private static final String HELD =
+      "/var/lib/qits-mirror-node/p-1/qits-ci-service.git/objects";
+
+  /**
+   * An Ack with the node mirror's git option on, then {@code leases}; docker {@code version}. The
+   * mirror runs healthy, so the runner routes git through it (qits-4030: a release container that
+   * reads its objects is made only then).
+   */
   private void gitMirrorOnThen(String version, LeaseEntry... leases) throws Exception {
+    gitMirrorOnThen(version, "healthy", leases);
+  }
+
+  /** The same with the mirror's health status {@code health}: {@code starting} is not routed. */
+  private void gitMirrorOnThen(String version, String health, LeaseEntry... leases)
+      throws Exception {
     SystemRunnerAck withMirror =
         new SystemRunnerAck(
             ACK.slotImages(), ACK.probeImage(), ACK.registryMirrors(), GIT_MIRROR_ON);
-    docker.answerFor(
-        "inspect", "qits-system-runner-mirror-r1", 1, "", "Error: No such object: mirror");
+    mirrorHelper = () -> Optional.of(REGISTRY + "qits-system-runner:2026.1216.1");
+    docker.container(MIRROR, Map.of("qits.system.runner.mirror", mirrorStamp()));
+    mirrorHealth(health);
     docker.answerFor("network-inspect", LEASE_NET, 0, "172.30.0.1 \n", "");
     docker.answerFor("volume-inspect", MIRROR_STATE, 0, MIRROR_STATE + "\n", "");
     docker.answer("version", 0, version + "\n", "");
@@ -1073,6 +1092,25 @@ class EstateReconcileTest {
             h.send(new Estate(List.of(leases), List.of()));
           }
         };
+  }
+
+  private void mirrorHealth(String health) throws Exception {
+    docker.answerFor("inspect", MIRROR, 0, mirrorStamp() + "|running|" + health + "\n", "");
+  }
+
+  /** The stamp the domain's plane computes, so the plane keeps the mirror as it is. */
+  private String mirrorStamp() {
+    RunnerDocker plain = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
+    return new NodeMirrorPlane(
+            IDENTITY,
+            TARGET,
+            plain,
+            new LeaseNetwork(IDENTITY, TARGET, plain),
+            () -> Optional.of("unused"),
+            image -> Optional.empty(),
+            state.resolve("stamp-only"))
+        .desired(GIT_MIRROR_ON, "172.30.0.1")
+        .stamp();
   }
 
   private static LeaseEntry releaseOf(String leaseId, LeaseRepository repository, String role) {
@@ -1112,23 +1150,8 @@ class EstateReconcileTest {
   @Test
   void theReconcileRemovesAStrayOwnedContainerAndLeavesTheNodeMirrorAndItsVolumeAlone()
       throws Exception {
-    String mirror = "qits-system-runner-mirror-r1";
+    String mirror = MIRROR;
     gitMirrorOnThen("26.1.5+dfsg1");
-    // The stamp the domain's plane computes, so the plane itself keeps the mirror as it is.
-    RunnerDocker plain = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
-    String stamp =
-        new NodeMirrorPlane(
-                IDENTITY,
-                TARGET,
-                plain,
-                new LeaseNetwork(IDENTITY, TARGET, plain),
-                () -> Optional.of("unused"),
-                image -> Optional.empty(),
-                state.resolve("stamp-only"))
-            .desired(GIT_MIRROR_ON, "172.30.0.1")
-            .stamp();
-    docker.container(mirror, Map.of("qits.system.runner.mirror", stamp));
-    docker.answerFor("inspect", mirror, 0, stamp + "|running|healthy\n", "");
     docker.volume(MIRROR_STATE, Map.of("qits.system.runner.mirror", "state"));
     seen(L2, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
     start();
@@ -1196,6 +1219,80 @@ class EstateReconcileTest {
         mountsOf(run));
     assertTrue(run.contains("QITS_NODE_GIT_MIRROR=/qits-node-git"), run::toString);
     assertTrue(run.stream().noneMatch(e -> e.startsWith("QITS_NODE_GIT_OBJECTS=")), run::toString);
+  }
+
+  /**
+   * qits-4030: on ws-proof a request's container was made while the runner had not routed git yet,
+   * right after its self-update. The mirror could not say what it held, the container got no
+   * objects mount, and the preparer's checkout made the store borrow them anyway: every git read
+   * in that container failed for its whole life. Now the create waits until git is routed, and
+   * the routing converges the estate again.
+   */
+  @Test
+  void aRequestsLeaseWaitsUntilTheMirrorsGitIsRoutedAndIsThenMadeWithItsObjects()
+      throws Exception {
+    gitMirrorOnThen("26.1.5+dfsg1", "starting", releaseOf(L1, REPOSITORY, null));
+    // a mirror that is not up cannot say what it holds
+    docker.answerFor("exec", HELD, 1, "", "Error response from daemon: container is not running");
+    start();
+
+    Inventory waiting =
+        awaitInventory(
+            i -> stateOf(i, L1) == LeaseState.STARTING && report(i, L1).detail() != null);
+    assertTrue(
+        report(waiting, L1).detail().contains("node mirror does not serve its git yet"),
+        report(waiting, L1)::detail);
+    Thread.sleep(500); // a few looks: the mirror converges each time and git stays unrouted
+    assertTrue(runsOf(lease(L1)).isEmpty(), () -> "made before git was routed: " + docker.calls());
+
+    docker.answerFor("exec", HELD, 0, "", "");
+    mirrorHealth("healthy");
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals(
+        List.of(
+            "type=volume,source=" + MIRROR_STATE + ",target=" + OBJECTS
+                + ",readonly,volume-subpath=p-1/qits-ci-service.git/objects"),
+        mountsOf(run));
+    assertTrue(run.contains("QITS_NODE_GIT_OBJECTS=" + OBJECTS), run::toString);
+  }
+
+  /** qits-4030: the preparer, which mounts the whole mirror, waits for git the same way. */
+  @Test
+  void thePreparerWaitsUntilTheMirrorsGitIsRoutedAndIsThenMadeWithTheWholeMirror()
+      throws Exception {
+    gitMirrorOnThen("26.1.5", "starting", releaseOf(L1, null, SystemRunnerProtocol.ROLE_PREPARER));
+    start();
+
+    awaitInventory(
+        i ->
+            stateOf(i, L1) == LeaseState.STARTING
+                && report(i, L1).detail() != null
+                && report(i, L1).detail().contains("node mirror"));
+    Thread.sleep(500);
+    assertTrue(runsOf(lease(L1)).isEmpty(), () -> "made before git was routed: " + docker.calls());
+
+    mirrorHealth("healthy");
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    assertEquals(
+        List.of("type=volume,source=" + MIRROR_STATE + ",target=/qits-node-git,readonly"),
+        mountsOf(runOf(lease(L1))));
+  }
+
+  /**
+   * qits-4030: a lease that names no repository never sees the mirror, and a docker older than 26
+   * cannot mount a subpath: neither waits for git.
+   */
+  @Test
+  void aRequestsLeaseThatCannotSeeTheMirrorsObjectsDoesNotWaitForIt() throws Exception {
+    gitMirrorOnThen("25.0.3", "starting", releaseOf(L1, REPOSITORY, null), releaseOf(L2, null, null));
+    start();
+
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty() && !runsOf(lease(L2)).isEmpty());
+    assertEquals(List.of(), mountsOf(runOf(lease(L1))));
+    assertEquals(List.of(), mountsOf(runOf(lease(L2))));
   }
 
   @Test
@@ -3319,6 +3416,9 @@ class EstateReconcileTest {
             resolvConf,
             tunnelProbe);
     domain.beforeAck(beforeAck);
+    if (mirrorHelper != null) {
+      domain.mirrorHelperImage(mirrorHelper);
+    }
     runner =
         new RunnerRuntime<>(
             vertx,

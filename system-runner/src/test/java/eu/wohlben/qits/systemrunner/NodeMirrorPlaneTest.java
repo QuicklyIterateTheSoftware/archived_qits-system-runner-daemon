@@ -801,6 +801,31 @@ class NodeMirrorPlaneTest {
     assertTrue(plane.releaseWaits(BOTH).isPresent(), "unhealthy: it waits again");
   }
 
+  /**
+   * qits-4030: a release container that would see the git mirror's objects is made only while git
+   * is routed — never in the gap after a runner start or during a replacement — and never waits
+   * while git is off or refused.
+   */
+  @Test
+  void aReleaseContainerWaitsExactlyWhileTheMirrorsGitIsNotRouted() throws Exception {
+    assertEquals(Optional.empty(), plane.gitWaits(null), "no Ack yet");
+    assertEquals(Optional.empty(), plane.gitWaits(NodeMirror.OFF), "off");
+    assertTrue(plane.gitWaits(ON).isPresent(), "a new process has routed nothing yet");
+
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "starting");
+    plane.converge(ON);
+    assertTrue(plane.gitWaits(ON).isPresent(), "starting");
+
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(ON);
+    assertEquals(Optional.empty(), plane.gitWaits(ON), "routed");
+
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(ON);
+    assertTrue(plane.gitWaits(ON).isPresent(), "unhealthy: it waits again");
+  }
+
   @Test
   void anUnhealthyStartingOrStoppedMirrorLeavesTheRoutingEmpty() throws Exception {
     String stamp = plane.desired(ON, GATEWAY).stamp();

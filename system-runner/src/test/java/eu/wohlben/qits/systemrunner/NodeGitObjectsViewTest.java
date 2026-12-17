@@ -54,22 +54,26 @@ class NodeGitObjectsViewTest {
           "https://events.qits.example.eu",
           "https://projects.qits.example.eu");
 
+  private static final String LEASE_NET = "qits-system-runner-leases-r1";
+  private static final String GATEWAY = "172.30.0.1";
+
   @TempDir Path dir;
   private FakeDocker docker;
   private NodeMirror config = ON;
+  private NodeMirrorPlane plane;
   private NodeGitObjectsView view;
 
   @BeforeEach
   void setUp() throws Exception {
     docker = new FakeDocker(dir);
     RunnerDocker runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(10));
-    NodeMirrorPlane plane =
+    plane =
         new NodeMirrorPlane(
             IDENTITY,
             "r1",
             runnerDocker,
             new LeaseNetwork(IDENTITY, "r1", runnerDocker),
-            () -> Optional.empty(),
+            () -> Optional.of("registry.example:5000/qits/qits-system-runner:1"),
             image -> Optional.empty(),
             dir.resolve("runner-state"),
             "qits-system-runner-build-r1");
@@ -193,6 +197,68 @@ class NodeGitObjectsViewTest {
     assertEquals(SlotPolicy.NodeGitObjects.REPOSITORY, SlotPolicy.RELEASE.nodeGitObjects());
     assertEquals(SlotPolicy.NodeGitObjects.WHOLE, SlotPolicy.PREPARER.nodeGitObjects());
     assertTrue(docker.calls().isEmpty(), docker.calls()::toString);
+  }
+
+  /** The mirror healthy and its git routed for the leases, as a look does. */
+  private void routed() throws Exception {
+    docker.answerFor("network-inspect", LEASE_NET, 0, GATEWAY + " \n", "");
+    docker.answerFor(
+        "inspect", MIRROR, 0, plane.desired(ON, GATEWAY).stamp() + "|running|healthy\n", "");
+    plane.converge(ON);
+  }
+
+  /**
+   * qits-4030: a release container that would see the mirror's objects waits while git is on and
+   * not routed yet — the gap after a runner start — and is made once it is.
+   */
+  @Test
+  void aContainerThatWouldSeeTheMirrorsObjectsWaitsWhileGitIsNotRouted() throws Exception {
+    String waits = view.waits(SlotPolicy.RELEASE, request(REPO)).orElseThrow();
+    assertTrue(waits.contains("node mirror does not serve its git yet"), waits);
+    assertTrue(view.waits(SlotPolicy.PREPARER, preparer()).isPresent());
+
+    routed();
+
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.RELEASE, request(REPO)));
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.PREPARER, preparer()));
+  }
+
+  @Test
+  void nothingWaitsThatWouldNotSeeTheMirrorsObjectsAnyway() throws Exception {
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.RELEASE, request(null)), "no repository");
+    for (SlotPolicy policy : List.of(SlotPolicy.CI, SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+      assertEquals(Optional.empty(), view.waits(policy, request(REPO)), policy.name());
+    }
+    docker.answer("version", 0, "25.0.3\n", "");
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.RELEASE, request(REPO)), "docker 25");
+    assertTrue(view.waits(SlotPolicy.PREPARER, preparer()).isPresent(), "the whole mirror needs no subpath");
+    config = NodeMirror.OFF;
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.RELEASE, request(REPO)), "git off");
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.PREPARER, preparer()), "git off");
+    config = null;
+    assertEquals(Optional.empty(), view.waits(SlotPolicy.PREPARER, preparer()), "no Ack");
+  }
+
+  /** qits-4030: a lease that names a repository and gets no objects says why, every time. */
+  @Test
+  void aLeaseThatNamesARepositoryAndGetsNoObjectsSaysWhy() throws Exception {
+    try (LogCapture log = LogCapture.start(NodeGitObjectsView.class)) {
+      config = NodeMirror.OFF;
+      view.of(SlotPolicy.RELEASE, request(REPO));
+      config = ON;
+      docker.answer("version", 0, "25.0.3\n", "");
+      view.of(SlotPolicy.RELEASE, request(REPO));
+      view.of(SlotPolicy.RELEASE, request(REPO));
+
+      assertEquals(
+          List.of(
+              "INFO system-runner gives lease l1 no node git objects: the node mirror's git is off",
+              "INFO system-runner gives lease l1 no node git objects: docker 25 cannot mount a"
+                  + " volume subpath (26 or newer can)",
+              "INFO system-runner gives lease l1 no node git objects: docker 25 cannot mount a"
+                  + " volume subpath (26 or newer can)"),
+          log.lines());
+    }
   }
 
   @Test

@@ -529,7 +529,13 @@ environment is readable by other processes of the same user in that container; t
   gets its mount only when the `Ack`'s git option is on, docker is 26 or newer (`volume-subpath`
   needs Engine 26.0), and the mirror holds the repository (`docker exec <mirror> test -d …`); the
   preparer while git is on and the state volume exists. Otherwise nothing, and the variable is
-  absent: the checkout then fetches everything, as before. Decided at the create and never hashed,
+  absent: the checkout then fetches everything, as before. Neither is made while the `Ack`'s git
+  option is on and the runner has not routed git through the mirror yet (qits-4030,
+  `NodeGitObjectsView.waits`): right after a runner start or during a mirror replacement the mirror
+  cannot say what it holds, and a request's container made then went without the mount while the
+  preparer's checkout made its store borrow anyway. The lease is `STARTING`, naming the mirror, and
+  the routing converges the estate again. A request's lease that names a repository and gets no
+  mount says why in one log line. Decided at the create and never hashed,
   so a running lease keeps what it was created with: a request whose lease was made before the
   mirror held its repository has no mount even though the preparer sees it. A step must check that
   the alternates path exists in the container it runs in, and copy what it needs into its own store

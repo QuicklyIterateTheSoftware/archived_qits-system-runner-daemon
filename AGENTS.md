@@ -186,7 +186,9 @@ change to that table, reviewed as one, with the test cell beside it.
   docker 26+ and the repository in the mirror; the preparer gets the whole volume at
   `/qits-node-git` (`QITS_NODE_GIT_MIRROR`). Views go beside the spec to `DockerArgv.create`, never
   into the spec hash or mounts label. Nothing ever writes to the mirror. A git reset waits while any
-  other container mounts the state volume (`NodeMirrorPlane.heldBy`).
+  other container mounts the state volume (`NodeMirrorPlane.heldBy`). Neither container is made
+  while git is on but not routed yet (qits-4030, `NodeGitObjectsView.waits`,
+  `NodeMirrorPlane.gitWaits`): the lease is `STARTING`, and the routing converges the estate again.
 - **The user is the spec's and never root** (`0`, `root`, with or without a group).
 - **The image must start with `Ack.slotImages.<type>`**; RELEASE's prefix is a directory, so the
   next character must be `/`, `:` or `@`.

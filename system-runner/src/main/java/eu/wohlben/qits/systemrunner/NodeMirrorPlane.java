@@ -1819,6 +1819,22 @@ final class NodeMirrorPlane {
             + " yet; a release command reads through it only, so it waits");
   }
 
+  /**
+   * Why a release container that would see the git mirror's objects is not made now (qits-4030):
+   * {@code config} runs git, and git is not routed yet. Empty while git is routed, off or refused.
+   * A container made in that gap, right after a runner start or during a mirror replacement, could
+   * miss the objects mount the preparer's checkout then makes its store borrow, and it keeps that
+   * for its whole life. So the create waits until the mirror serves git.
+   */
+  Optional<String> gitWaits(NodeMirror config) {
+    if (config == null || !config.git() || refusal(config).isPresent() || leaseGit != null) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        "the node mirror does not serve its git yet; a release container that reads its objects"
+            + " is made once it does");
+  }
+
   /** {@code http://<gateway>:47380/git/}: the git base the routing reads through. */
   static String nodeGitUrl(String gateway) {
     return "http://" + gateway + ":" + PORT + "/git/";

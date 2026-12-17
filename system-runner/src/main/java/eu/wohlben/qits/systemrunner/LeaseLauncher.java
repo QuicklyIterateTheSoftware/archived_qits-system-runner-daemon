@@ -26,6 +26,8 @@ import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
@@ -42,6 +44,10 @@ import org.jboss.logging.Logger;
  *       {@code STARTING}, {@code pulling <image> since <instant>}: the pull is started on {@link
  *       ImagePulls}, off the converge lock, and the convergence returns at once; the pull's end
  *       converges the estate again. A failed pull is {@code FAILED} with docker's words;
+ *   <li><b>RUNNING</b>, no container, a release container that would see the node git mirror's
+ *       objects while the mirror's git is on but not routed yet → {@code STARTING}, naming the
+ *       mirror ({@link NodeGitObjectsView#waits}, qits-4030); the mirror's routing converges the
+ *       estate again;
  *   <li><b>RUNNING</b>, no container, the images here → every external node volume asked after, the adopted container stopped and removed and the
  *       adopted volume asked after — or the work volume and the runner's own node volumes made
  *       labelled — then, for a WORKSPACE, DESK or AGENT lease, Claude Code's first-run keys made
@@ -166,6 +172,9 @@ final class LeaseLauncher {
   /** The image builder's seccomp profile (qits-3959). */
   private final UserNamespaceProfile userNamespaces;
 
+  /** Leases whose create waits for the node mirror's git (qits-4030), each logged once. */
+  private final Set<String> awaitingMirror = ConcurrentHashMap.newKeySet();
+
   LeaseLauncher(
       RunnerIdentity identity,
       RunnerDocker docker,
@@ -214,6 +223,17 @@ final class LeaseLauncher {
       return releaseWork.volume();
     }
     return policy.workVolume ? volumes.work(entry.workVolume()) : null;
+  }
+
+  /**
+   * Whether a create waited for the node mirror's git since the last ask (qits-4030), which clears
+   * it: the domain converges the estate again once git is routed, and a lease that still waits is
+   * recorded again.
+   */
+  boolean mirrorWaited() {
+    boolean any = !awaitingMirror.isEmpty();
+    awaitingMirror.clear();
+    return any;
   }
 
   /** Bring the node to the entry's desired state. Never throws: a failure is the outcome's. */
@@ -526,6 +546,17 @@ final class LeaseLauncher {
         builderRegistries = buildPlane.get().registryToml();
       }
     }
+    // qits-4030: never made while the mirror's git is on but not routed: it could miss the objects
+    // the preparer's checkout makes its store borrow, for its whole life
+    Optional<String> mirrorWaits =
+        nodeGit == null ? Optional.empty() : nodeGit.waits(policy, entry);
+    if (mirrorWaits.isPresent()) {
+      if (awaitingMirror.add(leaseId)) {
+        LOG.infof("system-runner makes lease %s later: %s", leaseId, mirrorWaits.get());
+      }
+      return Outcome.starting(mirrorWaits.get());
+    }
+    awaitingMirror.remove(leaseId);
     // qits-3545: decided here, never hashed, so a running lease keeps what it was created with
     NodeGitObjectsView.Seen mirrorObjects =
         nodeGit == null ? NodeGitObjectsView.Seen.NONE : nodeGit.of(policy, entry);

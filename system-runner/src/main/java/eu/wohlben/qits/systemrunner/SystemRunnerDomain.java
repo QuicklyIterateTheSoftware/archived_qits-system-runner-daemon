@@ -248,6 +248,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The runner's own image, read once found ({@link NodeMirrorPlane#ownImage}). */
   private final Supplier<Optional<String>> selfImage;
 
+  /** The image the node mirror's helpers run: {@link #selfImage}, unless a suite names one. */
+  private volatile Supplier<Optional<String>> mirrorHelperImage;
+
   /**
    * The build plane with the latest {@code Ack}'s registry mirrors merged in, and the node's image
    * cache while there is one (qits-3005).
@@ -648,6 +651,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.hostUsage = new HostUsage(cgroups, settings.stateDir());
     this.docker = RunnerDocker.of(identity, settings);
     this.selfImage = NodeMirrorPlane.ownImage(docker);
+    this.mirrorHelperImage = selfImage;
     this.targetId = settings.runnerId();
     this.slots = settings.slots();
     this.names = new TargetNames(identity, settings.runnerId());
@@ -728,7 +732,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             settings.runnerId(),
             docker,
             leaseNetwork,
-            selfImage,
+            () -> mirrorHelperImage.get(),
             this::registryPull,
             settings.stateDir(),
             basePlane.names().network(),
@@ -1133,6 +1137,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                   mirror.converge(ack.nodeMirrorOrOff(), ack.nodeMirrorResets());
                   recache();
                   retireCiDependencyCaches();
+                  // qits-4030: a release container that waited for the mirror's git is made now
+                  if (mirror.gitWaits(ack.nodeMirror()).isEmpty() && launcher.mirrorWaited()) {
+                    reconvergeSoon();
+                  }
                 }
               });
     } catch (RejectedExecutionException closed) {
@@ -1187,6 +1195,14 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The node mirror's plane (qits-3003). */
   NodeMirrorPlane nodeMirror() {
     return mirror;
+  }
+
+  /**
+   * The suite's seam: the image the node mirror's helpers run, in place of the runner's own image,
+   * which a suite off a container has none of (qits-4030). Set before the runner starts.
+   */
+  void mirrorHelperImage(Supplier<Optional<String>> image) {
+    mirrorHelperImage = image;
   }
 
   /** The suite's seam: {@code hook} runs first in every {@link #onAck} (qits-2475). */
