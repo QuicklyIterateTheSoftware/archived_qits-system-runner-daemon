@@ -23,7 +23,7 @@ import java.util.Map;
  * @param hostname the docker engine's host name ({@code docker info --format '{{.Name}}'}), or
  *     null: the fallback match when no engine id is recorded
  * @param credentialVolume the credential volume every WORKSPACE, DESK and AGENT lease mounts
- * @param buildkit whether this target has a build plane; false until the CI feature
+ * @param buildkit whether this target has a build plane
  * @param releaseIsolation whether this runner honours {@link LeaseSpec#mountPolicy()} and {@link
  *     Exec#secretFiles()} (qits-3510). qits-system sends neither to a runner without it, so an old
  *     runner never silently runs a step with less isolation than asked; absent reads as false

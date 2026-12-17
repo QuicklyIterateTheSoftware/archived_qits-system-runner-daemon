@@ -10,63 +10,39 @@ import java.util.HexFormat;
 import org.junit.jupiter.api.Test;
 
 /**
- * The CI cache added by qits-1809 (ci-daemon) is mounted into every new CI lease, and the
- * dependency caches dropped by qits-3419 and qits-3463 are not; neither changes the CI mounts hash:
- * a CI container still running when the runner is upgraded must read as current, not be stopped
- * and recreated mid-run.
+ * The removed CI slot type's caches are no lease's and go from the node (qits-4010), and a lease
+ * that mounts no volume keeps the mounts hash it had: an image build running when the runner is
+ * upgraded must read as current, not be stopped and recreated mid-build.
  */
 class TargetVolumesTest {
 
   private final TargetVolumes volumes =
       new TargetVolumes(SystemRunnerIdentity.IDENTITY, "r1", ExternalVolumes.NONE);
 
+  /** qits-3463, qits-4010: every CI cache the runner ever made is one it removes. */
   @Test
-  void theCiDaemonCacheIsACiCache() {
-    assertEquals("qits-system-runner-ci-daemon-r1", volumes.ciDaemon());
-    assertTrue(volumes.ciCaches().contains(volumes.ciDaemon()));
-    assertEquals(volumes.ciDaemon(), volumes.mounts(null).ciDaemon());
-  }
-
-  /**
-   * qits-3419, qits-3463: a CI lease is given, and makes, only ci-git and ci-daemon on every target;
-   * ci-m2, ci-pnpm and ci-gomod are the old dependency caches the runner removes.
-   */
-  @Test
-  void noCiDependencyCacheIsMountedOrMade() {
+  void theRetiredCiCachesAreRemovedAndNeverALeasesNodeVolume() {
     assertEquals(
         java.util.List.of(
+            "qits-system-runner-ci-git-r1",
+            "qits-system-runner-ci-daemon-r1",
             "qits-system-runner-ci-m2-r1",
             "qits-system-runner-ci-pnpm-r1",
             "qits-system-runner-ci-gomod-r1"),
-        volumes.ciDependencyCaches());
-    assertEquals(
-        java.util.List.of("qits-system-runner-ci-git-r1", "qits-system-runner-ci-daemon-r1"),
-        volumes.ciCaches());
+        volumes.retiredCiCaches());
     SlotPolicy.Mounts mounts = volumes.mounts("w");
-    assertEquals(volumes.ciGit(), mounts.ciGit());
-    assertEquals(volumes.ciDaemon(), mounts.ciDaemon());
-    assertEquals(volumes.m2(), mounts.m2(), "the agent caches are not this ticket's");
+    assertEquals(volumes.m2(), mounts.m2());
     assertEquals(volumes.pnpm(), mounts.pnpm());
     assertEquals(volumes.nodeGit(), mounts.nodeGit());
-    for (String old : volumes.ciDependencyCaches()) {
+    for (String old : volumes.retiredCiCaches()) {
       assertFalse(volumes.owned().contains(old), "never an agent type's node volume");
     }
   }
 
-  /** Pinned to the value before ci-daemon (qits-1809) and ci-gomod (qits-3297) existed. */
+  /** Pinned to the value the removed CI branch hashed, before ci-daemon (qits-1809) existed. */
   @Test
-  void theCiMountsHashIsPinnedToItsValueBeforeTheLaterCiCaches() {
-    assertEquals("60f91fff36f9", volumes.mountsHash(SlotPolicy.CI, null));
-  }
-
-  @Test
-  void theCiMountsHashIsTheOneBeforeTheCiDaemonCache() throws Exception {
-    String before =
-        String.join("\n", "ci", volumes.ciGit(), volumes.ciM2(), volumes.ciPnpm());
-    byte[] digest =
-        MessageDigest.getInstance("SHA-256").digest(before.getBytes(StandardCharsets.UTF_8));
-    assertEquals(
-        HexFormat.of().formatHex(digest, 0, 6), volumes.mountsHash(SlotPolicy.CI, null));
+  void aLeaseWithoutVolumesKeepsTheMountsHashItHad() {
+    assertEquals("60f91fff36f9", volumes.mountsHash(SlotPolicy.IMAGE_BUILD_GIT, null));
   }
 
   /**

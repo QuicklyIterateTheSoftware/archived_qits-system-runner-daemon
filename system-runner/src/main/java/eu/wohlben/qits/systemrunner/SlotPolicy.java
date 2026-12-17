@@ -27,29 +27,28 @@ import java.util.Set;
  * tenant's volume. {@code SlotPolicyTest} asserts every cell.
  *
  * <pre>
- *                     CI                              WORKSPACE                DESK                  AGENT                 RELEASE
- *   image prefix      Ack.slotImages.ci               Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.agent  Ack.slotImages.release, a directory
- *   user              spec, never 0                   spec, never 0            spec, never 0         spec, never 0         spec, never 0
- *   /claude-home      never                           credential volume, rw    credential volume, rw credential volume, rw never
- *   /workspace        container filesystem            work volume              work volume           work volume           work volume
- *   work volume       none                            ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
- *   caches            ci-git, ci-daemon (+)           m2, pnpm                 m2, pnpm              m2, pnpm              none
- *   /run/qits-node    never                           node-git volume          node-git volume       node-git volume       never
- *   artifacts (§)     the node's in the spec env      artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
- *   node git (¶)      never                           gitconfig there          gitconfig there       gitconfig there       QITS_NODE_GIT_URL
- *   mirror objects (‡) never                          never                    never                 never                 the entry's repository's, ro
- *   networks          bridge + the build network      the lease network        the lease network     the lease network     the lease network
- *                     + qits-private (*)              + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
- *   BUILDKIT_HOST     injected                        never                    never                 never                 never
- *   QITS_CI_BUILDER_SLOTS injected                    never                    never                 never                 never
- *   command           the image's                     the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once,
- *                                                                                                                       or HOLD_WRAPPER without it (qits-3601)
- *   cap-drop / nnp    yes / yes                       no / no                  no / no               no / no               yes / yes
- *   --init            yes                             yes                      yes                   yes                   yes
- *   restart           no                              no                       unless-stopped        unless-stopped        no
- *   on ENDED          container removed               container removed, work volume kept
+ *                     WORKSPACE                DESK                  AGENT                 RELEASE
+ *   image prefix      Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.agent  Ack.slotImages.release, a directory
+ *   user              spec, never 0            spec, never 0         spec, never 0         spec, never 0
+ *   /claude-home      credential volume, rw    credential volume, rw credential volume, rw never
+ *   /workspace        work volume              work volume           work volume           work volume
+ *   work volume       ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
+ *   caches            m2, pnpm                 m2, pnpm              m2, pnpm              none
+ *   /run/qits-node    node-git volume          node-git volume       node-git volume       never
+ *   artifacts (§)     artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
+ *   node git (¶)      gitconfig there          gitconfig there       gitconfig there       QITS_NODE_GIT_URL
+ *   mirror objects (‡) never                   never                 never                 the entry's repository's, ro
+ *   networks          the lease network        the lease network     the lease network     the lease network
+ *                     + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
+ *   BUILDKIT_HOST     never                    never                 never                 never
+ *   command           the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once,
+ *                                                                                          or HOLD_WRAPPER without it (qits-3601)
+ *   cap-drop / nnp    no / no                  no / no               no / no               yes / yes
+ *   --init            yes                      yes                   yes                   yes
+ *   restart           no                       unless-stopped        unless-stopped        no
+ *   on ENDED          container removed, work volume kept
  *
- *   resolvers         the node's (+)                  the node's (+)           the node's (+)        the node's (+)
+ *   resolvers         the node's (+)           the node's (+)        the node's (+)
  *
  *   PREPARER (qits-3601): a RELEASE lease with role PREPARER. RELEASE in every cell but these: the
  *   target's release work volume whole at /work instead of a request's at /workspace, restart
@@ -58,19 +57,16 @@ import java.util.Set;
  *
  *   (*) where the node's daemon has qits-private, qits-dns's VIP the first resolver
  *   (+) qits-dns's VIP first with (*); else 100.96.0.1 first where the node tunnel's DNS answers
- *   (+) no shared dependency cache: every CI lease could write one, so a branch build could plant
- *       a jar or module a later release build reads unchecked (qits-3419, qits-3463)
- *   (§) qits-3004: while the node mirror's artifacts routing is live ({@link NodeMirrorPlane}), a
- *       CI lease created then has its spec's artifacts variables replaced by the node's; the agent
- *       types read the node's from {@code /run/qits-node/artifacts.env} themselves. A RELEASE
- *       lease's are replaced the same way (qits-3377), with the values reached from the lease
- *       network ({@link NodeArtifacts}): its steps get no token, and the platform's registries
- *       answer 401 without one
+ *   (§) qits-3004: the agent types read the node mirror's artifacts addresses from {@code
+ *       /run/qits-node/artifacts.env} themselves. A RELEASE lease's spec artifacts variables are
+ *       replaced by the node's (qits-3377), with the values reached from the lease network ({@link
+ *       NodeArtifacts}): its steps get no token, and the platform's registries answer 401 without
+ *       one
  *   (¶) qits-3377: while the node mirror's git routing is written — its git part healthy and
  *       reached from the lease network — a RELEASE lease created then gets {@code
  *       QITS_NODE_GIT_URL=http://<gateway>:47380/git/}, and none otherwise. Its checkout fetches
  *       from there first, with no credential, then the rest from the githost. A spec's own is
- *       dropped. CI never gets it: it has its own git cache
+ *       dropped
  *
  *   (‡) qits-3545: {@link #nodeGitObjects}. While the node mirror's git option is on, a RELEASE
  *       lease whose entry names a repository gets that repository's object store from the mirror's
@@ -80,13 +76,11 @@ import java.util.Set;
  *       QITS_NODE_GIT_MIRROR, so a path below it is the same in both. Decided at create, never
  *       hashed ({@link NodeGitObjectsView})
  *
- *   CI and RELEASE side by side (qits-3377). Both: the node's artifacts values and QITS_NODE_GOPROXY
- *   in the environment, cap-drop ALL, no-new-privileges, --init, no restart, no credential volume.
- *   CI only: the build plane (BUILDKIT_HOST, QITS_CI_BUILDER_SLOTS, the build network) and the
- *   shared ci-git and ci-daemon caches, which every CI lease writes. RELEASE only: the request's
- *   own work volume at /workspace, which holds its dependency caches too, and the step wrapper.
- *   No shared cache for RELEASE: a branch build could plant there what a release then reads. No
- *   token from the runner for either: a lease's environment is its spec's, plus the cells above.
+ *   RELEASE (qits-3377): the node's artifacts values and QITS_NODE_GOPROXY in the environment,
+ *   cap-drop ALL, no-new-privileges, --init, no restart, no credential volume, and the request's
+ *   own work volume at /workspace, which holds its dependency caches too, and the step wrapper. No
+ *   shared cache: a branch build could plant there what a release then reads. No token from the
+ *   runner: a lease's environment is its spec's, plus the cells above.
  *
  *   The lease network is the runner's own bridge {@code qits-system-runner-leases-<id8>} ({@link
  *   LeaseNetwork}, qits-2269), the network at {@code docker create}.
@@ -107,25 +101,24 @@ import java.util.Set;
  *   container builds the request's images under its own memory. Refused on the preparer and on
  *   every other type, and for any other value. Decided by the spec, so in its hash
  *
+ *   IMAGE_BUILD (qits-3379): RELEASE's hardening, network and work volume, plus the build plane:
+ *   BUILDKIT_HOST and the build network, joined before the start. Its command is the fixed image
+ *   build wrapper; it never runs a repository script.
+ *
  *   IMAGE_BUILD_GIT (qits-3952): an IMAGE_BUILD lease whose entry names a repository. IMAGE_BUILD
  *   in every cell but these: no work volume and no work key, and its wrapper first fetches the
  *   commit QITS_IMAGE_BUILD_GIT_SHA of QITS_IMAGE_BUILD_GIT_URL into the container's /tmp and
  *   builds from there. It needs no volume, so qits-system places it on any release target.
  *
- *   Not a lease's, so not in the table: the builder a CI lease dials ({@link BuildPlane}) and the
+ *   Not a lease's, so not in the table: the builder an IMAGE_BUILD lease dials ({@link BuildPlane}) and the
  *   runner's own successor ({@link SystemRunnerDomain#successorDns()}) get 100.96.0.1 first where
  *   the node tunnel's DNS answers too (qits-2090), never the edge's VIP.
  * </pre>
  *
  * <p>A spec env key the policy owns ({@link #OWNED_ENV}) is refused, naming the key: {@code
  * CLAUDE_CONFIG_DIR} is the policy's ({@code /claude-home/.claude} for every type that mounts the
- * credential volume), {@code BUILDKIT_HOST} and {@code QITS_CI_BUILDER_SLOTS} are CI's build plane,
- * and {@code HOME} is the image's — a spec that moved it would move where every tool looks for its
- * configuration. {@code QITS_CI_BUILDER_SLOTS} is the width of qits-ci-daemon's target-wide FIFO
- * build gate (a {@code buildctl} shim, its gate directory under {@code /cache/git}) a CI lease's
- * builds queue at before they reach the shared builder — {@link BuildPlane#concurrentBuilds()}, as
- * many builds as the node's release memory holds (qits-3957) — never buildkitd's own {@code
- * max-parallelism} (qits-1807).
+ * credential volume), {@code BUILDKIT_HOST} is the build plane's, and {@code HOME} is the image's — a
+ * spec that moved it would move where every tool looks for its configuration.
  *
  * <p>The {@code qits-private} membership and its resolvers (*) are not this table's to decide:
  * they are a fact of the node's docker daemon, not of the slot type, so {@link PlatformDns} adds
@@ -137,14 +130,13 @@ import java.util.Set;
  * stale against what the node offers now, and refreshed only by the owner through the lease's
  * generation (qits-2091).
  *
- * <p>WORKSPACE, DESK and AGENT run on the lease network, not docker's default {@code bridge}
+ * <p>Every type runs on the lease network, not docker's default {@code bridge}
  * (qits-2269): on {@code bridge} docker writes the {@code --dns} servers straight into the lease's
  * {@code /etc/resolv.conf}, and musl's resolver asks them all at once, so the LAN's public answer
  * beats the node tunnel's private one; on a user-defined network the lease resolves through
  * docker's embedded {@code 127.0.0.11}, which asks them in order — from the {@code docker create}
- * on, since the lease network is the create's {@code --network}. Only CI is still created on {@code
- * bridge}; its build network and {@code qits-private} are joined between the create and the start
- * (qits-2270), so no type's process starts on {@code bridge} alone ({@link RunNetwork}).
+ * on, since the lease network is the create's {@code --network}. Every type is created on it; the
+ * build network and {@code qits-private} are joined between the create and the start (qits-2270).
  *
  * <p>WORKSPACE runs under {@code --init}, as the DIRECT workspace container always did: without tini
  * the workspace daemon is PID 1 and a session leader, so the first terminal it opens for an agent
@@ -153,26 +145,8 @@ import java.util.Set;
  * zombie children.
  */
 enum SlotPolicy {
-  CI(
-      SlotType.CI,
-      true,
-      false,
-      false,
-      List.of(Cache.CI_GIT, Cache.CI_DAEMON),
-      true,
-      true,
-      true,
-      true,
-      true,
-      false,
-      false,
-      RunNetwork.BRIDGE,
-      null,
-      false,
-      NodeArtifacts.CI_NETWORKS),
   WORKSPACE(
       SlotType.WORKSPACE,
-      true,
       true,
       true,
       List.of(Cache.M2, Cache.PNPM),
@@ -183,7 +157,6 @@ enum SlotPolicy {
       true,
       false,
       true,
-      RunNetwork.LEASE,
       "ws-",
       false,
       NodeArtifacts.SPEC),
@@ -191,7 +164,6 @@ enum SlotPolicy {
       SlotType.DESK,
       true,
       true,
-      true,
       List.of(Cache.M2, Cache.PNPM),
       false,
       false,
@@ -200,7 +172,6 @@ enum SlotPolicy {
       true,
       true,
       true,
-      RunNetwork.LEASE,
       "desk-",
       false,
       NodeArtifacts.SPEC),
@@ -212,7 +183,6 @@ enum SlotPolicy {
       SlotType.AGENT,
       true,
       true,
-      true,
       List.of(Cache.M2, Cache.PNPM),
       false,
       false,
@@ -221,21 +191,19 @@ enum SlotPolicy {
       true,
       true,
       true,
-      RunNetwork.LEASE,
       "agent-",
       false,
       NodeArtifacts.SPEC),
   /**
    * One release step (qits-3372): the request's work volume at {@code /workspace}, and at {@code
-   * /work/<work key>} too (qits-3601, {@link #workAlias}), and nothing else of the node's, on the lease network, CI's hardening, and a fixed command that runs the spec's
+   * /work/<work key>} too (qits-3601, {@link #workAlias}), and nothing else of the node's, on the lease network, cap-drop ALL and no-new-privileges, and a fixed command that runs the spec's
    * {@link SystemRunnerProtocol#RELEASE_STEP} once ({@link #STEP_WRAPPER}). No build plane: an image
    * build from a release step is not this policy's yet. The node mirror's artifacts addresses in
-   * its environment, as CI has them, and its git base (qits-3377, {@link
+   * its environment, and its git base (qits-3377, {@link
    * NodeArtifacts#LEASE_NETWORK}).
    */
   RELEASE(
       SlotType.RELEASE,
-      true,
       false,
       true,
       List.of(),
@@ -246,7 +214,6 @@ enum SlotPolicy {
       true,
       false,
       false,
-      RunNetwork.LEASE,
       SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
       true,
       NodeArtifacts.LEASE_NETWORK),
@@ -261,7 +228,6 @@ enum SlotPolicy {
    */
   PREPARER(
       SlotType.RELEASE,
-      true,
       false,
       false,
       List.of(),
@@ -272,7 +238,6 @@ enum SlotPolicy {
       true,
       true,
       false,
-      RunNetwork.LEASE,
       null,
       false,
       NodeArtifacts.LEASE_NETWORK),
@@ -284,7 +249,6 @@ enum SlotPolicy {
    */
   IMAGE_BUILD(
       SlotType.IMAGE_BUILD,
-      true,
       false,
       true,
       List.of(),
@@ -295,7 +259,6 @@ enum SlotPolicy {
       true,
       false,
       false,
-      RunNetwork.LEASE,
       SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX,
       false,
       NodeArtifacts.LEASE_NETWORK),
@@ -308,7 +271,6 @@ enum SlotPolicy {
    */
   IMAGE_BUILD_GIT(
       SlotType.IMAGE_BUILD,
-      true,
       false,
       false,
       List.of(),
@@ -319,7 +281,6 @@ enum SlotPolicy {
       true,
       false,
       false,
-      RunNetwork.LEASE,
       null,
       false,
       NodeArtifacts.LEASE_NETWORK);
@@ -389,32 +350,20 @@ enum SlotPolicy {
           + "fi\n"
           + "exec tail -f /dev/null\n";
 
-  /** Docker's default network: the one a CI lease runs on. */
-  static final String NETWORK = "bridge";
-
   static final String BUILDKIT_HOST = "BUILDKIT_HOST";
-  static final String QITS_CI_BUILDER_SLOTS = "QITS_CI_BUILDER_SLOTS";
   static final String HOME = "HOME";
   static final String CLAUDE_CONFIG_DIR = "CLAUDE_CONFIG_DIR";
 
   /** The environment keys the policy owns: a spec naming one is refused. */
   static final Set<String> OWNED_ENV =
-      Set.of(BUILDKIT_HOST, QITS_CI_BUILDER_SLOTS, HOME, CLAUDE_CONFIG_DIR);
+      Set.of(BUILDKIT_HOST, HOME, CLAUDE_CONFIG_DIR);
 
   /** A cache volume a type mounts, and where. */
   enum Cache {
     /** The agent maven cache: {@code …_M2_VOLUME} or {@code qits-system-runner-m2-<id8>}. */
     M2("/caches/m2"),
     /** The agent pnpm store: {@code …_PNPM_VOLUME} or {@code qits-system-runner-pnpm-<id8>}. */
-    PNPM("/caches/pnpm"),
-    /** CI's git cache: {@code qits-system-runner-ci-git-<id8>}. */
-    CI_GIT("/cache/git"),
-    /**
-     * CI's qits-ci-daemon cache: {@code qits-system-runner-ci-daemon-<id8>}. qits-ci's lease
-     * bootstrap caches the per-version daemon binary here instead of fetching it on every lease
-     * (qits-1809); the ci-slot image already has a build-owned {@code /caches/ci-daemon} directory.
-     */
-    CI_DAEMON("/caches/ci-daemon");
+    PNPM("/caches/pnpm");
 
     final String target;
 
@@ -425,44 +374,28 @@ enum SlotPolicy {
 
   /**
    * The volumes a lease of a type that has them mounts, as the runner named them: the work volume,
-   * the credential volume and the agent caches for WORKSPACE, DESK and AGENT, the CI caches for CI.
-   * A type never mounts the others' — CI never the credential volume, the agent caches or a work
-   * volume, and WORKSPACE, DESK and AGENT never a CI cache — whatever this record carries. {@code
-   * nodeGit} (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at
-   * {@value #NODE_GIT_TARGET} and CI never; null mounts nothing there. {@code workKey}
+   * and the credential volume and the agent caches for WORKSPACE, DESK and AGENT. {@code nodeGit}
+   * (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at {@value
+   * #NODE_GIT_TARGET}; null mounts nothing there. {@code workKey}
    * (qits-3601) is a RELEASE lease's request, {@code rel-<request>}: its work volume is mounted at
    * {@code /work/<workKey>} too ({@link #workAlias}); null for every other lease.
    */
   record Mounts(
-      String workVolume,
-      String credential,
-      String m2,
-      String pnpm,
-      String ciGit,
-      String ciDaemon,
-      String nodeGit,
-      String workKey) {
+      String workVolume, String credential, String m2, String pnpm, String nodeGit, String workKey) {
 
     /** Without a work key. */
-    Mounts(
-        String workVolume,
-        String credential,
-        String m2,
-        String pnpm,
-        String ciGit,
-        String ciDaemon,
-        String nodeGit) {
-      this(workVolume, credential, m2, pnpm, ciGit, ciDaemon, nodeGit, null);
+    Mounts(String workVolume, String credential, String m2, String pnpm, String nodeGit) {
+      this(workVolume, credential, m2, pnpm, nodeGit, null);
     }
 
     /** The agent types' volumes alone. */
     Mounts(String workVolume, String credential, String m2, String pnpm) {
-      this(workVolume, credential, m2, pnpm, null, null, null, null);
+      this(workVolume, credential, m2, pnpm, null, null);
     }
 
     /** These mounts for the request {@code key}. */
     Mounts withWorkKey(String key) {
-      return new Mounts(workVolume, credential, m2, pnpm, ciGit, ciDaemon, nodeGit, key);
+      return new Mounts(workVolume, credential, m2, pnpm, nodeGit, key);
     }
   }
 
@@ -480,21 +413,9 @@ enum SlotPolicy {
   }
 
   /**
-   * The network a type's lease is created on — the spec's network, the {@code docker create}'s
-   * {@code --network}, before any extra one is joined. Its own value, not a flag, so CI can move to
-   * a network given at the create without the agent types' cell changing.
-   */
-  enum RunNetwork {
-    /** Docker's default {@code bridge}, {@link #NETWORK}. */
-    BRIDGE,
-    /** The runner's own lease network ({@link LeaseNetwork}, qits-2269), named by the caller. */
-    LEASE
-  }
-
-  /**
    * Where a lease of a type gets the node mirror's artifacts addresses (qits-3004, qits-3377): the
-   * one cell where CI and RELEASE both put the node's values into the lease's environment, each
-   * with the values reached from the networks it runs on.
+   * one cell where RELEASE puts the node's values, reached from the lease network, into the
+   * lease's environment.
    */
   enum NodeArtifacts {
     /**
@@ -502,11 +423,6 @@ enum SlotPolicy {
      * /run/qits-node/artifacts.env} themselves.
      */
     SPEC,
-    /**
-     * The node's values in the environment while they are reached from {@code bridge} and the
-     * build network ({@link NodeMirrorPlane#ciArtifacts()}): CI.
-     */
-    CI_NETWORKS,
     /**
      * The node's values in the environment while they are reached from the lease network ({@link
      * NodeMirrorPlane#leaseArtifacts()}): RELEASE, whose steps get no token for the platform's
@@ -522,14 +438,10 @@ enum SlotPolicy {
     }
   }
 
-  /**
-   * The build plane a CI lease joins: its network, the {@code BUILDKIT_HOST} it dials, and the
-   * width of the target-wide build gate it is handed as {@code QITS_CI_BUILDER_SLOTS}.
-   */
-  record Build(String network, String buildkitHost, int builderSlots) {}
+  /** The build plane an IMAGE_BUILD lease joins: its network and the {@code BUILDKIT_HOST} it dials. */
+  record Build(String network, String buildkitHost) {}
 
   final SlotType type;
-  final boolean enabled;
   final boolean credentialHome;
   final boolean workVolume;
   final List<Cache> caches;
@@ -540,14 +452,12 @@ enum SlotPolicy {
   final boolean init;
   final boolean restartUnlessStopped;
   final boolean nodeGit;
-  final RunNetwork runNetwork;
   final String workKeyPrefix;
   final boolean step;
   final NodeArtifacts nodeArtifacts;
 
   SlotPolicy(
       SlotType type,
-      boolean enabled,
       boolean credentialHome,
       boolean workVolume,
       List<Cache> caches,
@@ -558,12 +468,10 @@ enum SlotPolicy {
       boolean init,
       boolean restartUnlessStopped,
       boolean nodeGit,
-      RunNetwork runNetwork,
       String workKeyPrefix,
       boolean step,
       NodeArtifacts nodeArtifacts) {
     this.type = type;
-    this.enabled = enabled;
     this.credentialHome = credentialHome;
     this.workVolume = workVolume;
     this.caches = caches;
@@ -574,7 +482,6 @@ enum SlotPolicy {
     this.init = init;
     this.restartUnlessStopped = restartUnlessStopped;
     this.nodeGit = nodeGit;
-    this.runNetwork = runNetwork;
     this.workKeyPrefix = workKeyPrefix;
     this.step = step;
     this.nodeArtifacts = nodeArtifacts;
@@ -630,7 +537,6 @@ enum SlotPolicy {
   /** The policy of {@code type}. */
   static SlotPolicy of(SlotType type) {
     return switch (type) {
-      case CI -> CI;
       case WORKSPACE -> WORKSPACE;
       case DESK -> DESK;
       case AGENT -> AGENT;
@@ -646,15 +552,11 @@ enum SlotPolicy {
 
   /**
    * Why a RUNNING {@code entry} may not run under this policy, as the {@code FAILED} detail; empty
-   * when it may. In this order: a type this runner version does not run, an image outside the
-   * type's prefix, no user or root, a policy-owned environment key, a missing or misshapen work
+   * when it may. In this order: an image outside the type's prefix, no user or root, a policy-owned environment key, a missing or misshapen work
    * key. A RELEASE spec without a step script is no longer refused (qits-3601): it is a lease the
    * owner runs commands in. Legacy adoption's names are {@link LegacyAdoption}'s.
    */
   Optional<String> refusal(LeaseEntry entry, SlotImages images) {
-    if (!enabled) {
-      return Optional.of(SystemRunnerProtocol.CI_NOT_ENABLED);
-    }
     LeaseSpec spec = entry.spec();
     String prefix = images.of(type);
     if (prefix == null || prefix.isBlank()) {
@@ -799,17 +701,17 @@ enum SlotPolicy {
   /**
    * The driver's spec of a lease container under this policy. Only for an entry {@link #refusal}
    * passed. A RELEASE spec without a step script is held open ({@link #HOLD_WRAPPER}, qits-3601).
-   * The spec's network is {@link #runNetwork}'s — the lease network for WORKSPACE, DESK and
-   * AGENT (qits-2269), {@code bridge} for CI — the {@code docker create}'s {@code --network}, with
-   * no extra network and no resolver: a CI lease's build network is {@link #networks}' and joined
+   * The spec's network is the lease network (qits-2269), the {@code docker create}'s {@code
+   * --network}, with no extra network and no resolver: an IMAGE_BUILD lease's build network is
+   * {@link #networks}' and joined
    * by the runner's own connect ({@link BuildPlane#connect}) between the create and the start
    * (qits-2270), and {@code qits-private} with qits-dns's VIP as first resolver is {@link
    * PlatformDns}'s, added to this spec just before the create where the node's daemon has the
    * overlay (qits-2062, qits-3261).
    *
    * @param leaseNetwork {@link LeaseNetwork#name()}; may be null for a type that does not run on it
-   * @throws IllegalStateException for a policy this runner version does not run, a CI lease
-   *     without its build plane, or a type on the lease network without its name
+   * @throws IllegalStateException for a lease that dials the build plane without it, or without
+   *     the lease network's name
    */
   ContainerSpec containerSpec(
       String name, LeaseSpec spec, Mounts mounts, Build build, String leaseNetwork) {
@@ -819,14 +721,14 @@ enum SlotPolicy {
   /**
    * {@link #containerSpec(String, LeaseSpec, Mounts, Build, String)}, with the node mirror's
    * artifacts values (qits-3004) in place of the spec's own for a type whose {@link
-   * #nodeArtifacts} puts them in the environment (CI, and RELEASE since qits-3377) — only a key the
+   * #nodeArtifacts} puts them in the environment (RELEASE since qits-3377) — only a key the
    * spec sets, so a spec that names no {@code QITS_NPM_PROXY_URL} still names none. When the
    * node's {@code GOPROXY} replaces the spec's, the lease also gets {@link
-   * NodeMirrorPlane#CI_GOPROXY} with the same value (qits-3308): the Go origin checks of qits-ci
-   * and qits-release accept a plain {@code http} entry only when it is one of that variable's, so
-   * only the runner may set it, and a spec's own is dropped on both types. {@link
+   * NodeMirrorPlane#NODE_GOPROXY} with the same value (qits-3308): the Go origin check of
+   * qits-release accepts a plain {@code http} entry only when it is one of that variable's, so
+   * only the runner may set it, and a spec's own is dropped. {@link
    * NodeMirrorPlane#NODE_GIT_URL} is added, not replaced, when the values carry it (RELEASE while
-   * the git routing is written, qits-3377), and a spec's own is dropped on CI and RELEASE.
+   * the git routing is written, qits-3377), and a spec's own is dropped.
    * WORKSPACE, DESK and AGENT ignore the node's values: they read {@code /run/qits-node/*}
    * themselves, so their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
    * PlatformDns}'s additions: a running lease keeps the URLs it was created with.
@@ -897,9 +799,6 @@ enum SlotPolicy {
       Map<String, String> nodeGitEnv,
       ImageBuild imageBuild,
       String builderRegistries) {
-    if (!enabled) {
-      throw new IllegalStateException(SystemRunnerProtocol.CI_NOT_ENABLED);
-    }
     if (injectsBuildkitHost && (build == null || build.buildkitHost() == null)) {
       throw new IllegalStateException("a " + type + " lease needs its build plane");
     }
@@ -928,7 +827,7 @@ enum SlotPolicy {
         .forEach(
             (key, value) -> {
               if (nodeValues
-                  && (NodeMirrorPlane.CI_GOPROXY.equals(key)
+                  && (NodeMirrorPlane.NODE_GOPROXY.equals(key)
                       || NodeMirrorPlane.NODE_GIT_URL.equals(key))) {
                 return;
               }
@@ -946,7 +845,7 @@ enum SlotPolicy {
                   nodeValues && nodeArtifacts.containsKey(key) ? nodeArtifacts.get(key) : value);
             });
     if (nodeValues && spec.env().containsKey("GOPROXY") && nodeArtifacts.containsKey("GOPROXY")) {
-      b.env(NodeMirrorPlane.CI_GOPROXY, nodeArtifacts.get("GOPROXY"));
+      b.env(NodeMirrorPlane.NODE_GOPROXY, nodeArtifacts.get("GOPROXY"));
     }
     if (nodeValues && nodeArtifacts.containsKey(NodeMirrorPlane.NODE_GIT_URL)) {
       // qits-3377: not a spec key replaced but one the runner adds, only while the git routing is
@@ -973,7 +872,6 @@ enum SlotPolicy {
     }
     if (injectsBuildkitHost) {
       b.env(BUILDKIT_HOST, build.buildkitHost());
-      b.env(QITS_CI_BUILDER_SLOTS, String.valueOf(build.builderSlots()));
     }
     if (workVolume) {
       b.mount(mounts.workVolume(), WORKSPACE_TARGET);
@@ -1004,8 +902,6 @@ enum SlotPolicy {
           switch (cache) {
             case M2 -> mounts.m2();
             case PNPM -> mounts.pnpm();
-            case CI_GIT -> mounts.ciGit();
-            case CI_DAEMON -> mounts.ciDaemon();
           };
       if (volume != null) {
         b.shared(volume, cache.target);
@@ -1022,41 +918,29 @@ enum SlotPolicy {
 
   /**
    * Whether a lease of this type mounts the credential volume or an agent cache — the node volumes
-   * an operator may name externally. CI mounts none of them.
+   * an operator may name externally.
    */
   boolean agentVolumes() {
     return credentialHome || caches.contains(Cache.M2) || caches.contains(Cache.PNPM);
   }
 
   /**
-   * The network a lease of this type is created on: {@code leaseNetwork} for
-   * WORKSPACE, DESK and AGENT, {@code bridge} for CI.
+   * The network a lease of this type is created on: {@code leaseNetwork}, for every type
+   * (qits-2269). A lease found elsewhere — a container from before qits-2269, on {@code bridge} —
+   * is reported stale until the owner refreshes it.
    *
-   * @throws IllegalStateException for a type on the lease network when it is not named
+   * @throws IllegalStateException when the lease network is not named
    */
   String runNetwork(String leaseNetwork) {
-    return switch (runNetwork) {
-      case BRIDGE -> NETWORK;
-      case LEASE -> {
-        if (leaseNetwork == null || leaseNetwork.isBlank()) {
-          throw new IllegalStateException("a " + type + " lease needs its lease network");
-        }
-        yield leaseNetwork;
-      }
-    };
-  }
-
-  /**
-   * Whether this type runs on the lease network: a lease of it found elsewhere — a container from
-   * before qits-2269, on {@code bridge} — is reported stale until the owner refreshes it.
-   */
-  boolean onLeaseNetwork() {
-    return runNetwork == RunNetwork.LEASE;
+    if (leaseNetwork == null || leaseNetwork.isBlank()) {
+      throw new IllegalStateException("a " + type + " lease needs its lease network");
+    }
+    return leaseNetwork;
   }
 
   /**
    * The networks this policy puts a lease of this type on: the create's ({@link #runNetwork}, the
-   * spec's at {@code docker create}) and for CI the build network joined before the start. {@code qits-private},
+   * spec's at {@code docker create}) and for IMAGE_BUILD the build network joined before the start. {@code qits-private},
    * where the node has the overlay, is {@link PlatformDns}'s and not listed here.
    */
   List<String> networks(Build build, String leaseNetwork) {

@@ -40,7 +40,7 @@ import org.jboss.logging.Logger;
  * <ul>
  *   <li><b>RUNNING</b>, refused by its policy or its {@code adopt} ({@link SlotPolicy#refusal},
  *       {@link LegacyAdoption#refusal}) → {@code FAILED}, the node untouched;
- *   <li><b>RUNNING</b>, no container, its image (or a CI lease's builder image) not on the node →
+ *   <li><b>RUNNING</b>, no container, its image (or an IMAGE_BUILD lease's builder image) not on the node →
  *       {@code STARTING}, {@code pulling <image> since <instant>}: the pull is started on {@link
  *       ImagePulls}, off the converge lock, and the convergence returns at once; the pull's end
  *       converges the estate again. A failed pull is {@code FAILED} with docker's words;
@@ -67,10 +67,9 @@ import org.jboss.logging.Logger;
  *   <li><b>ENDED</b> → {@code stop}, {@code rm}; the work volume stays until a purge names it.
  * </ul>
  *
- * <p><b>A WORKSPACE, DESK or AGENT lease runs on the lease network</b> ({@link LeaseNetwork},
- * qits-2269), made sure of before each of their {@code docker create}s and named as the create's
- * {@code --network} — one that cannot be made fails the lease with docker's words, never falling
- * back to {@code bridge}; <b>only a CI lease is on {@code bridge}</b>. Where the node's daemon has
+ * <p><b>Every lease runs on the lease network</b> ({@link LeaseNetwork}, qits-2269), made sure of
+ * before each {@code docker create} and named as the create's {@code --network} — one that cannot
+ * be made fails the lease with docker's words, never falling back to {@code bridge}. Where the node's daemon has
  * the {@code qits-private} overlay (the platform host), a lease is also on it with qits-dns's VIP as
  * its first resolver ({@link PlatformDns}, qits-3261): asked just before each create, and joined
  * ({@code ContainerSpec.extraNetworks}, {@code --dns}) after the {@code docker create} and before
@@ -87,18 +86,14 @@ import org.jboss.logging.Logger;
  * stale against the node's choice now ({@link NodeResolvers}), and refreshed only by the owner
  * through the lease's generation (qits-2091).
  *
- * <p><b>A CI lease</b> starts the target's {@link BuildPlane} first (on the first one, and
- * re-checked on every later one), makes the CI caches labelled, runs with {@code BUILDKIT_HOST}
- * injected, and is joined to the build network with a {@code docker network connect} of the
- * runner's own ({@link BuildPlane#connect}) — the build network is the runner's, created and
- * checked by it, so its membership stays beside it. The join comes after the {@code docker create}
- * and before the {@code docker start} (qits-2270): on a tunnel node the lease's {@code bridge} alone
- * would give it the tunnel's resolver and a public one side by side, and musl in the ci-slot image
- * asks both at once, so a lease started before the join could resolve a private app to the public
- * edge. Joined first, it only ever sees docker's embedded DNS, which asks them in order. A connect
- * that fails removes the container again and fails the lease, so a CI container never runs without
- * its builder. It mounts no
- * external node volume, so none is asked after.
+ * <p><b>An IMAGE_BUILD lease</b> starts the target's {@link BuildPlane} first (on the first one,
+ * and re-checked on every later one), runs with {@code BUILDKIT_HOST} injected, and is joined to
+ * the build network with a {@code docker network connect} of the runner's own ({@link
+ * BuildPlane#connect}) — the build network is the runner's, created and checked by it, so its
+ * membership stays beside it. The join comes after the {@code docker create} and before the {@code
+ * docker start} (qits-2270). A connect that fails removes the container again and fails the lease,
+ * so such a container never runs without its builder. It mounts no external node volume, so none
+ * is asked after.
  *
  * <p>The hash is the server's, carried on the frame and written to the label as is: the runner
  * never computes one, so the two can never disagree about a canonical form.
@@ -379,7 +374,7 @@ final class LeaseLauncher {
   }
 
   /**
-   * Empty when the lease's image — and a CI lease's builder image — are on the node; else {@code
+   * Empty when the lease's image — and an IMAGE_BUILD lease's builder image — are on the node; else {@code
    * STARTING} while a pull runs — {@code pulling <image> since <instant>}, the lease image's pull
    * before the builder's — or {@code FAILED} with docker's words. Never waits on a pull: both are
    * started together, on {@link ImagePulls}, and the convergence moves on.
@@ -424,14 +419,6 @@ final class LeaseLauncher {
   void warm(String image, RunnerSession session) {
     if (!NodeImages.present(docker, image)) {
       pulls.warm(image, () -> session.registry().pull(image));
-    }
-  }
-
-  /** Start pulling the builder image when it is not on the node: the pre-pull at the {@code Ack}. */
-  void prefetchBuilder() {
-    BuildPlane plane = buildPlane.get();
-    if (!plane.imagePresent()) {
-      pulls.prefetch(plane.image(), plane::pullImage);
     }
   }
 
@@ -506,8 +493,7 @@ final class LeaseLauncher {
     if (policy.buildNetwork) {
       plane = buildPlane.get();
       build =
-          new SlotPolicy.Build(
-              plane.names().network(), plane.names().address(), plane.concurrentBuilds());
+          new SlotPolicy.Build(plane.names().network(), plane.names().address());
     }
     // qits-3601: the entry's memory, when it has one, replaces the spec's, so a recreate keeps a
     // resize; swap is docker's default for it, twice the memory, as docker update sets it
@@ -639,20 +625,15 @@ final class LeaseLauncher {
         return failed(leaseId, "the build plane is not up: " + brief(notUp.get()));
       }
     }
-    if (policy.onLeaseNetwork()) {
-      // Made sure of at every create, so one removed by hand is made again; no bridge fallback,
-      // which would bring back the resolv.conf the lease network exists to avoid (qits-2269).
-      Optional<String> noNetwork = leaseNetwork.ensure();
-      if (noNetwork.isPresent()) {
-        return failed(leaseId, brief(noNetwork.get()));
-      }
+    // Made sure of at every create, so one removed by hand is made again; no bridge fallback,
+    // which would bring back the resolv.conf the lease network exists to avoid (qits-2269).
+    Optional<String> noNetwork = leaseNetwork.ensure();
+    if (noNetwork.isPresent()) {
+      return failed(leaseId, brief(noNetwork.get()));
     }
     // A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
     List<String> nodeVolumes =
-        new ArrayList<>(
-            policy.agentVolumes()
-                ? volumes.owned()
-                : policy.caches.isEmpty() ? List.of() : volumes.ciCaches());
+        new ArrayList<>(policy.agentVolumes() ? volumes.owned() : List.of());
     if (policy.nodeGit) {
       // qits-3003: made here too, labelled, so the -v never makes it unlabelled
       nodeVolumes.add(volumes.nodeGit());
@@ -710,7 +691,7 @@ final class LeaseLauncher {
    * <p>The order is the fix. A container on {@code bridge} alone has the {@code --dns} servers in
    * its {@code /etc/resolv.conf} as they are. Once it is on a second, user-defined network, docker
    * writes {@code 127.0.0.11} there: its embedded DNS, which asks the servers in order. A container
-   * started before the join runs with the raw list for a moment. musl (the ci-slot image) asks all
+   * started before the join runs with the raw list for a moment. musl asks all
    * servers at once and takes the first answer, so a public upstream could answer a private name
    * with the public edge. Joined before the start, the process only ever sees the embedded DNS.
    *

@@ -34,18 +34,18 @@ import org.jboss.logging.Logger;
  *       in quarantine.
  *   <li>{@code session} — {@link DefaultHealthChecks#session()}: {@code data: {connected,
  *       connectedSince, slots, held}}. Read-only.
- *   <li>{@code buildkit} — the target's builder runs under the stamp the next CI lease would start
+ *   <li>{@code buildkit} — the target's builder runs under the stamp the next image build lease would start
  *       it with; {@code data: {container, presence, state, stamp, configuredStamp, resolvers,
  *       address, image, stateVolume}}. Read-only ({@link BuildPlane#builder()}); never started from
- *       here. A builder never created is <b>ok</b>: it comes up on the first CI lease. A stale
- *       stamp is <b>ok</b> too, with {@code stale: true}: the next CI lease replaces it, and a
- *       failure would quarantine the target out of the very CI lease that does (qits-2090). A
+ *       here. A builder never created is <b>ok</b>: it comes up on the first image build lease. A stale
+ *       stamp is <b>ok</b> too, with {@code stale: true}: the next image build lease replaces it, and a
+ *       failure would quarantine the target out of the very image build lease that does (qits-2090). A
  *       stopped builder or a foreign container under its name fails. {@code resolvers} is
  *       {@link BuildPlane#resolvers()}, the node tunnel's answer the builder is (or would be)
  *       started with.
  *   <li>{@code network} — the build network exists; {@code data: {network, presence, driver,
  *       builder}}. Missing is ok while no builder was ever created, and fails once one exists: a
- *       builder whose network went is one no CI lease can reach.
+ *       builder whose network went is one no image build lease can reach.
  *   <li>{@code resolvers} (qits-2090) — never probes anything; {@code data: {own}}, the {@code
  *       nameserver} addresses of the runner's own {@code resolv.conf}, in order. Read-only, and
  *       <b>always ok</b>: it reports what this runner itself (not its builder) resolves through, so
@@ -112,7 +112,7 @@ final class TargetHealthChecks {
     return switch (builder.presence()) {
       case ABSENT ->
           RunnerHealthCheck.Result.ok(
-              "not started yet: no CI lease on this target has needed " + container, data);
+              "not started yet: no image build lease on this target has needed " + container, data);
       case UNKNOWN ->
           RunnerHealthCheck.Result.failed(
               "docker did not answer an inspect of " + container + ": " + builder.detail(), data);
@@ -122,16 +122,16 @@ final class TargetHealthChecks {
                   + container
                   + " exists and is not this runner's builder (it has no "
                   + plane.stampLabel()
-                  + " label); a CI lease here will refuse it",
+                  + " label); an image build lease here will refuse it",
               data);
       case PRESENT -> {
         if (!"running".equals(builder.status())) {
           yield RunnerHealthCheck.Result.failed(
-              container + " is " + builder.status() + "; the next CI lease starts it", data);
+              container + " is " + builder.status() + "; the next image build lease starts it", data);
         }
         if (!configured.equals(builder.stamp())) {
-          // Ok, not failed (qits-2090): the next CI lease replaces it, and a failed check
-          // quarantines the target, which then is granted no CI lease to replace it with. The
+          // Ok, not failed (qits-2090): the next image build lease replaces it, and a failed check
+          // quarantines the target, which then is granted no image build lease to replace it with. The
           // stamp moves with an image bump and with the node tunnel coming or going.
           data.put("stale", true);
           yield RunnerHealthCheck.Result.ok(
@@ -140,7 +140,7 @@ final class TargetHealthChecks {
                   + builder.stamp()
                   + " but the configuration is "
                   + configured
-                  + "; the next CI lease replaces it",
+                  + "; the next image build lease replaces it",
               data);
         }
         data.put("stale", false);
@@ -174,7 +174,7 @@ final class TargetHealthChecks {
                     + plane.names().builder()
                     + " is "
                     + builder.presence().name().toLowerCase(Locale.ROOT)
-                    + "; the next CI lease recreates it",
+                    + "; the next image build lease recreates it",
                 data);
       }
     };
@@ -209,14 +209,13 @@ final class TargetHealthChecks {
             : ", not in the builder's toml");
   }
 
-  /** {@code , artifacts on, routed (CI too)} — or nothing while the artifacts option is off. */
+  /** {@code , artifacts routed to the mirror} — or nothing while the artifacts option is off. */
   private static String artifacts(Object data) {
     if (!(data instanceof Map<?, ?> artifacts) || !Boolean.TRUE.equals(artifacts.get("on"))) {
       return "";
     }
     return ", artifacts "
-        + (Boolean.TRUE.equals(artifacts.get("routed")) ? "routed to the mirror" : "not routed")
-        + (Boolean.TRUE.equals(artifacts.get("ciRouted")) ? " (CI too)" : "");
+        + (Boolean.TRUE.equals(artifacts.get("routed")) ? "routed to the mirror" : "not routed");
   }
 
   static RunnerHealthCheck.Result login(LoginState last) {

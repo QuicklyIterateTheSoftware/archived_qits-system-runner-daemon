@@ -4,11 +4,11 @@ package eu.wohlben.qits.systemrunner.protocol;
  * What kind of work a lease is, and so which fixed policy the runner applies to its container
  * (mounts, user, networks, init, restart, capabilities, removal). Spelled on the wire as the
  * constant's name. A value this version does not know is a refusal, never a guess: the policy is
- * the boundary, and an unknown type has none.
+ * the boundary, and an unknown type has none. The one exception is {@code CI}, removed with
+ * qits-ci (qits-4010): the codec drops a lease of it from an {@code estate} ({@link
+ * SystemRunnerCodec}).
  */
 public enum SlotType {
-  /** A CI step: qits-ci's run. */
-  CI,
   /** A coding workspace: qits-workspaces' row, its work volume {@code ws-<rowId>}. */
   WORKSPACE,
   /** A project front desk: qits-projects' desk, its work volume {@code desk-<deskId>}. */

@@ -219,7 +219,7 @@ class MemorySamplerTest {
 
   @Test
   void theBuilderGatesWidthIsReportedBesideItsCap() throws IOException {
-    // qits-2568: the width placement caps the image-building CI leases by, configuration too.
+    // qits-2568: the width placement caps the image-building leases by, configuration too.
     MemorySampler nothingElse =
         new MemorySampler(
             new CgroupSettings(tmp.resolve("not-bound"), tmp.resolve("no-vmstat")), null, 1);
@@ -436,7 +436,7 @@ class MemorySamplerTest {
     List<LeaseContainers.Seen> both =
         List.of(
             seen("a", ID1, "running", "IMAGE_BUILD"),
-            seen("b", ID2, "running", "CI"),
+            seen("b", ID2, "running", "IMAGE_BUILD"),
             seen("ws", ID3, "running", "WORKSPACE"));
     sampler.sample(both);
 
@@ -486,10 +486,9 @@ class MemorySamplerTest {
   }
 
   @Test
-  void onlyCiAndImageBuildDialTheBuilder() {
-    assertTrue(MemorySampler.dialsBuilder("CI"));
+  void onlyImageBuildDialsTheBuilder() {
     assertTrue(MemorySampler.dialsBuilder("IMAGE_BUILD"));
-    for (String other : List.of("WORKSPACE", "DESK", "AGENT", "RELEASE", "NOPE")) {
+    for (String other : List.of("WORKSPACE", "DESK", "AGENT", "RELEASE", "CI", "NOPE")) {
       assertFalse(MemorySampler.dialsBuilder(other), other);
     }
     assertFalse(MemorySampler.dialsBuilder(null));
@@ -631,7 +630,7 @@ class MemorySamplerTest {
   }
 
   private static LeaseContainers.Seen running(String leaseId, String id) {
-    return new LeaseContainers.Seen(id, leaseId, "running", 0, "CI", "h", null, null);
+    return new LeaseContainers.Seen(id, leaseId, "running", 0, "IMAGE_BUILD", "h", null, null);
   }
 
   private static LeaseContainers.Seen seen(String leaseId, String id, String status, String type) {
@@ -640,6 +639,6 @@ class MemorySamplerTest {
   }
 
   private static LeaseContainers.Seen exited(String leaseId, String id) {
-    return new LeaseContainers.Seen(id, leaseId, "exited", 137, "CI", "h", null, true);
+    return new LeaseContainers.Seen(id, leaseId, "exited", 137, "IMAGE_BUILD", "h", null, true);
   }
 }

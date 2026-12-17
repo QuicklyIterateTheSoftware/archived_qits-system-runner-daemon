@@ -3,7 +3,7 @@
 The **qits target runner**: a container you start on any Linux machine with docker so that machine
 becomes an **execution target** of qits-system — a host with typed slots that runs the **leases**
 qits-system allocates it: coding workspaces (qits-workspaces) and project front desks
-(qits-projects), CI runs (qits-ci) and release steps (qits-release), one lease per run. It registers once, holds one outbound
+(qits-projects), release steps and image builds (qits-release), one lease per run. It registers once, holds one outbound
 connection to qits-system's own host, `system.qits.<domain>`, and keeps every lease it is told
 about converged as a plain `docker run` container on this machine, under its slot type's fixed
 policy.
@@ -39,8 +39,8 @@ Every name the runner uses is derived from these roots (`SystemRunnerProtocol`, 
 The server's `estate` is the whole desired state of this target, and the runner converges every
 lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
 
-- **RUNNING, no container, its image not here** — reported `STARTING` while the image (and, for a
-  CI lease, the builder's image) is pulled in the background (`ImagePulls`: at most two pulls at
+- **RUNNING, no container, its image not here** — reported `STARTING` while the image (and, for an
+  IMAGE_BUILD lease, the builder's image) is pulled in the background (`ImagePulls`: at most two pulls at
   once, one per image), under the runner's own registry login, never your docker config. The pull
   never holds the convergence: ends, other leases and the inventory go on at once, and the pull's
   end converges the estate again. A failed pull is `FAILED` with docker's words.
@@ -99,7 +99,7 @@ read-only); without it every cgroup-derived fact is null, never an error.
   (cgroupfs), else from a directory naming the container id at most three levels down. An `EXITED`
   lease keeps the last values read while it ran — its cgroup is gone — plus docker's `OOMKilled`
   as `oomKilled`.
-- **A kill inside a lease's image build** (qits-3739): a CI or IMAGE_BUILD lease's `RUN` steps run
+- **A kill inside a lease's image build** (qits-3739): an IMAGE_BUILD lease's `RUN` steps run
   in the target's builder, not its container — buildkitd's runc worker puts each in
   `/buildkit/<exec id>` of its own cgroup namespace, so on the host
   `system.slice/docker-<builder>.scope/buildkit/<exec id>` (cgroupfs:
@@ -117,8 +117,8 @@ read-only); without it every cgroup-derived fact is null, never an error.
   cgroup is always `max`), and `node.builderMemoryBytes` (qits-2503: the shared builder's
   `--memory` cap — the node's release memory the `Ack` names, else `_BUILDER_CONCURRENT_BUILDS` × 8
   GiB, qits-3957 — configuration, reported whether or not the builder exists, because its builds
-  run outside every lease's cap), and `node.builderConcurrentBuilds` (qits-2568: the builder gate's
-  width, as many 8 GiB builds as that cap holds, qits-3957 — placement lets at most that many plus one image-building CI leases onto the target). Last,
+  run outside every lease's cap), and `node.builderConcurrentBuilds` (qits-2568: how many 8 GiB
+  builds that cap holds, qits-3957 — placement lets at most that many plus one image-building leases onto the target). Last,
   `node.memoryAvailableBytes` (qits-2844: `/proc/meminfo`'s `MemAvailable`), `node.swapTotalBytes`
   and `node.swapFreeBytes` (`/proc/meminfo`'s `SwapTotal` and `SwapFree`), and
   `node.memoryPressureFullAvg300` (`/proc/pressure/memory`'s `full` line's `avg300=`) — so the
@@ -190,36 +190,38 @@ Reading them:
 A spec carries an image, an environment, a user and limits — nothing else. Everything below is
 fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 
-| | CI | WORKSPACE | DESK | AGENT | RELEASE |
-|---|---|---|---|---|---|
-| image must start with | `Ack.slotImages.ci` | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.agent` | `Ack.slotImages.release`, as a directory: `…/qits/build-images` admits `…/qits/build-images/<name>:<tag>` |
-| user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
-| `/claude-home` | never | credential volume, rw | credential volume, rw | credential volume, rw | never |
-| `/workspace` | container filesystem | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) | work volume (`rel-<request>`) |
-| caches | `ci-git` → `/cache/git`, `ci-daemon` → `/caches/ci-daemon`; no shared dependency cache (qits-3419, qits-3463) | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE | none |
-| `/run/qits-node` | never | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
-| networks | `bridge` + the build network, + `qits-private` on the platform host | the lease network, + `qits-private` on the platform host | as WORKSPACE | as WORKSPACE | as WORKSPACE |
-| resolvers | the node's; qits-dns's VIP first on the platform host (no list there: the lease fails), else `100.96.0.1` first where the node tunnel answers — and the builder the CI lease dials gets `100.96.0.1` first too where the node tunnel answers | as CI, without the builder | as WORKSPACE | as WORKSPACE | as WORKSPACE |
-| artifacts addresses | the node mirror's in place of the spec's, reached from `bridge` and the build network (see "The artifacts routing") | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
-| `QITS_NODE_GOPROXY` | the runner's, with the node's `GOPROXY`; a spec's own dropped | the spec's | as WORKSPACE | as WORKSPACE | as CI |
-| `QITS_NODE_GIT_URL` | never; a spec's own dropped | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
-| `/qits-node-git` (qits-3545) | never | never | never | never | the entry's repository's objects, read-only, while the mirror holds it; the preparer the whole git mirror (see "The mirror's objects, borrowed") |
-| `BUILDKIT_HOST` | injected | never | never | never | never |
-| command | the image's | the image's | the image's | the image's | the step script, once (see "Release steps") |
-| cap-drop ALL, no-new-privileges | yes, yes | no, no | no, no | no, no | yes, yes |
-| `--init` | yes | no | yes | yes | yes |
-| restart | no | no | unless-stopped | unless-stopped | no |
-| on ENDED | container removed | container removed, work volume kept | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| | WORKSPACE | DESK | AGENT | RELEASE |
+|---|---|---|---|---|
+| image must start with | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.agent` | `Ack.slotImages.release`, as a directory: `…/qits/build-images` admits `…/qits/build-images/<name>:<tag>` |
+| user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
+| `/claude-home` | credential volume, rw | credential volume, rw | credential volume, rw | never |
+| `/workspace` | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) | work volume (`rel-<request>`) |
+| caches | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE | none |
+| `/run/qits-node` | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
+| networks | the lease network, + `qits-private` on the platform host | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| resolvers | the node's; qits-dns's VIP first on the platform host (no list there: the lease fails), else `100.96.0.1` first where the node tunnel answers | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| artifacts addresses | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
+| `QITS_NODE_GOPROXY` | the spec's | as WORKSPACE | as WORKSPACE | the runner's, with the node's `GOPROXY`; a spec's own dropped |
+| `QITS_NODE_GIT_URL` | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
+| `/qits-node-git` (qits-3545) | never | never | never | the entry's repository's objects, read-only, while the mirror holds it; the preparer the whole git mirror (see "The mirror's objects, borrowed") |
+| `BUILDKIT_HOST` | never | never | never | never |
+| command | the image's | the image's | the image's | the step script, once (see "Release steps") |
+| cap-drop ALL, no-new-privileges | no, no | no, no | no, no | yes, yes |
+| `--init` | no | yes | yes | yes |
+| restart | no | unless-stopped | unless-stopped | no |
+| on ENDED | container removed, work volume kept | as WORKSPACE | as WORKSPACE | as WORKSPACE |
 
-CI and RELEASE side by side (qits-3377, `SlotPolicy.NodeArtifacts`): both get the node mirror's
-artifacts addresses in their environment, so neither needs a token to read dependencies. Only CI
-gets the build plane (`BUILDKIT_HOST`, `QITS_CI_BUILDER_SLOTS`, the build network) and the shared
-`ci-git` and `ci-daemon` caches. RELEASE gets no shared cache: every CI lease writes those, so a
-branch build could plant there what a release then reads; its dependency caches are on the
-request's own volume under `/workspace/cache`. Neither gets a token or client secret from the
-runner: its environment is the spec's, plus the cells above.
+RELEASE (qits-3377, `SlotPolicy.NodeArtifacts`) gets the node mirror's artifacts addresses in its
+environment, so it needs no token to read dependencies. It gets no shared cache: a branch build
+could plant there what a release then reads; its dependency caches are on the request's own volume
+under `/workspace/cache`. It gets no token or client secret from the runner: its environment is the
+spec's, plus the cells above. An IMAGE_BUILD lease (qits-3379) is RELEASE's hardening and network
+plus the build plane: `BUILDKIT_HOST` and the build network, and the builder the lease dials gets
+`100.96.0.1` first too where the node tunnel answers. The CI slot type is removed (qits-4010): an
+`estate` lease of it from an older qits-system is dropped, and the `Ack`'s `slotImages.ci` is
+ignored.
 
-Only a CI lease is created on `bridge`; a WORKSPACE, DESK or AGENT lease is created on the **lease network**
+Every lease is created on the **lease network**
 `qits-system-runner-leases-<id8>` (qits-2269, `LeaseNetwork`), a bridge of the runner's own,
 owner-labelled, with `com.docker.network.bridge.enable_icc=false` so two leases never reach each
 other over it. On docker's default `bridge` a lease's `--dns` servers go straight into its
@@ -304,12 +306,11 @@ the unit. An answer put back is not tried again by this process. The restart dro
 few seconds, once per change.
 
 Off the platform host a lease resolves private names through the **node tunnel** (qits-2068,
-`NodeTunnel`): where the target's host runs the node tunnel, the runner's container — on `bridge`,
-like a CI lease — reaches the tunnel's DNS address `100.96.0.1` (qits-gateway, forwarding to
+`NodeTunnel`): where the target's host runs the node tunnel, the runner's container — on `bridge` —
+reaches the tunnel's DNS address `100.96.0.1` (qits-gateway, forwarding to
 qits-dns). At every create the runner sends one UDP `A` query for the host of its
 own server URL (`QITS_SYSTEM_RUNNER_URL`) to `100.96.0.1:53`, waiting one second; only a NOERROR
-reply with the query's id counts. Then the lease stays on its run network alone (the lease network,
-or `bridge` for CI), with no extra network, and gets `--dns 100.96.0.1` followed by the runner's own
+reply with the query's id counts. Then the lease stays on its run network alone (the lease network), with no extra network, and gets `--dns 100.96.0.1` followed by the runner's own
 upstreams, read exactly as above without
 `100.96.0.1` itself. Silence, REFUSED or any other answer runs the lease with the node's resolvers,
 as before, with a DEBUG line; an answering tunnel and no upstream is the same with a WARN. A lease
@@ -339,7 +340,7 @@ containers, each time asked afresh:
   builder without it keeps exactly the stamp it had and is not recreated by this change. On the
   build network docker's embedded DNS (`127.0.0.11`, the toml's `[dns]`) forwards to those servers,
   so buildkitd and its `RUN` steps resolve private names through the tunnel. The tunnel coming or
-  going changes the stamp, and the next CI lease replaces the builder exactly as a bumped image
+  going changes the stamp, and the next image build lease replaces the builder exactly as a bumped image
   does (`docker rm -f`, the state volume kept) — a build in flight on the old builder at that moment
   loses its builder and fails.
 
@@ -355,26 +356,21 @@ The known limits:
 - **While the tunnel is down**, the runner's own container and a builder started with the tunnel's
   resolvers first wait out a timeout on `100.96.0.1` before they get the public answer — about 5 s
   in the runner's Netty resolver, about 4 s in docker's embedded DNS on the build network — until
-  the next rollover or the next CI lease's `ensure` decides without the tunnel.
+  the next rollover or the next image build lease's `ensure` decides without the tunnel.
 - **The tunnel's MTU is 1380**, against `bridge`'s 1500: large packets through it rely on path MTU
   discovery.
 
-A CI lease gets `BUILDKIT_HOST=tcp://qits-system-runner-buildkitd-<id8>:1234`, mounts the CI caches
-and nothing else — **never the credential volume, the agent caches or a work volume** — and is
-joined to the build network with the runner's own `docker network connect` (`BuildPlane.connect`);
+An IMAGE_BUILD lease gets `BUILDKIT_HOST=tcp://qits-system-runner-buildkitd-<id8>:1234` — **never
+the credential volume or the agent caches** — and is joined to the build network with the runner's own `docker network connect` (`BuildPlane.connect`);
 a connect that fails removes the container again and fails the lease.
 
 **Every network is joined before the lease starts** (qits-2270): the runner makes the container
 with `docker create`, joins `qits-private` and the build network with `docker network connect`,
-and only then runs `docker start` — for every type. A WORKSPACE, DESK or AGENT lease is created on the
-lease network already, so only CI needs the join for its resolvers. A container on `bridge` alone has its `--dns` servers in
-`/etc/resolv.conf` as they are; once it is on a user-defined network, it has docker's embedded DNS
-(`127.0.0.11`), which asks them in order. On a tunnel node a CI lease started before the join saw
-the tunnel's resolver and a public one side by side, and musl in the ci-slot image asks both at
-once, so a private app could resolve to a public address (exit 3, a 421 from the public edge of
-that time). The
-builder needs no such step: it runs on the build network only, so it has docker's embedded DNS
-from its start. Its user is the spec's (1001 from qits-ci). WORKSPACE, DESK and AGENT get `CLAUDE_CONFIG_DIR=/claude-home/.claude`
+and only then runs `docker start` — for every type. Every lease is created on the
+lease network already, so it has docker's embedded DNS (`127.0.0.11`) from its start; a container on
+`bridge` alone has its `--dns` servers in `/etc/resolv.conf` as they are, and musl asks them all at
+once, so a private app could resolve to a public address. The builder needs no such step: it runs
+on the build network only. WORKSPACE, DESK and AGENT get `CLAUDE_CONFIG_DIR=/claude-home/.claude`
 from the policy; a spec env key the policy owns — `BUILDKIT_HOST`, `HOME`, `CLAUDE_CONFIG_DIR` — is
 `FAILED` with a detail naming it. A WORKSPACE lease's work key is `ws-<rowId>`, a DESK lease's
 `desk-<deskId>`, an AGENT lease's `agent-<agentId>`. AGENT (qits-2519, qits-agents' long-running
@@ -506,7 +502,7 @@ environment is readable by other processes of the same user in that container; t
   reached from the lease network), a RELEASE lease created then gets the node's
   `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
   `QITS_NPM_PROXY_URL` and `GOPROXY` in place of its spec's (only those the spec sets), and
-  `QITS_NODE_GOPROXY` with `GOPROXY`, exactly as a CI lease does; a spec's own `QITS_NODE_GOPROXY`
+  `QITS_NODE_GOPROXY` with `GOPROXY`; a spec's own `QITS_NODE_GOPROXY`
   is dropped. While the mirror routes none, the lease keeps the spec's addresses.
 - **Git through the node mirror first** (qits-3377): while the git routing (`gitconfig`) is written
   — the mirror's git part healthy and reached from the lease network — a RELEASE lease created then
@@ -553,7 +549,7 @@ takes over. Only names matching the retired runners' own patterns are accepted
 - WORKSPACE: `^qits-workspaces-runner-ws-[0-9]+-[0-9a-f]{8}$` (the workspace row id, a plain
   decimal `long`, never a uuid)
 - DESK: `^qits-projects-desk-runner-desk-[0-9a-f-]{36}-[0-9a-f]{8}$`
-- CI, AGENT and RELEASE: none — no retired runner ever held them, so any `adopt` on them is refused
+- AGENT, RELEASE and IMAGE_BUILD: none — no retired runner ever held them, so any `adopt` on them is refused
 
 Before the lease starts, the runner stops and removes that container (if present) and mounts that
 volume as `/workspace`. It never creates such a volume, removes one only on a `purges` entry, and
@@ -716,7 +712,7 @@ the running leases by their label.
 | the first-run keys | container `qits-system-runner-first-run-<id8>` (`--rm`) | none — the reconcile removes owner-labelled containers; a teardown item |
 | a sign-in | container `qits-system-runner-sign-in-<harness>-<id8>` (`--rm -i`) | none, likewise |
 
-| the CI caches | `qits-system-runner-ci-git-<id8>` and `qits-system-runner-ci-daemon-<id8>` (the per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), created on the first CI lease, never mounted into a WORKSPACE, DESK or AGENT lease. A CI lease mounts no shared dependency cache on any target: every CI lease could write one, so a branch build could plant a jar or module a later release build reads unchecked. Maven, npm and Go download into the lease's own `/caches/m2`, `/caches/pnpm` and `/caches/go/pkg/mod`, from the node mirror where it serves them, else from the platform. The runner removes the old `qits-system-runner-ci-m2-<id8>`, `qits-system-runner-ci-pnpm-<id8>` and `qits-system-runner-ci-gomod-<id8>` once no container uses them, never forced (qits-3419, qits-3463) | `qits.system.runner=<id>` |
+| the removed CI caches | `qits-system-runner-ci-git-<id8>`, `-ci-daemon-`, `-ci-m2-`, `-ci-pnpm-` and `-ci-gomod-`, from runners before qits-4010: no lease mounts them, and the runner removes each once no container uses it, never forced (qits-3463, qits-4010) | `qits.system.runner=<id>` |
 | the builder | container `qits-system-runner-buildkitd-<id8>` (`--privileged`, `--restart unless-stopped`, `--memory` the node's release memory, else `_BUILDER_CONCURRENT_BUILDS` × 8 GiB), on the build network | `qits.system.runner.buildkitd=<stamp>` — **not** the owner label, which the reconcile removes by |
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
 | the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
@@ -727,32 +723,31 @@ the running leases by their label.
 | the node mirror's image cache | volume `qits-system-runner-mirror-images-<id8>` at `/var/lib/qits-mirror-node-images` while images is on, kept when the option goes off; removed by an images reset (qits-3005) | `qits.system.runner.mirror=images` |
 | the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig` and `artifacts.env` (qits-3004); every WORKSPACE, DESK and AGENT lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
 | the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
-| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network — or `bridge` and the build network for the CI artifacts routing — the runner's own image, `wget`) | none — a teardown item |
+| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`) | none — a teardown item |
 
 Never `qits-buildkitd` or `qits-buildkitd-state`: those are qits-containers' platform builder and
 its volume, on the same docker on the platform host. No build-plane name is configurable.
 
 ### The build plane
 
-`BuildPlane`, ported from qits-ci-runner-daemon. Started on the **first CI lease**, not at boot,
-and re-checked on every later one: the network and the state volume made, the builder run (its
-image pulled in the background when absent, the CI lease `STARTING` meanwhile; pre-pulled at the
-`Ack` on a target with slots) or started, or replaced when its **stamp** — a hash of the image, the
+`BuildPlane`, ported from qits-ci-runner-daemon. Started on the **first image build lease**, not
+at boot, and re-checked on every later one: the network and the state volume made, the builder run
+(its image pulled in the background when absent, the lease `STARTING` meanwhile) or started, or replaced when its **stamp** — a hash of the image, the
 rendered `buildkitd.toml`, the bootstrap, the state volume and the memory cap — moved; the state volume rides
 across. The builder runs under `--memory` the node's release memory, the `Ack`'s `builderMemory` MB
 (qits-3957), else `_BUILDER_CONCURRENT_BUILDS` × 8 GiB (qits-2503), no `--memory-swap`: a node's
 release memory is one budget, qits-system charges each image build its MB of it, and the builder may
-take all of it. `_BUILDER_CONCURRENT_BUILDS`, when set, caps it at that many 8 GiB builds. The builds a CI lease sends it — a native-image `RUN` takes up to 8 GiB, more than
-a CI lease's own cap — run in its cgroup, not the lease's, so the cap is what placement can count. It
+take all of it. `_BUILDER_CONCURRENT_BUILDS`, when set, caps it at that many 8 GiB builds. The builds an image build lease sends it — a native-image `RUN` takes up to 8
+GiB, more than the lease's own cap — run in its cgroup, not the lease's, so the cap is what placement can count. It
 is derived, with no setting of its own, and its arrival in the stamp replaced every builder once.
-A stale builder is never replaced while a CI lease is on the build network (qits-2260) — it is
-replaced at the first CI lease that finds none — but a **raised** cap is applied to it in place
+A stale builder is never replaced while an image build lease is on the build network (qits-2260) —
+it is replaced at the first one that finds none — but a **raised** cap is applied to it in place
 (`docker update --memory <cap> --memory-swap <swap>`, swap keeping docker's ratio), so a build that
 needs the new cap does not wait for a gap; a lower cap is never applied in place, and the builder
-stays stale (its stamp label cannot be updated) until that gap replaces it. A container under the builder's name without the stamp label is somebody else's: the CI
+stays stale (its stamp label cannot be updated) until that gap replaces it. A container under the builder's name without the stamp label is somebody else's: the
 lease fails and the container is left alone. The toml bounds the worker (`max-parallelism` —
-`_BUILDKIT_MAX_PARALLELISM` when set, else the runner's own slot total — it only sets how far an
-admitted build fans out, since the build gate below bounds how many builds run; GC at 72h / 20 GiB) and carries one `[registry."host"]` table per
+`_BUILDKIT_MAX_PARALLELISM` when set, else the runner's own slot total — it only sets how far a
+build fans out, since placement bounds how many builds run; GC at 72h / 20 GiB) and carries one `[registry."host"]` table per
 host: the environment's `_BUILDKIT_HTTP_REGISTRIES` (`http = true`) and
 `_BUILDKIT_REGISTRY_MIRRORS`, with the `Ack`'s `registryMirrors` merged over the latter per source
 host. While the `Ack`'s `nodeMirror.images` is on and the node mirror has read the build network's
@@ -771,19 +766,15 @@ no host CA bundle mount (the CI runner's in-container behaviour). At decommissio
 network and the state volume are the domain's teardown items, removed in that order after the lease
 containers.
 
-Before a CI lease's builds ever reach the builder, they queue at a target-wide FIFO build gate —
-implemented by qits-ci-daemon's `buildctl` shim, against a gate directory under `/cache/git`, not by
-buildkitd's own `max-parallelism`. The gate's width is as many 8 GiB builds as the builder's
-cap holds, at least one (qits-3957): four on a 40000 MB node, one on a 13000 MB laptop, capped by
-`_BUILDER_CONCURRENT_BUILDS`; one on a node that offers no release memory unless that is set. It is
-handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. Waiting at the gate does not count against the
-CI step's deadline (qits-1807), and a build no longer waits inside buildkitd's own per-operation
-semaphore instead.
+The builder's width is as many 8 GiB builds as its cap holds, at least one (qits-3957): four on a
+40000 MB node, one on a 13000 MB laptop, capped by `_BUILDER_CONCURRENT_BUILDS`; one on a node that
+offers no release memory unless that is set. The runner reports it as `node.builderConcurrentBuilds`,
+and placement bounds the image builds on the target by it.
 
 Health: `buildkit` fails on a stopped builder or a foreign container under its name, and is ok
-while no CI lease ever needed one. A stale stamp is ok too, with `data.stale: true` (qits-2090): the
-next CI lease replaces the builder, and a failure would quarantine the target, so it would never be
-granted that CI lease. The stamp moves with an image bump, a changed memory cap (release memory or `_BUILDER_CONCURRENT_BUILDS`) and whenever the node tunnel comes or goes.
+while no image build lease ever needed one. A stale stamp is ok too, with `data.stale: true`
+(qits-2090): the next image build lease replaces the builder, and a failure would quarantine the
+target, so it would never be granted that lease. The stamp moves with an image bump, a changed memory cap (release memory or `_BUILDER_CONCURRENT_BUILDS`) and whenever the node tunnel comes or goes.
 Its `data` carries the builder's own `resolvers` alongside `configuredStamp`, so an operator can see whether the node tunnel's is in effect. `network`
 is ok while missing only when no builder exists. Both are read-only. There is no uid/gid range
 check: a host whose user namespace maps fewer than the full 32-bit id space is not unhealthy for it
@@ -800,7 +791,7 @@ node rather than across the platform link from githost; one whose operator turne
 on gets a read-through cache of qits-artifacts and qits-mirror on its node, so builds there resolve
 maven, npm and go packages from the node (qits-3004); one whose operator turned `imageMirror` on
 gets a pull-through cache of the platform registry and image mirror in front of the node's builder,
-so a CI image build's `FROM` layers come from the node (qits-3005). One container serves every
+so an image build's `FROM` layers come from the node (qits-3005). One container serves every
 option. The
 mirror itself is qits-mirror-node-daemon's image;
 the runner only runs it and points the leases at it. The `Ack` says what is wanted
@@ -821,7 +812,7 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
   `_IMAGE_MIRROR_URL`, `_IMAGES_BIND_ADDRESS=<build gateway>`, `_IMAGES_PORT=47381` and
   `_IMAGES_DIR=/var/lib/qits-mirror-node-images`, with the image cache volume there; the build
   gateway is read like the lease one from `qits-system-runner-build-<id8>`, the network made first
-  the builder's own way (`BuildPlane.ensureNetwork`) when no CI lease has made it yet. buildkitd is on
+  the builder's own way (`BuildPlane.ensureNetwork`) when no image build has made it yet. buildkitd is on
   that network and is the image cache's only client. It listens only on the gateway addresses. **Not on the lease network itself**: that bridge has `enable_icc=false` (qits-2269), which
   drops traffic between two containers on it, while a lease reaching its own bridge's gateway is
   traffic to the host, which it allows. The gateway is the first IPv4 of `docker network inspect
@@ -845,7 +836,7 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
   `nodeMirrorResets.git`, `.artifacts` and `.images` are generations qits-system raises on each ask (`POST
   /system/api/targets/{id}/node-mirror/reset`) and repeats in every `Ack`, so a node that was
   offline when it was asked resets at its next one. A generation newer than the one applied, in
-  order, each step only once the one before it succeeded: both routing files are emptied and new CI
+  order, each step only once the one before it succeeded: both routing files are emptied and new RELEASE
   leases get the platform's URLs again (leases read from the platform before the mirror, which
   serves both options, goes away), the container is stopped and removed, the option's own volume is
   removed (absent counts) — the state volume for git, the artifacts volume for artifacts, the image
@@ -917,23 +908,16 @@ is `healthy` and a probe from the lease network reached `/ready/artifacts`, it h
 
 which the workspace profile, npm shim and jdtls wrapper read on every invocation; otherwise it is
 empty, and they keep the platform URLs. The workspace image does not read `QITS_NODE_GOPROXY` yet:
-it sets no platform `GOPROXY` at all. **CI leases** mount neither file and are not on the lease
-network: they are created on `bridge` and join the build network, which is buildkitd's only network
-(an image build's `RUN` shares buildkitd's network namespace, `networkMode = "host"` in its toml).
-So while `artifacts.env` is written and the same `/ready/artifacts` probe also passed from `bridge`
-and from the build network, a CI lease **created** then gets the node's values in place of its
-spec's `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
-`QITS_NPM_PROXY_URL` and `GOPROXY` (only those the spec sets; never part of the spec-hash or mounts
-label). With `GOPROXY` the lease also gets `QITS_NODE_GOPROXY`, the same value (qits-3308):
-qits-ci's `goModuleOriginCheck` accepts a plain `http` entry only when it is one of that variable's,
-so only the runner sets it and a CI spec's own is dropped. A Go image build gets the node's
-`GOPROXY` through its build arg. Go falls through to the next entry only on 404 or 410, so, as for
-Maven and npm, a mirror that fails mid-run fails that run's misses; `off` stays last. A running CI lease keeps the URLs it was created with: a mirror that dies mid-run fails that
-run's cache misses, and the next lease is created with the platform's. The first CI lease on a node
-whose build network does not exist yet is created with the platform's URLs (the probe from the build
-network fails until it does). Publishing never reads these variables. **RELEASE leases** (qits-3377) get the same values the
-same way, but gated only on the lease-network probe that writes `artifacts.env`: a RELEASE lease
-runs on the lease network, never on `bridge` or the build network.
+it sets no platform `GOPROXY` at all. **RELEASE leases** (qits-3377) mount neither file: while `artifacts.env` is written, a RELEASE
+lease **created** then gets the node's values in place of its spec's `QITS_MAVEN_REPOSITORY_URL`,
+`QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`, `QITS_NPM_PROXY_URL` and `GOPROXY` (only those
+the spec sets; never part of the spec-hash or mounts label). With `GOPROXY` the lease also gets
+`QITS_NODE_GOPROXY`, the same value (qits-3308): the Go origin check accepts a plain `http` entry
+only when it is one of that variable's, so only the runner sets it and a spec's own is dropped. A
+Go image build gets the node's `GOPROXY` through its build arg. Go falls through to the next entry
+only on 404 or 410, so, as for Maven and npm, a mirror that fails mid-run fails that run's misses;
+`off` stays last. A running lease keeps the URLs it was created with. Publishing never reads these
+variables. A RELEASE lease runs on the lease network, never on `bridge` or the build network.
 
 **A release command never reads from the platform while the node mirror is on** (qits-3986, owner
 rule: release nodes always use the local proxy). Each command a RELEASE lease or the preparer
@@ -961,9 +945,9 @@ The known limits:
 
 Health: `nodeMirror` is always ok and reports only: `data: {option, container, state, health, stamp,
 configuredStamp, gateway, routing, artifacts, images, resets}`, `resets` the generations applied
-(`{"git": <n>, "artifacts": <m>, "images": <k>}`), `artifacts` `{on, ready, routed, ciRouted}`
+(`{"git": <n>, "artifacts": <m>, "images": <k>}`), `artifacts` `{on, ready, routed}`
 (qits-3004: the option, `/ready/artifacts` reached from the lease network for the running build,
-`artifacts.env` names the mirror, a CI lease created now gets the node's URLs), `images` `{on,
+`artifacts.env` names the mirror), `images` `{on,
 ready, buildGateway, volume, builder}` (qits-3005: the option, the mirror healthy under the build
 that binds the build gateway, that gateway, the image cache volume, the builder's toml lists the
 cache), `option` the git option,
@@ -994,7 +978,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 
 | `QITS_SYSTEM_RUNNER_BUILDKIT_IMAGE` | The builder's image. | `moby/buildkit:v0.33.0` |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_MAX_PARALLELISM` | Build operations the builder runs at once. | the target's slot total: the server's, once an `Ack` has named it, else `QITS_SYSTEM_RUNNER_SLOTS` |
-| `QITS_SYSTEM_RUNNER_BUILDER_CONCURRENT_BUILDS` | A cap on how many image builds the shared builder runs at once, and on its memory at 8 GiB each; it only ever lowers what the node's release memory gives (qits-3957). The width is handed to each CI lease as `QITS_CI_BUILDER_SLOTS`. | unset: the node's release memory decides, one build where it offers none |
+| `QITS_SYSTEM_RUNNER_BUILDER_CONCURRENT_BUILDS` | A cap on how many image builds the shared builder runs at once, and on its memory at 8 GiB each; it only ever lowers what the node's release memory gives (qits-3957). | unset: the node's release memory decides, one build where it offers none |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_HTTP_REGISTRIES` | Comma list of `host[:port]` the builder speaks plain HTTP to. | none |
 | `QITS_SYSTEM_RUNNER_BUILDKIT_REGISTRY_MIRRORS` | Comma list of `from=to` (`to` may carry a path); the `Ack`'s `registryMirrors` win per host. | none |
 | `QITS_SYSTEM_RUNNER_HOST_CGROUP` | The node's cgroup v2 tree, bound read-only into the runner's container; the memory facts in the `inventory` are read from it. Not there: every cgroup-derived fact is null. | `/qits/host-cgroup` |
@@ -1015,7 +999,7 @@ frames are this repository's (`SystemRunnerCodec`).
 
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
-    ack{capabilityVersion, slots, slotImages{ci, workspace, desk, agent?, release?}, probeImage, registryMirrors,
+    ack{capabilityVersion, slots, slotImages{workspace, desk, agent?, release?}, probeImage, registryMirrors,
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
                     eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?,
                     goModulePrefix?},
@@ -1039,11 +1023,12 @@ frames are this repository's (`SystemRunnerCodec`).
            detail, text, offset, more, execs:[{execId, state, exitCode, oomKilled, detail}]}
     upgrade{…} … retire{…} … quarantined{…} … reinstated{…}
 
-`slotType` is `CI|WORKSPACE|DESK|AGENT|RELEASE`, `desired` `RUNNING|ENDED`, `state`
+`slotType` is `WORKSPACE|DESK|AGENT|RELEASE|IMAGE_BUILD` (a `CI` lease from a host before
+qits-4010 is dropped), `desired` `RUNNING|ENDED`, `state`
 `STARTING|RUNNING|EXITED|FAILED|ENDED`, a sign-in's `state`
 `STARTING|AWAITING_CODE|AWAITING_BROWSER|SUCCEEDED|FAILED|EXPIRED|CANCELLED`. `spec` is `{image, env{}, user, limits{memory, memorySwap,
 pidsLimit, cpus, oomScoreAdj}}`; `workVolume` is the lease's **work key** (`ws-<rowId>`,
-`desk-<deskId>`, `agent-<agentId>`, `rel-<request>`, null for CI), from which the runner derives the volume's name. `warmImages` is a
+`desk-<deskId>`, `agent-<agentId>`, `rel-<request>`, null for a type without one), from which the runner derives the volume's name. `warmImages` is a
 list of full image references (`registry…/qits/workspace:<version>`, or `…@sha256:<digest>`) to keep
 pulled; absent or null is empty, which is what a server before it sends, so it is not a capability
 bump — both codecs ignore a field they do not know. The `?` fields of an `inventory` (qits-1818) are

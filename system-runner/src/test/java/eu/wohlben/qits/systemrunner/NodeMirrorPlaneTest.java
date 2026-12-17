@@ -1105,9 +1105,9 @@ class NodeMirrorPlaneTest {
         NodeMirrorPlane.nodeArtifacts(GATEWAY).get("GOPROXY"),
         "hosted first, then the proxy cache, then off");
     assertEquals(
-        NodeMirrorPlane.CI_GOPROXY,
+        NodeMirrorPlane.NODE_GOPROXY,
         NodeMirrorPlane.nodeName("GOPROXY"),
-        "the CI lease's variable is the one artifacts.env spells GOPROXY with");
+        "the RELEASE lease's variable is the one artifacts.env spells GOPROXY with");
     assertTrue(NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains("chmod 0644 /node-git/artifacts.env.tmp"));
     assertTrue(
         NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT.contains(
@@ -1175,7 +1175,7 @@ class NodeMirrorPlaneTest {
   }
 
   @Test
-  void bothOnAndHealthyRoutesGitArtifactsAndNewCiLeases() throws Exception {
+  void bothOnAndHealthyRoutesGitArtifactsAndNewReleaseLeases() throws Exception {
     mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
     docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
 
@@ -1203,27 +1203,27 @@ class NodeMirrorPlaneTest {
             NodeMirrorPlane.ARTIFACTS_WRITE_SCRIPT,
             "qits-node-artifacts-env"),
         write);
-    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.ciArtifacts());
-    // the artifacts part asked from the lease network, bridge and buildkitd's build network
+    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.leaseArtifacts());
+    // the artifacts part asked from the lease network alone (qits-4010: no CI lease on bridge)
     List<String> networks =
         probes().stream()
             .filter(c -> c.contains(READY_ARTIFACTS))
             .map(c -> c.get(c.indexOf("--network") + 1))
             .toList();
-    assertEquals(List.of(LEASE_NET, "bridge", BUILD_NET), networks);
+    assertEquals(List.of(LEASE_NET), networks);
     assertEquals(1, probesOf(READY_GIT), "git asked for its own part: artifacts is also on");
 
     Map<?, ?> artifacts =
         (Map<?, ?>) TargetHealthChecks.nodeMirror(plane, BOTH).data().get("artifacts");
-    assertEquals(Map.of("on", true, "ready", true, "routed", true, "ciRouted", true), artifacts);
+    assertEquals(Map.of("on", true, "ready", true, "routed", true), artifacts);
 
     plane.converge(BOTH);
     assertEquals(1, artifactsWrites().size(), "unchanged: not written again");
-    assertEquals(3, probesOf(READY_ARTIFACTS), "reached once per stamp and gateway");
+    assertEquals(1, probesOf(READY_ARTIFACTS), "reached once per stamp and gateway");
   }
 
   @Test
-  void anArtifactsPartNotReadyLeavesTheArtifactsFileEmptyAndCiOnThePlatform() throws Exception {
+  void anArtifactsPartNotReadyLeavesTheArtifactsFileEmptyAndReleaseOnThePlatform() throws Exception {
     mirrorIs(plane.desired(BOTH, GATEWAY).stamp(), "running", "healthy");
     docker.answerFor("run", READY_ARTIFACTS, 1, "", "wget: server returned error: HTTP/1.1 503");
 
@@ -1231,40 +1231,40 @@ class NodeMirrorPlaneTest {
 
     assertEquals(ROUTING, plane.written(), "the git part is ready on its own");
     assertEquals("", plane.writtenArtifacts());
-    assertEquals(Map.of(), plane.ciArtifacts());
-    assertEquals(1, probesOf(READY_ARTIFACTS), "never asked for CI while workspaces cannot reach it");
+    assertEquals(Map.of(), plane.leaseArtifacts());
+    assertEquals(1, probesOf(READY_ARTIFACTS));
     Map<?, ?> artifacts =
         (Map<?, ?>) TargetHealthChecks.nodeMirror(plane, BOTH).data().get("artifacts");
-    assertEquals(Map.of("on", true, "ready", false, "routed", false, "ciRouted", false), artifacts);
+    assertEquals(Map.of("on", true, "ready", false, "routed", false), artifacts);
   }
 
   @Test
-  void anUnhealthyOrStaleMirrorRoutesNoArtifactsAndWithdrawsThemFromNewCiLeases()
+  void anUnhealthyOrStaleMirrorRoutesNoArtifactsAndWithdrawsThemFromNewReleaseLeases()
       throws Exception {
     String stamp = plane.desired(BOTH, GATEWAY).stamp();
     mirrorIs(stamp, "running", "healthy");
     docker.answerFor("run", READY_ARTIFACTS, 0, "", "");
     plane.converge(BOTH);
-    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.ciArtifacts());
+    assertEquals(NodeMirrorPlane.nodeArtifacts(GATEWAY), plane.leaseArtifacts());
 
     mirrorIs(stamp, "running", "unhealthy");
     plane.converge(BOTH);
     assertEquals("", plane.writtenArtifacts());
-    assertEquals(Map.of(), plane.ciArtifacts(), "a CI lease created now reads the platform");
+    assertEquals(Map.of(), plane.leaseArtifacts(), "a RELEASE lease created now reads the platform");
 
     mirrorIs(stamp, "running", "healthy");
     plane.converge(BOTH);
     assertEquals(ARTIFACTS_ENV, plane.writtenArtifacts());
-    assertEquals(6, probesOf(READY_ARTIFACTS), "every network asked again after unhealthy");
+    assertEquals(2, probesOf(READY_ARTIFACTS), "asked again after unhealthy");
 
     mirrorIs("0123456789abcdef", "running", "healthy");
     plane.converge(BOTH);
     assertEquals("", plane.writtenArtifacts(), "another stamp is not the configured one");
-    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(Map.of(), plane.leaseArtifacts());
   }
 
   @Test
-  void withoutABuildNetworkNoCiLeaseIsRouted() throws Exception {
+  void withoutABuildNetworkAReleaseLeaseIsStillRouted() throws Exception {
     NodeMirrorPlane noBuild =
         new NodeMirrorPlane(
             IDENTITY,
@@ -1280,7 +1280,6 @@ class NodeMirrorPlaneTest {
     noBuild.converge(BOTH);
 
     assertEquals(ARTIFACTS_ENV, noBuild.writtenArtifacts());
-    assertEquals(Map.of(), noBuild.ciArtifacts());
     assertEquals(
         NodeMirrorPlane.nodeArtifacts(GATEWAY),
         noBuild.leaseArtifacts(),
@@ -1309,7 +1308,6 @@ class NodeMirrorPlaneTest {
         withGit,
         plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK),
         "qits-3377: git is on too, so RELEASE also gets the git base");
-    assertEquals(node, plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS), "CI: no git base");
     assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.SPEC), "reads the file");
 
     mirrorIs(stamp, "running", "unhealthy");
@@ -1347,7 +1345,6 @@ class NodeMirrorPlaneTest {
         Map.of(NodeMirrorPlane.NODE_GIT_URL, git),
         plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK),
         "git on, artifacts off: the git base alone");
-    assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.CI_NETWORKS));
     assertEquals(Map.of(), plane.artifactsFor(SlotPolicy.NodeArtifacts.SPEC));
     for (String value : plane.artifactsFor(SlotPolicy.NodeArtifacts.LEASE_NETWORK).values()) {
       assertFalse(value.contains(SECRET), "no secret in a lease's value");
@@ -1428,7 +1425,7 @@ class NodeMirrorPlaneTest {
     assertTrue(docker.volumes().containsKey(ARTIFACTS_VOLUME), "turned off, the cache stays");
     assertEquals("", plane.writtenArtifacts());
     assertEquals("", lastWrittenArtifacts());
-    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(Map.of(), plane.leaseArtifacts());
     assertFalse(
         FakeDocker.withoutConfig(docker.calls("create").getFirst())
             .contains(ARTIFACTS_VOLUME + ":/var/lib/qits-mirror-node-artifacts"),
@@ -1506,7 +1503,7 @@ class NodeMirrorPlaneTest {
     assertEquals(new NodeMirrorResets(0, 1), plane.applied());
     assertEquals("{\"git\":0,\"artifacts\":1}\n", Files.readString(resetsFile()));
     assertEquals("", plane.writtenArtifacts(), "the platform until the fresh mirror is ready");
-    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(Map.of(), plane.leaseArtifacts());
     assertEquals(
         Map.of("git", 0L, "artifacts", 1L, "images", 0L),
         TargetHealthChecks.nodeMirror(plane, BOTH).data().get("resets"));
@@ -1674,7 +1671,7 @@ class NodeMirrorPlaneTest {
     plane.converge(IMAGES_ONLY);
     assertEquals("", plane.written(), "an images-only mirror routes no git");
     assertEquals("", plane.writtenArtifacts(), "nor artifacts");
-    assertEquals(Map.of(), plane.ciArtifacts());
+    assertEquals(Map.of(), plane.leaseArtifacts());
     assertTrue(probes().isEmpty(), docker.calls()::toString);
     assertEquals(
         new BuildPlane.NodeCache(BUILD_GW, "registry.qits.example.eu", "mirror.qits.example.eu"),

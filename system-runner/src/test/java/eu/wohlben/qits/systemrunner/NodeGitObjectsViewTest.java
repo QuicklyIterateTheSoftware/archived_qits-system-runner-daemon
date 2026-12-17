@@ -190,7 +190,7 @@ class NodeGitObjectsViewTest {
 
   @Test
   void noOtherTypeEverSeesTheMirror() {
-    for (SlotPolicy policy : List.of(SlotPolicy.CI, SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+    for (SlotPolicy policy : List.of(SlotPolicy.IMAGE_BUILD, SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
       assertEquals(SlotPolicy.NodeGitObjects.NONE, policy.nodeGitObjects(), policy.name());
       assertEquals(NodeGitObjectsView.Seen.NONE, view.of(policy, request(REPO)), policy.name());
     }
@@ -226,7 +226,7 @@ class NodeGitObjectsViewTest {
   @Test
   void nothingWaitsThatWouldNotSeeTheMirrorsObjectsAnyway() throws Exception {
     assertEquals(Optional.empty(), view.waits(SlotPolicy.RELEASE, request(null)), "no repository");
-    for (SlotPolicy policy : List.of(SlotPolicy.CI, SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+    for (SlotPolicy policy : List.of(SlotPolicy.IMAGE_BUILD, SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
       assertEquals(Optional.empty(), view.waits(policy, request(REPO)), policy.name());
     }
     docker.answer("version", 0, "25.0.3\n", "");

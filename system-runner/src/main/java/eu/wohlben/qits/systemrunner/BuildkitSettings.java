@@ -18,10 +18,9 @@ import java.util.regex.Pattern;
  *       ci-slot} image's {@code buildctl} carry;
  *   <li>{@code …_BUILDKIT_MAX_PARALLELISM}: how many build operations the builder runs at once,
  *       {@code null} when unset, and then {@link BuildPlane} renders the runner's slot total. It is
- *       not what bounds concurrent builds: the build gate below lets only {@code
- *       …_BUILDER_CONCURRENT_BUILDS} builds reach the builder at a time (qits-1807), so this only
- *       sets how far the builds the gate admitted may fan out their own stages, and it can be as
- *       high as a host likes;
+ *       not what bounds concurrent builds, which placement does by {@code
+ *       …_BUILDER_CONCURRENT_BUILDS} below, so this only sets how far each build may fan out its
+ *       own stages, and it can be as high as a host likes;
  *   <li>{@code …_BUILDKIT_HTTP_REGISTRIES}: a comma list of {@code host[:port]} buildkitd speaks plain
  *       HTTP to;
  *   <li>{@code …_BUILDKIT_REGISTRY_MIRRORS}: a comma list of {@code from=to}, {@code to} may carry a
@@ -30,10 +29,8 @@ import java.util.regex.Pattern;
  *   <li>{@code …_BUILDER_CONCURRENT_BUILDS}: an operator's cap on how many image builds the shared
  *       builder runs at once, {@code null} when unset. It only ever lowers what the node's budget
  *       gives ({@link #budget}, qits-3957). This is not buildkitd's {@code max-parallelism} — that
- *       bounds operations inside the daemon, this bounds how many CI leases are let past
- *       qits-ci-daemon's own target-wide FIFO build gate ({@code SlotPolicy.QITS_CI_BUILDER_SLOTS},
- *       qits-1807): a lease waiting at that gate does not hold the builder and does not count
- *       against buildkitd's own semaphore.
+ *       bounds operations inside the daemon, this bounds how many builds placement sends to the
+ *       builder (the node's {@code builderConcurrentBuilds}, qits-2568).
  * </ul>
  *
  * <p><b>The builder's width and memory follow the node, never a constant</b> (qits-3957, replacing
@@ -43,7 +40,7 @@ import java.util.regex.Pattern;
  * as it holds at {@link #MEMORY_PER_BUILD} each, at least one ({@link #budget}). So a 40000 MB node
  * runs four 8 GiB builds at once and six 6000 MB ones (qits-system's {@code builderFits}), a
  * 6000 MB laptop one. The operator's cap lowers both. A node that offers no release memory (and a
- * host before qits-3957) has no budget to derive from: its builder keeps the CI builder of
+ * host before qits-3957) has no budget to derive from: its builder keeps the builder of
  * qits-2503, the operator's width or one, × {@link #MEMORY_PER_BUILD}. The builds a lease sends
  * there run in the builder's cgroup, outside the lease's own cap; the runner reports the cap as the
  * node's {@code builderMemoryBytes} and the width as {@code builderConcurrentBuilds}.
@@ -111,7 +108,7 @@ record BuildkitSettings(
    * What the builder may take and how many builds its gate lets on at once (qits-3957).
    *
    * @param memoryBytes the builder's {@code --memory}
-   * @param width the build gate's width, {@code QITS_CI_BUILDER_SLOTS}; at least one
+   * @param width how many builds the builder takes at once; at least one
    */
   record Budget(long memoryBytes, int width) {}
 

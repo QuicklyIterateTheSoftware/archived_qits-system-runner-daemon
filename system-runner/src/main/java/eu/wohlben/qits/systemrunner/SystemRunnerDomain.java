@@ -273,11 +273,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final AtomicBoolean mirrorQueued = new AtomicBoolean();
 
   /**
-   * CI's old dependency caches are gone from the node (qits-3419, qits-3463): set once {@link
-   * #retireCiDependencyCaches} saw all three gone; nothing makes them again. Only {@link
-   * #mirrorWork} touches it.
+   * The removed CI slot type's caches are gone from the node (qits-3463, qits-4010): set once
+   * {@link #retireCiCaches} saw them all gone; nothing makes them again. Only {@link #mirrorWork}
+   * touches it.
    */
-  private boolean ciDependencyCachesGone;
+  private boolean ciCachesGone;
 
   private final HealthChecks healthChecks;
   private final Timing timing;
@@ -643,7 +643,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.kernelLogSettings = kernelLog;
     this.stateDir = settings.stateDir();
     // qits-2503: the node's facts carry the builder's cap; qits-2568: and the width of its gate,
-    // which placement caps the image-building CI leases by. qits-3957: both are the current plane's,
+    // which placement caps the image-building leases by. qits-3957: both are the current plane's,
     // which follow the node's release memory the latest Ack named (bound below, once it exists).
     BuildkitSettings.Budget environment = buildkit.budget(null);
     this.memory =
@@ -926,8 +926,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * The base's three facts and this target's own: {@code slots} (the server's total), {@code
    * engineId} and {@code hostname} from {@code docker info} (asked until docker answers once, and
    * the cgroup driver with them, for {@link MemorySampler}), the
-   * credential volume every agent lease mounts, and {@code buildkit: true}: every CI lease gets the
-   * target's own builder ({@link BuildPlane}).
+   * credential volume every agent lease mounts, and {@code buildkit: true}: every IMAGE_BUILD lease
+   * gets the target's own builder ({@link BuildPlane}).
    */
   @Override
   public RunnerCapabilities capabilities(HostFacts host) {
@@ -1049,7 +1049,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       LOG.warnf("system-runner ignored the Ack's own keys: %s", malformed.getMessage());
     }
     // Merged over the environment's plane, never the previous merge: the host sends its whole map
-    // and its whole slot total. A changed map or figure changes the stamp, so the next CI lease
+    // and its whole slot total. A changed map or figure changes the stamp, so the next image build
     // replaces the builder; a quarantined target's ack.slots() is 0, so the last positive figure
     // is kept, and the environment's own only before any.
     if (ack.slots() > 0) {
@@ -1136,7 +1136,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                 if (!decommissioning) {
                   mirror.converge(ack.nodeMirrorOrOff(), ack.nodeMirrorResets());
                   recache();
-                  retireCiDependencyCaches();
+                  retireCiCaches();
                   // qits-4030: a release container that waited for the mirror's git is made now
                   if (mirror.gitWaits(ack.nodeMirror()).isEmpty() && launcher.mirrorWaited()) {
                     reconvergeSoon();
@@ -1149,24 +1149,23 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * CI's old dependency caches ({@link TargetVolumes#ciDependencyCaches()}) removed from the node
-   * after each mirror convergence, whatever the node mirror's options (qits-3419, qits-3463): no CI
-   * lease mounts them any more, and one created by an older runner keeps its volume until it ends,
-   * because docker refuses to remove a volume a container still uses — that one is tried again at
-   * the next look. Never forced. Never throws.
+   * The removed CI slot type's caches ({@link TargetVolumes#retiredCiCaches()}) removed from the
+   * node after each mirror convergence, whatever the node mirror's options (qits-3463, qits-4010):
+   * no lease mounts them any more, and a CI container an older runner left keeps its volume until
+   * it goes, because docker refuses to remove a volume a container still uses — that one is tried
+   * again at the next look. Never forced. Never throws.
    */
-  private void retireCiDependencyCaches() {
-    if (ciDependencyCachesGone) {
+  private void retireCiCaches() {
+    if (ciCachesGone) {
       return;
     }
     boolean allGone = true;
-    for (String cache : volumes.ciDependencyCaches()) {
+    for (String cache : volumes.retiredCiCaches()) {
       try {
         switch (TargetVolumes.removeUnused(docker, cache)) {
           case REMOVED ->
               LOG.infof(
-                  "system-runner removed %s: CI leases share no dependency cache (qits-3463)",
-                  cache);
+                  "system-runner removed %s: the CI slot type is removed (qits-4010)", cache);
           case ABSENT -> {}
           case KEPT -> {
             allGone = false;
@@ -1178,7 +1177,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         LOG.warnf("system-runner could not remove %s yet: %s", cache, e.getMessage());
       }
     }
-    ciDependencyCachesGone = allGone;
+    ciCachesGone = allGone;
   }
 
   /**
@@ -1211,11 +1210,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * The images a CI lease will need, pulled in the background before one is placed: the builder's
-   * when this target has slots and the host names a CI slot image, and the spec image of every
-   * RUNNING lease of the estate kept from the last connection. The {@code Ack} carries the CI slot
-   * image's repository prefix only ({@link SlotImages#ci()}), never a pinned reference, so the CI
-   * image itself is pulled once a lease names it — off the converge lock, like this. The kept
+   * The images the leases will need, pulled in the background: the spec image of every RUNNING
+   * lease of the estate kept from the last connection, off the converge lock. The kept
    * estate's {@code warmImages} go to the warm pool after them, a warm pull that failed on an
    * earlier connection tried again. {@code kept} is always the previous connection's estate: since
    * qits-runner-javalib's Ack gate (qits-2513) this connection's own estate is delivered only after
@@ -1224,9 +1220,6 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   private void prePull(RunnerSession session) {
     try {
-      if (ackSlots != null && ackSlots > 0 && ack.slotImages().ci() != null) {
-        launcher.prefetchBuilder();
-      }
       Estate kept = estate;
       if (kept != null) {
         for (LeaseEntry entry : kept.leases()) {
@@ -1326,7 +1319,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * claude credential's ({@link ClaudeHandOver}) and each harness's sign-in container, which carry
    * none either, then the node mirror and its routing file's writer (qits-3003), then the lease
    * network (qits-2269), after every container named here, and last the mirror's state volume and
-   * the git routing volume. The CI caches do carry it, and go with the labelled volumes.
+   * the git routing volume.
    */
   @Override
   public List<TeardownItem> teardown() {
@@ -2299,10 +2292,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * Whether {@code seen} is a lease of a type that runs on the lease network ({@link
-   * SlotPolicy#onLeaseNetwork()}) and is on networks that do not include {@code leaseNetwork}: a
-   * WORKSPACE, DESK or AGENT container from before qits-2269, on {@code bridge}. A container whose
-   * networks docker did not say is not counted — never a staleness it may not have — and CI never.
+   * Whether {@code seen} is a lease of a type this runner runs — every one on the lease network
+   * ({@link SlotPolicy#runNetwork}) — and is on networks that do not include {@code leaseNetwork}:
+   * a container from before qits-2269, on {@code bridge}. A container whose networks docker did not
+   * say is not counted — never a staleness it may not have — and one of a removed type never.
    */
   static boolean offLeaseNetwork(LeaseContainers.Seen seen, String leaseNetwork) {
     if (seen.networks().isEmpty()) {
@@ -2310,7 +2303,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     for (SlotPolicy policy : SlotPolicy.values()) {
       if (policy.type.name().equals(seen.slotType())) {
-        return policy.onLeaseNetwork() && !seen.networks().contains(leaseNetwork);
+        return !seen.networks().contains(leaseNetwork);
       }
     }
     return false;

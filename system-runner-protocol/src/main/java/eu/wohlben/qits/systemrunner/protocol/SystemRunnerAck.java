@@ -8,9 +8,12 @@ import java.util.Map;
 
 /**
  * The target runner's keys in the host's {@link Ack} — its {@link Ack#extensions()}: {@code
- * slotImages{ci, workspace, desk, agent, release}}, {@code probeImage}, {@code registryMirrors},
+ * slotImages{workspace, desk, agent, release}}, {@code probeImage}, {@code registryMirrors},
  * {@code nodeMirror} (qits-3003) and {@code nodeMirrorResets} (qits-3021). The host writes them with {@link #extensions()}, the runner reads them
  * with {@link #of(Ack)}; one spelling, here.
+ *
+ * <p>A {@code slotImages.ci} member from a host before qits-4010 is ignored: the CI slot type is
+ * removed.
  *
  * <p>{@code nodeMirror} is strictly additive, no capability bump: a runner before it ignores the
  * key, and an {@code Ack} without it (a host before it) reads as null, which the runner takes as
@@ -94,7 +97,6 @@ public record SystemRunnerAck(
   public Map<String, Object> extensions() {
     Map<String, Object> map = new LinkedHashMap<>();
     Map<String, Object> images = new LinkedHashMap<>();
-    images.put(Field.CI, slotImages.ci());
     images.put(Field.WORKSPACE, slotImages.workspace());
     images.put(Field.DESK, slotImages.desk());
     // strictly additive (qits-2519): absent rather than null when unknown, so an Ack without an
@@ -143,7 +145,6 @@ public record SystemRunnerAck(
         images == null
             ? SlotImages.NONE
             : new SlotImages(
-                WireMaps.str(images, Field.CI),
                 WireMaps.str(images, Field.WORKSPACE),
                 WireMaps.str(images, Field.DESK),
                 WireMaps.str(images, Field.AGENT),

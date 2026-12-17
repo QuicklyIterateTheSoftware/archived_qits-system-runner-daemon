@@ -44,7 +44,7 @@ import java.util.function.Supplier;
  * the builder container exists yet —
  * placement sizes the node by what the builder may take, not by what it happens to hold now. Its
  * gate's width, {@code builderConcurrentBuilds} ({@link BuildPlane#concurrentBuilds()},
- * qits-2568), travels beside it the same way: placement caps the image-building CI leases by it.
+ * qits-2568), travels beside it the same way: placement caps the image-building leases by it.
  *
  * <p><b>The node's available memory, swap and pressure ride beside the rest</b> (qits-2844):
  * {@code memoryAvailableBytes}, {@code swapTotalBytes} and {@code swapFreeBytes} out of {@code
@@ -60,8 +60,8 @@ import java.util.function.Supplier;
  * the host's figure. The load is coarse like the peak: rounded to one decimal, and the reported
  * value moves only when the read one differs from it by {@link #LOAD_STEP} or more.
  *
- * <p><b>A kill inside a lease's image build is the lease's</b> (qits-3739). A {@code RUN} step a
- * CI or IMAGE_BUILD lease sends to the target's builder ({@link BuildPlane}) is not in the lease's
+ * <p><b>A kill inside a lease's image build is the lease's</b> (qits-3739). A {@code RUN} step an
+ * IMAGE_BUILD lease sends to the target's builder ({@link BuildPlane}) is not in the lease's
  * container: buildkitd's runc worker puts it in a cgroup of its own below the builder's — {@code
  * system.slice/docker-<builder>.scope/buildkit/<exec id>} on the host (cgroupfs: {@code
  * docker/<builder>/buildkit/<exec id>}), buildkitd being in a private cgroup namespace whose root
@@ -311,7 +311,7 @@ final class MemorySampler {
     builderKills = kills;
   }
 
-  /** Whether a lease of {@code slotType} sends builds to the builder: CI and IMAGE_BUILD. */
+  /** Whether a lease of {@code slotType} sends builds to the builder: IMAGE_BUILD. */
   static boolean dialsBuilder(String slotType) {
     if (slotType == null) {
       return false;

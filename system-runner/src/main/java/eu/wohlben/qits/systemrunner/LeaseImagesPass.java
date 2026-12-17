@@ -19,7 +19,7 @@ import java.util.function.Supplier;
  * <ul>
  *   <li>the repository of a current image — the latest {@code estate}'s spec images and {@code
  *       warmImages}, and the {@code Ack}'s {@code probeImage};
- *   <li>under one of the {@code Ack}'s slot image prefixes ({@code slotImages}: ci, workspace,
+ *   <li>under one of the {@code Ack}'s slot image prefixes ({@code slotImages}: workspace,
  *       desk, agent, release), whether or not this node runs such leases now (qits-3545). A node
  *       whose desk slots went to 0 kept its last project-agent image for good before;
  *   <li>the node mirror's repository ({@code nodeMirror.image}) and the runner's own repository,
@@ -118,7 +118,7 @@ final class LeaseImagesPass implements HousekeepingPass {
      * A repository named in scope, or one a slot prefix names: the prefix itself, or below it at a
      * name boundary. {@code …/qits/workspace} covers {@code …/qits/workspace} and {@code
      * …/qits/workspace/x}, never {@code …/qits/workspaces}; a prefix that ends in {@code -} or
-     * {@code /}, such as {@code …/qits/ci-}, is a partial name and covers what starts with it.
+     * {@code /}, such as {@code …/qits/agent-}, is a partial name and covers what starts with it.
      */
     boolean covers(String repository) {
       return repositories.contains(repository)

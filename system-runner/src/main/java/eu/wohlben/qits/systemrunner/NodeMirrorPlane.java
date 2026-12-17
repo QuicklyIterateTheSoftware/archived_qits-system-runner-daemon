@@ -74,7 +74,7 @@ import org.jboss.logging.Logger;
  * {@code images} is on the container also carries {@code QITS_MIRROR_NODE_IMAGES=true}, the shared
  * registry base, the image mirror base ({@code imageMirrorUrl}) and an images listener bound to the
  * <b>build network's</b> gateway ({@code qits-system-runner-build-<id8>}, made first through {@link
- * BuildPlane#ensureNetwork} when no CI lease has made it yet, read the way the lease gateway is) at
+ * BuildPlane#ensureNetwork} when no image build has made it yet, read the way the lease gateway is) at
  * port {@value #IMAGES_PORT}: buildkitd is on that network and is the cache's only client, and
  * reaching its own bridge's gateway is traffic to the host. Its cache is a third volume, {@code
  * qits-system-runner-mirror-images-<id8>} at {@value #IMAGES_DIR}, mounted while images is on and
@@ -92,7 +92,7 @@ import org.jboss.logging.Logger;
  * a generation the host raises on each ask, and the plane resets an option when it sees one newer
  * than the one it last applied.
  * In order, each step only after the one before it succeeded: both routing files are emptied and
- * new CI leases get the platform's URLs again (so every lease reads from the platform before the
+ * new RELEASE leases get the platform's URLs again (so every lease reads from the platform before the
  * mirror goes away — it serves both options), the mirror container is stopped and removed, the
  * option's own volume is removed (absent counts as removed) — the state volume for git, the
  * artifacts volume for artifacts, the image cache for images, never another's — and the generation
@@ -140,21 +140,14 @@ import org.jboss.logging.Logger;
  * volume's root stays root's, {@code 0755}, so a lease's user (never root, {@link SlotPolicy#root})
  * can read the files and cannot write them.
  *
- * <p><b>CI leases</b> mount neither file and are not on the lease network: they are created on
- * {@code bridge} and join the build network, where buildkitd runs (its only network; an image
- * build's {@code RUN} shares buildkitd's network namespace). So while {@value #ARTIFACTS_FILE} is
- * written and the artifacts part was also reached from {@code bridge} and from the build network,
- * {@link #ciArtifacts()} hands {@link LeaseLauncher} the node's values for the five plain variables
- * a CI lease's spec carries ({@link #ARTIFACTS_VARIABLES}), which replace the spec's at the lease's
- * create; with {@code GOPROXY} the lease also gets {@value #CI_GOPROXY} (qits-3308). A running CI lease keeps its URLs: a mirror that dies mid-run fails that run's cache
- * misses, and the next lease is created with the platform's.
- *
- * <p><b>RELEASE leases</b> (qits-3377) mount neither file either, but run on the lease network.
- * Their steps get no token, and the platform's registries answer 401 without one, so they must
- * read through the node: while {@value #ARTIFACTS_FILE} is written — reached from the lease network
- * — {@link #leaseArtifacts()} hands {@link LeaseLauncher} the same five values, put in place of the
- * spec's as for CI, {@value #CI_GOPROXY} with them. No bridge or build-network probe: a RELEASE
- * lease is on neither.
+ * <p><b>RELEASE leases</b> (qits-3377) mount neither file, and run on the lease network. Their
+ * steps get no token, and the platform's registries answer 401 without one, so they must read
+ * through the node: while {@value #ARTIFACTS_FILE} is written — reached from the lease network —
+ * {@link #leaseArtifacts()} hands {@link LeaseLauncher} the node's values for the five plain
+ * variables the spec carries ({@link #ARTIFACTS_VARIABLES}), which replace the spec's at the
+ * lease's create; with {@code GOPROXY} the lease also gets {@value #NODE_GOPROXY} (qits-3308). A
+ * running lease keeps its URLs: a mirror that dies mid-run fails that run's cache misses, and the
+ * next lease is created with the platform's.
  *
  * <p>A RELEASE lease also gets {@value #NODE_GIT_URL} — {@code http://<gateway>:47380/git/}, the
  * base the git routing reads through — while {@value #FILE} holds the routing, so the release
@@ -320,15 +313,15 @@ final class NodeMirrorPlane {
 
   /**
    * The five variables a lease resolves artifacts through, in {@value #ARTIFACTS_FILE}'s order:
-   * the plain name a CI lease's spec carries, the {@code QITS_NODE_}-prefixed one {@value
+   * the plain name a RELEASE lease's spec carries, the {@code QITS_NODE_}-prefixed one {@value
    * #ARTIFACTS_FILE} spells it as, and the path under the mirror's {@code /artifacts/} — {@code
    * registry/…} for qits-artifacts, {@code mirror/…} for qits-mirror, the platform URL's own path
-   * after it (qits-ci's {@code CiSlotAddresses}, the workspace profile and npm shim).
+   * after it (the workspace profile and npm shim).
    *
    * <p>{@code GOPROXY} since qits-3308: the node mirror's hosted Go path, then its proxy Go path,
-   * then {@code off}. qits-ci's {@code goModuleOriginCheck} accepts a plain {@code http} entry only
-   * when it is one of {@value #CI_GOPROXY}'s, which {@link SlotPolicy} sets to the same value on
-   * a CI lease it routes. Go falls through only on 404 or 410, so a mirror that fails mid-run fails
+   * then {@code off}. qits-release's Go origin check accepts a plain {@code http} entry only when it
+   * is one of {@value #NODE_GOPROXY}'s, which {@link SlotPolicy} sets to the same value on a
+   * RELEASE lease it routes. Go falls through only on 404 or 410, so a mirror that fails mid-run fails
    * that run's misses, exactly as for Maven and npm.
    */
   static final List<String> ARTIFACTS_VARIABLES =
@@ -340,11 +333,11 @@ final class NodeMirrorPlane {
           "GOPROXY");
 
   /**
-   * The variable a routed CI lease names the node's {@code GOPROXY} in, besides {@code GOPROXY}
-   * itself (qits-3308): the one plain-http value qits-ci's Go origin check accepts. Only the runner
+   * The variable a routed RELEASE lease names the node's {@code GOPROXY} in, besides {@code
+   * GOPROXY} itself (qits-3308): the one plain-http value qits-release's Go origin check accepts. Only the runner
    * sets it; a spec's own is dropped.
    */
-  static final String CI_GOPROXY = "QITS_NODE_GOPROXY";
+  static final String NODE_GOPROXY = "QITS_NODE_GOPROXY";
 
   /**
    * The variable a RELEASE lease gets the node mirror's git base in (qits-3377): {@code
@@ -461,12 +454,9 @@ final class NodeMirrorPlane {
   private final String writer;
   private final String prober;
 
-  /** The build plane's network, buildkitd's ({@link BuildPlane}); null: CI is never routed. */
-  private final String buildNetwork;
-
   /**
-   * The build network the image part binds the gateway of (qits-3005): {@link #buildNetwork}, or
-   * {@link BuildPlane.Names#of}'s when none was given — never null, since images needs it.
+   * The build network the image part binds the gateway of (qits-3005): the one given, or {@link
+   * BuildPlane.Names#of}'s when none was given — never null, since images needs it.
    */
   private final String imagesNetwork;
 
@@ -502,24 +492,11 @@ final class NodeMirrorPlane {
   /** The artifacts part, from the lease network: {@value #READY_ARTIFACTS}. */
   private final Reach artifactsReach = new Reach("artifacts");
 
-  /** The artifacts part, from {@code bridge}: the network a CI lease is created on. */
-  private final Reach ciBridgeReach = new Reach("artifacts for CI");
-
-  /** The artifacts part, from the build network: the one buildkitd's RUN steps resolve on. */
-  private final Reach ciBuildReach = new Reach("artifacts for image builds");
-
   /** What this process last wrote to the routing file; null until the first write. */
   private volatile String written;
 
   /** What this process last wrote to {@value #ARTIFACTS_FILE}; null until the first write. */
   private volatile String writtenArtifacts;
-
-  /**
-   * The five artifacts variables a CI lease created now gets (qits-3004): empty unless the
-   * artifacts routing is written and the mirror was reached from {@code bridge} and the build
-   * network. Read by {@link LeaseLauncher} on its own thread.
-   */
-  private volatile Map<String, String> ciArtifacts = Map.of();
 
   /**
    * The five artifacts variables a RELEASE lease created now gets (qits-3377): empty unless the
@@ -580,8 +557,7 @@ final class NodeMirrorPlane {
 
   /**
    * @param buildNetwork the build plane's network ({@code BuildPlane.Names#network()}), buildkitd's
-   *     only network, which a CI lease joins too: the CI artifacts routing is probed from it and
-   *     from {@code bridge}. Null routes no CI lease
+   *     only network, whose gateway the image part binds; null: {@link BuildPlane.Names#of}'s
    */
   NodeMirrorPlane(
       RunnerIdentity identity,
@@ -620,7 +596,6 @@ final class NodeMirrorPlane {
       String buildNetwork,
       Supplier<Optional<String>> ensureBuildNetwork) {
     this.identity = identity;
-    this.buildNetwork = buildNetwork;
     this.imagesNetwork =
         buildNetwork != null ? buildNetwork : BuildPlane.Names.of(identity, targetId).network();
     this.ensureBuildNetwork = ensureBuildNetwork;
@@ -677,15 +652,6 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * The values a CI lease created now puts in place of its spec's artifacts variables
-   * (qits-3004): the node's while the artifacts routing is live and reached from {@code bridge}
-   * and the build network, else empty. A running lease keeps what it was created with.
-   */
-  Map<String, String> ciArtifacts() {
-    return ciArtifacts;
-  }
-
-  /**
    * The values a RELEASE lease created now puts in place of its spec's artifacts variables
    * (qits-3377): the node's while the artifacts routing is written — reached from the lease
    * network, as for {@value #ARTIFACTS_FILE} — else empty. A running lease keeps what it was
@@ -705,13 +671,12 @@ final class NodeMirrorPlane {
 
   /**
    * The values a lease of a type with {@code route} gets in its environment now: {@link
-   * #ciArtifacts()} for CI, {@link #leaseArtifacts()} and {@link #leaseGit()} for RELEASE, nothing
+   * #leaseArtifacts()} and {@link #leaseGit()} for RELEASE, nothing
    * for a type that reads {@value #ARTIFACTS_FILE} and {@value #FILE} itself.
    */
   Map<String, String> artifactsFor(SlotPolicy.NodeArtifacts route) {
     return switch (route) {
       case SPEC -> Map.of();
-      case CI_NETWORKS -> ciArtifacts;
       case LEASE_NETWORK -> {
         Map<String, String> artifacts = leaseArtifacts;
         String git = leaseGit;
@@ -903,7 +868,6 @@ final class NodeMirrorPlane {
 
   private void forgetReaches() {
     forgetProbes();
-    ciArtifacts = Map.of();
     leaseArtifacts = Map.of();
     leaseGit = null;
   }
@@ -911,7 +875,7 @@ final class NodeMirrorPlane {
   /**
    * The routings emptied, the mirror container gone, {@code volume} gone: empty when all three are
    * done, else what stopped it. Both routings go back to the platform first, since the container
-   * that goes away serves both; a new CI lease gets the platform's URLs from here on too.
+   * that goes away serves both; a new RELEASE lease gets the platform's URLs from here on too.
    */
   private Optional<String> resetVolume(String volume) {
     Mirror seen = mirror();
@@ -962,7 +926,7 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * Both routings sent back to the platform and new CI leases handed the platform's URLs: empty
+   * Both routings sent back to the platform and new RELEASE leases handed the platform's URLs: empty
    * when done, else what stopped it. Called before the mirror container is removed for any reason
    * (off, replaced, reset), since that container serves both parts: a lease must never be routed
    * to a mirror that is not there. Without it a replace (an option switched, a new image) left both
@@ -970,7 +934,6 @@ final class NodeMirrorPlane {
    * cache miss or a git fetch failed (found verifying qits-3004).
    */
   private Optional<String> unroute() {
-    ciArtifacts = Map.of();
     leaseArtifacts = Map.of();
     leaseGit = null;
     // Without an image of its own the runner never wrote the routing, so there is none to empty.
@@ -1073,7 +1036,7 @@ final class NodeMirrorPlane {
       return;
     }
     // qits-3005: the image part binds the build network's gateway, buildkitd's only network, made
-    // first the builder's way when no CI lease has made it yet
+    // first the builder's way when no image build has made it yet
     String buildGateway = null;
     if (config.images()) {
       Optional<String> noBuildNetwork = ensureBuildNetwork.get();
@@ -1599,7 +1562,7 @@ final class NodeMirrorPlane {
 
   /** Every probe passed, forgotten: the next look asks each afresh. */
   private void forgetProbes() {
-    for (Reach reach : List.of(gitReach, artifactsReach, ciBridgeReach, ciBuildReach)) {
+    for (Reach reach : List.of(gitReach, artifactsReach)) {
       reach.forget();
     }
   }
@@ -1636,24 +1599,6 @@ final class NodeMirrorPlane {
     return reachable(artifactsReach, leaseNetwork.name(), READY_ARTIFACTS, now)
         ? artifactsEnv(now.gateway())
         : "";
-  }
-
-  /**
-   * What a CI lease created now gets: {@link #nodeArtifacts} only while the artifacts routing is
-   * written and the artifacts part is reached from {@code bridge}, the network a CI lease is
-   * created on, and from the build network, buildkitd's only one — an image build's {@code RUN}
-   * runs in buildkitd's network namespace ({@code networkMode = "host"} in its toml) and resolves
-   * through the same URL as the lease that started it. Else empty: the spec's own URLs.
-   */
-  private Map<String, String> desiredCiArtifacts(Desired now, boolean routed) {
-    if (!routed || buildNetwork == null) {
-      ciBridgeReach.forget();
-      ciBuildReach.forget();
-      return Map.of();
-    }
-    boolean fromBridge = reachable(ciBridgeReach, SlotPolicy.NETWORK, READY_ARTIFACTS, now);
-    boolean fromBuild = fromBridge && reachable(ciBuildReach, buildNetwork, READY_ARTIFACTS, now);
-    return fromBuild ? nodeArtifacts(now.gateway()) : Map.of();
   }
 
   /**
@@ -1711,7 +1656,7 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * Both routing files and the CI values brought to what the mirror can serve now: one inspect
+   * Both routing files and the RELEASE values brought to what the mirror can serve now: one inspect
    * when the mirror should run, none when it should not.
    */
   private void route(NodeMirror config) {
@@ -1732,12 +1677,10 @@ final class NodeMirrorPlane {
     boolean gitRouted = writeIfChanged(GIT_ROUTING, git) && !git.isEmpty();
     publishReleaseGit(gitRouted ? nodeGitUrl(now.gateway()) : null);
     if (artifacts.isEmpty()) {
-      // withdrawn from new CI and RELEASE leases before the workspaces' file goes empty
-      publishCi(Map.of());
+      // withdrawn from new RELEASE leases before the workspaces' file goes empty
       publishRelease(Map.of());
     }
     boolean artifactsRouted = writeIfChanged(ARTIFACTS_ROUTING, artifacts) && !artifacts.isEmpty();
-    publishCi(desiredCiArtifacts(now, artifactsRouted));
     publishRelease(artifactsRouted ? nodeArtifacts(now.gateway()) : Map.of());
   }
 
@@ -1868,21 +1811,6 @@ final class NodeMirrorPlane {
     }
   }
 
-  /** The CI values from now on, logged when they change. */
-  private void publishCi(Map<String, String> values) {
-    if (values.equals(ciArtifacts)) {
-      return;
-    }
-    ciArtifacts = values;
-    if (values.isEmpty()) {
-      LOG.infof("system-runner's new CI leases resolve artifacts from the platform");
-    } else {
-      LOG.infof(
-          "system-runner's new CI leases resolve artifacts through the node mirror: %s",
-          values.get("QITS_MAVEN_REPOSITORY_URL"));
-    }
-  }
-
   /**
    * {@code content} written to {@code file} unless this process already wrote exactly that. True
    * when the file holds {@code content} afterwards.
@@ -1993,10 +1921,9 @@ final class NodeMirrorPlane {
    * state, health, stamp, configuredStamp, gateway, routing, resets}}, {@code resets} the reset
    * generations applied ({@code {"git": n, "artifacts": m, "images": k}}, qits-3021, qits-3004,
    * qits-3005), {@code
-   * artifacts} the artifacts part's {@code {on, ready, routed, ciRouted}} (qits-3004: the option,
+   * artifacts} the artifacts part's {@code {on, ready, routed}} (qits-3004: the option,
    * whether its {@value #READY_ARTIFACTS} was reached from the lease network for the running build,
-   * whether {@value #ARTIFACTS_FILE} names the mirror, whether a CI lease created now gets the
-   * node's URLs), {@code images} the image part's {@code {on, ready, buildGateway, volume, builder}}
+   * whether {@value #ARTIFACTS_FILE} names the mirror), {@code images} the image part's {@code {on, ready, buildGateway, volume, builder}}
    * (qits-3005: the option, whether the mirror is healthy under the build that binds the build
    * network's gateway, that gateway, the image cache volume, whether the builder's toml lists the
    * cache), {@code routing} {@code unreachable}
@@ -2054,7 +1981,6 @@ final class NodeMirrorPlane {
             && key.equals(artifactsReach.reachedFor));
     String artifactsRouted = writtenArtifacts;
     artifacts.put("routed", artifactsRouted != null && !artifactsRouted.isEmpty());
-    artifacts.put("ciRouted", !ciArtifacts.isEmpty());
     data.put("artifacts", artifacts);
     Map<String, Object> images = new LinkedHashMap<>();
     images.put("on", wanted.images());

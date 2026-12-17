@@ -994,7 +994,7 @@ final class LeaseExecs {
    * or the command (qits-3545). A standing preparer or request container can start before the node
    * mirror is routed or outlive a mirror restart, so reading the mirror at each exec keeps every
    * command on the live mirror without recreating the container. Like {@link
-   * SlotPolicy#containerSpec}, a caller's own {@link NodeMirrorPlane#CI_GOPROXY} or {@link
+   * SlotPolicy#containerSpec}, a caller's own {@link NodeMirrorPlane#NODE_GOPROXY} or {@link
    * NodeMirrorPlane#NODE_GIT_URL} is dropped: only the runner sets them, and either is unset when
    * the mirror is not currently routed.
    */
@@ -1011,7 +1011,7 @@ final class LeaseExecs {
         .env()
         .forEach(
             (key, value) -> {
-              if (NodeMirrorPlane.CI_GOPROXY.equals(key)
+              if (NodeMirrorPlane.NODE_GOPROXY.equals(key)
                   || NodeMirrorPlane.NODE_GIT_URL.equals(key)) {
                 return;
               }
@@ -1029,9 +1029,9 @@ final class LeaseExecs {
     List<String> unset = new ArrayList<>();
     if ((specEnv.containsKey("GOPROXY") || env.containsKey("GOPROXY"))
         && node.containsKey("GOPROXY")) {
-      env.put(NodeMirrorPlane.CI_GOPROXY, node.get("GOPROXY"));
+      env.put(NodeMirrorPlane.NODE_GOPROXY, node.get("GOPROXY"));
     } else {
-      unset.add(NodeMirrorPlane.CI_GOPROXY);
+      unset.add(NodeMirrorPlane.NODE_GOPROXY);
     }
     if (node.containsKey(NodeMirrorPlane.NODE_GIT_URL)) {
       env.put(NodeMirrorPlane.NODE_GIT_URL, node.get(NodeMirrorPlane.NODE_GIT_URL));

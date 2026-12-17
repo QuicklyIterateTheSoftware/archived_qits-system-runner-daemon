@@ -90,7 +90,7 @@ class LeaseImagesPassTest {
 
   private static final SystemRunnerAck ACK =
       new SystemRunnerAck(
-          new SlotImages(REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent"),
+          new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null, null),
           WS_IMAGE,
           null);
 
@@ -282,7 +282,8 @@ class LeaseImagesPassTest {
     awaitTrue(() -> domain.currentImages().contains(WS_IMAGE));
     LeaseImagesPass.Scope scope = domain.imageScope();
     assertTrue(scope.covers(REGISTRY + "project-agent"), scope::toString);
-    assertTrue(scope.covers(REGISTRY + "ci-go"), scope::toString);
+    assertFalse(
+        scope.covers(REGISTRY + "ci-go"), "no CI prefix since qits-4010: " + scope);
     assertTrue(scope.keep().contains(WS_IMAGE), scope::toString);
   }
 
