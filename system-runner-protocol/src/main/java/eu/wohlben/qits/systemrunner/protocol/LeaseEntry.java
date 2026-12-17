@@ -13,7 +13,7 @@ package eu.wohlben.qits.systemrunner.protocol;
  * @param workVolume the lease's <b>work key</b> — {@code ws-<rowId>} or {@code desk-<deskId>} —
  *     from which the runner derives the work volume {@code
  *     qits-system-runner-work-<workKey>-<id8>}; never a volume name, so no frame can point the
- *     runner at a volume it does not own. Null for a type without one (CI)
+ *     runner at a volume it does not own. Null for a type without one
  * @param adopt the retired runner's container and volume to take over, or null
  * @param generation the owner's refresh counter (qits-2091): the runner labels the container with
  *     it and recreates the container — keeping its volume — when an entry carries a different one,

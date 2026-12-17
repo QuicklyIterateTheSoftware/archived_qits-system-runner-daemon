@@ -35,7 +35,6 @@ class ImageBuildFromGitTest {
   private static final String REGISTRY = "registry.qits.example.eu/qits/";
   private static final SlotImages IMAGES =
       new SlotImages(
-          REGISTRY + "ci-",
           REGISTRY + "workspace",
           REGISTRY + "project-agent",
           REGISTRY + "agent",
@@ -46,7 +45,7 @@ class ImageBuildFromGitTest {
   private static final LeaseRepository REPO =
       new LeaseRepository("11111111-2222-3333-4444-555555555555", "qits-x-service");
   private static final SlotPolicy.Build BUILD =
-      new SlotPolicy.Build("qits-system-runner-build-1a2b3c4d", "tcp://buildkitd:1234", 1);
+      new SlotPolicy.Build("qits-system-runner-build-1a2b3c4d", "tcp://buildkitd:1234");
   private static final String LEASES = "qits-system-runner-leases-1a2b3c4d";
 
   private static ImageBuild push(String worktree) {

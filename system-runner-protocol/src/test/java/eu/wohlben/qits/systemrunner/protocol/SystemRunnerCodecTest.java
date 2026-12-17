@@ -90,7 +90,7 @@ class SystemRunnerCodecTest {
                 workspace(),
                 endedDesk(),
                 new LeaseEntry(
-                    "l3", SlotType.CI, DesiredState.RUNNING, bareSpec(), "h", null, null),
+                    "l3", SlotType.AGENT, DesiredState.RUNNING, bareSpec(), "h", "agent-3", null),
                 new LeaseEntry(
                     "l4", SlotType.WORKSPACE, DesiredState.RUNNING, bareSpec(), "h", "ws-9", null, 3)),
             List.of("qits-system-runner-work-ws-9-1a2b3c4d"),
@@ -545,9 +545,10 @@ class SystemRunnerCodecTest {
     SystemRunnerAck ext =
         new SystemRunnerAck(
             new SlotImages(
-                "registry.qits.example.eu/qits/ci-",
                 "registry.qits.example.eu/qits/workspace",
-                "registry.qits.example.eu/qits/project-agent"),
+                "registry.qits.example.eu/qits/project-agent",
+                null,
+                null),
             WS_IMAGE,
             Map.of("docker.io", "mirror.qits.example.eu/docker"));
     Ack ack = new Ack(1, 4, List.of(L1), ext.extensions());
@@ -556,8 +557,7 @@ class SystemRunnerCodecTest {
     Ack ackBack = (Ack) CODEC.decode(ackWire);
     assertEquals(ext, SystemRunnerAck.of(ackBack));
     assertEquals(
-        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":"
-            + "\"registry.qits.example.eu/qits/ci-\",\"workspace\":"
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"workspace\":"
             + "\"registry.qits.example.eu/qits/workspace\",\"desk\":"
             + "\"registry.qits.example.eu/qits/project-agent\"},\"probeImage\":\""
             + WS_IMAGE
@@ -578,17 +578,16 @@ class SystemRunnerCodecTest {
     SystemRunnerAck ext =
         new SystemRunnerAck(
             new SlotImages(
-                "registry.qits.example.eu/qits/ci-",
                 "registry.qits.example.eu/qits/workspace",
                 "registry.qits.example.eu/qits/project-agent",
-                "registry.qits.example.eu/qits/agent"),
+                "registry.qits.example.eu/qits/agent",
+                null),
             null,
             null);
     Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
     assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
     assertEquals(
-        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":"
-            + "\"registry.qits.example.eu/qits/ci-\",\"workspace\":"
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"workspace\":"
             + "\"registry.qits.example.eu/qits/workspace\",\"desk\":"
             + "\"registry.qits.example.eu/qits/project-agent\",\"agent\":"
             + "\"registry.qits.example.eu/qits/agent\"},\"probeImage\":null,"
@@ -598,7 +597,8 @@ class SystemRunnerCodecTest {
         "registry.qits.example.eu/qits/agent",
         SystemRunnerAck.of((Ack) CODEC.decode(ackWire)).slotImages().of(SlotType.AGENT));
 
-    // A server from before qits-2519 sends slotImages{ci, workspace, desk} alone.
+    // A server from before qits-2519 sends slotImages{ci, workspace, desk} alone; ci is ignored
+    // (qits-4010).
     Map<String, Object> images = new LinkedHashMap<>();
     images.put("ci", "registry.qits.example.eu/qits/ci-");
     images.put("workspace", "registry.qits.example.eu/qits/workspace");
@@ -608,9 +608,10 @@ class SystemRunnerCodecTest {
     SlotImages decoded = SystemRunnerAck.of(old).slotImages();
     assertEquals(
         new SlotImages(
-            "registry.qits.example.eu/qits/ci-",
             "registry.qits.example.eu/qits/workspace",
-            "registry.qits.example.eu/qits/project-agent"),
+            "registry.qits.example.eu/qits/project-agent",
+            null,
+            null),
         decoded);
     assertNull(decoded.agent());
     assertNull(decoded.of(SlotType.AGENT), "no agent prefix: every AGENT lease is refused");
@@ -636,7 +637,7 @@ class SystemRunnerCodecTest {
 
     assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
     assertEquals(
-        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":null,"
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{"
             + "\"workspace\":null,\"desk\":null},\"probeImage\":null,\"registryMirrors\":null,"
             + "\"nodeMirror\":{\"git\":true,"
             + "\"image\":\"registry.qits.example.eu/qits/qits-mirror-node:2026.1202.1\","
@@ -1161,7 +1162,6 @@ class SystemRunnerCodecTest {
     SystemRunnerAck ext =
         new SystemRunnerAck(
             new SlotImages(
-                "registry.qits.example.eu/qits/build-images/ci-slot",
                 "registry.qits.example.eu/qits/workspace",
                 "registry.qits.example.eu/qits/project-agent",
                 "registry.qits.example.eu/qits/agent",
@@ -1171,8 +1171,7 @@ class SystemRunnerCodecTest {
     Map<String, Object> ackWire = CODEC.encode(new Ack(1, 4, List.of(), ext.extensions()));
     assertEquals(ext, SystemRunnerAck.of((Ack) CODEC.decode(ackWire)));
     assertEquals(
-        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"ci\":"
-            + "\"registry.qits.example.eu/qits/build-images/ci-slot\",\"workspace\":"
+        "{\"type\":\"ack\",\"capabilityVersion\":1,\"slots\":4,\"slotImages\":{\"workspace\":"
             + "\"registry.qits.example.eu/qits/workspace\",\"desk\":"
             + "\"registry.qits.example.eu/qits/project-agent\",\"agent\":"
             + "\"registry.qits.example.eu/qits/agent\",\"release\":"
@@ -1181,10 +1180,10 @@ class SystemRunnerCodecTest {
         Json.write(ackWire));
     SlotImages before =
         new SlotImages(
-            "registry.qits.example.eu/qits/ci-",
             "registry.qits.example.eu/qits/workspace",
             "registry.qits.example.eu/qits/project-agent",
-            "registry.qits.example.eu/qits/agent");
+            "registry.qits.example.eu/qits/agent",
+            null);
     SystemRunnerAck beforeAck = new SystemRunnerAck(before, null, null);
     Map<String, Object> oldWire = CODEC.encode(new Ack(1, 4, List.of(), beforeAck.extensions()));
     assertFalse(Json.write(oldWire).contains("release"), "no release key while there is none");
@@ -1755,6 +1754,24 @@ class SystemRunnerCodecTest {
     assertMalformed(
         Map.of(
             "type", "inventory", "leases", List.of(Map.of("state", "RUNNING")), "volumes", List.of()));
+  }
+
+  @Test
+  void aLeaseOfTheRemovedCiSlotTypeIsDroppedFromTheEstate() {
+    // qits-4010: a host before it may still name a CI lease; the runner runs none
+    Map<String, Object> spec = Map.of("image", WS_IMAGE, "user", "1001");
+    Map<String, Object> wire = new LinkedHashMap<>();
+    wire.put("type", "estate");
+    wire.put(
+        "leases",
+        List.of(
+            Map.of("leaseId", L1, "slotType", "CI", "desired", "RUNNING", "spec", spec, "specHash", "h"),
+            Map.of(
+                "leaseId", L2, "slotType", "WORKSPACE", "desired", "RUNNING", "spec", spec,
+                "specHash", "h", "workVolume", "ws-1")));
+    wire.put("purges", List.of());
+    Estate estate = (Estate) CODEC.decode(wire);
+    assertEquals(List.of(L2), estate.leases().stream().map(LeaseEntry::leaseId).toList());
   }
 
   @Test

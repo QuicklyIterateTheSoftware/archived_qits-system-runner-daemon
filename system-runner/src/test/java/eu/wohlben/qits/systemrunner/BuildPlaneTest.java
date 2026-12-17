@@ -669,7 +669,7 @@ class BuildPlaneTest {
   void aBuilderOnA40000MbNodeTakesItAllAndHoldsSixBuildsOf6000Mb() {
     BuildkitSettings.Budget budget = BuildkitSettings.DEFAULTS.budget(40000);
     assertEquals(40000L << 20, budget.memoryBytes());
-    assertEquals(4, budget.width(), "four 8 GiB builds through the CI gate");
+    assertEquals(4, budget.width(), "four 8 GiB builds at once");
     assertEquals(6, budget.memoryBytes() / (6000L << 20), "six 6000 MB image builds fit its cap");
   }
 
@@ -738,13 +738,13 @@ class BuildPlaneTest {
 
   @Test
   void aStoppedBuilderFailsAStaleOneIsOkAndAMissingNetworkBesideABuilderFails() throws Exception {
-    // A stale stamp is reported, not failed: a failure quarantines the target out of the CI
-    // lease that would replace the builder (qits-2090).
+    // A stale stamp is reported, not failed: a failure quarantines the target out of the image
+    // build lease that would replace the builder (qits-2090).
     docker.answerFor("inspect", BUILDER, 0, "0123456789abcdef|running\n", "");
     RunnerHealthCheck.Result stale = TargetHealthChecks.buildkit(plane);
     assertTrue(stale.ok(), stale.detail());
     assertEquals(true, stale.data().get("stale"));
-    assertTrue(stale.detail().contains("the next CI lease replaces it"), stale.detail());
+    assertTrue(stale.detail().contains("the next image build lease replaces it"), stale.detail());
     docker.answerFor("inspect", BUILDER, 0, plane.configuredStamp() + "|exited\n", "");
     assertFalse(TargetHealthChecks.buildkit(plane).ok());
     docker.answerFor("inspect", BUILDER, 0, plane.configuredStamp() + "|running\n", "");
@@ -1056,7 +1056,7 @@ class BuildPlaneTest {
 
   private static final long GIB = 1024L * 1024 * 1024;
 
-  /** A stale builder under {@code memory}/{@code memorySwap}, with a CI lease on the network. */
+  /** A stale builder under {@code memory}/{@code memorySwap}, with an image build lease on the network. */
   private BuildPlane inUseStaleBuilder(String image, long memory, long memorySwap)
       throws Exception {
     BuildPlane fresh = planeWith(() -> List.of());

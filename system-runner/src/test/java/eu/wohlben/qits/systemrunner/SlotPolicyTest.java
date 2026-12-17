@@ -35,7 +35,6 @@ class SlotPolicyTest {
   private static final String REGISTRY = "registry.qits.example.eu/qits/";
   private static final SlotImages IMAGES =
       new SlotImages(
-          REGISTRY + "ci-",
           REGISTRY + "workspace",
           REGISTRY + "project-agent",
           REGISTRY + "agent",
@@ -43,7 +42,6 @@ class SlotPolicyTest {
   private static final String WS_IMAGE = REGISTRY + "workspace:2026.1023.1";
   private static final String DESK_IMAGE = REGISTRY + "project-agent:2026.1023.1";
   private static final String AGENT_IMAGE = REGISTRY + "agent:2026.1123.1";
-  private static final String CI_IMAGE = REGISTRY + "ci-slot@sha256:abc";
   private static final String RELEASE_IMAGE = REGISTRY + "build-images/ci-slot:2026.1207.1";
   private static final String RELEASE_KEY = "rel-qrels-rr-1";
   private static final String STEP = "./mvnw -B verify";
@@ -60,130 +58,29 @@ class SlotPolicyTest {
           "qits_shared_dot_claude",
           "qits_shared_m2",
           "qits_shared_pnpm",
-          "qits-system-runner-ci-git-1a2b3c4d",
-          "qits-system-runner-ci-daemon-1a2b3c4d",
           null);
   private static final SlotPolicy.Build BUILD =
       new SlotPolicy.Build(
           "qits-system-runner-build-1a2b3c4d",
-          "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234",
-          1);
+          "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234");
   private static final String LEASES = "qits-system-runner-leases-1a2b3c4d";
 
   // --- the table ---------------------------------------------------------------------------------
 
-  @Test
-  void ciIsTheDossiersColumn() {
-    SlotPolicy ci = SlotPolicy.of(SlotType.CI);
-    assertTrue(ci.enabled);
-    assertFalse(ci.credentialHome, "/claude-home: never");
-    assertFalse(ci.workVolume, "/workspace: the container filesystem");
-    assertEquals(List.of(Cache.CI_GIT, Cache.CI_DAEMON), ci.caches, "no dependency cache (qits-3463)");
-    assertEquals("/cache/git", Cache.CI_GIT.target);
-    assertEquals("/caches/ci-daemon", Cache.CI_DAEMON.target);
-    assertTrue(ci.buildNetwork, "bridge + the build network");
-    assertTrue(ci.injectsBuildkitHost);
-    assertTrue(ci.capDropAll);
-    assertTrue(ci.noNewPrivileges);
-    assertTrue(ci.init);
-    assertFalse(ci.restartUnlessStopped);
-    assertFalse(ci.lifecycle().restartsUnlessStopped(), "restart: no");
-    assertFalse(ci.agentVolumes(), "no external node volume is ever asked after for CI");
-    assertNull(ci.workKeyPrefix);
-    assertEquals(SlotPolicy.RunNetwork.BRIDGE, ci.runNetwork, "CI stays on bridge (qits-2270)");
-    assertFalse(ci.onLeaseNetwork());
-    assertEquals("bridge", ci.runNetwork(LEASES));
-    assertEquals(List.of("bridge", BUILD.network()), ci.networks(BUILD, LEASES));
-    assertEquals(List.of("bridge", BUILD.network()), ci.networks(BUILD, null));
-
-    ContainerSpec c =
-        ci.containerSpec(NAME, spec(CI_IMAGE, env(), "1001"), ALL_MOUNTS, BUILD, LEASES);
-    assertEquals(CI_IMAGE, c.image());
-    assertEquals(NAME, c.explicitName());
-    assertEquals("1001", c.user());
-    assertTrue(c.init(), "--init");
-    assertEquals("bridge", c.network(), "the run's network; the build network is joined after");
-    assertTrue(c.aliases().isEmpty());
-    assertTrue(c.addHosts().isEmpty());
-    assertFalse(c.hostDockerSocket(), "never the docker socket");
-    assertTrue(c.entrypoint().isEmpty() && c.args().isEmpty(), "the image's own command");
-    assertTrue(c.volumeMounts().isEmpty(), "/workspace is the container filesystem");
-    assertEquals(
-        List.of(
-            new ContainerSpec.SharedMount("qits-system-runner-ci-git-1a2b3c4d", "/cache/git"),
-            new ContainerSpec.SharedMount(
-                "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon")),
-        c.sharedMounts());
-    Map<String, String> expected = new LinkedHashMap<>(env());
-    expected.put("BUILDKIT_HOST", "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234");
-    expected.put("QITS_CI_BUILDER_SLOTS", "1");
-    assertEquals(expected, c.env());
-    assertFalse(c.env().containsKey("CLAUDE_CONFIG_DIR"), "no /claude-home, no config dir");
-    assertFalse(c.env().containsKey("HOME"), "the image's own");
-    assertEquals(
-        new ContainerSpec.SecurityPosture(true, true, "4g", "8g", 512L, "2", 800), c.security(),
-        "cap-drop ALL and no-new-privileges, with the spec's limits");
-    assertEquals(ContainerSpec.PullPolicy.MISSING, c.pullPolicy());
-  }
-
   /**
-   * qits-3004: the node mirror's artifacts values replace a CI spec's own artifacts variables —
-   * only those the spec sets — and no other type's environment, which reads {@code
-   * /run/qits-node/artifacts.env} itself.
+   * qits-3004: the node mirror's artifacts values leave the agent types' environment alone: they
+   * read {@code /run/qits-node/artifacts.env} themselves.
    */
   @Test
-  void theNodesArtifactsValuesReplaceACiSpecsOwnAndNoOtherTypes() {
+  void theNodesArtifactsValuesLeaveTheAgentTypesSpecsAlone() {
     Map<String, String> platform = new LinkedHashMap<>(env());
     platform.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
-    platform.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
     String platformGoproxy =
         "https://registry.qits.example.eu/artifacts/go/go,"
             + "https://mirror.qits.example.eu/mirror/go/golang,off";
     platform.put("GOPROXY", platformGoproxy);
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
     assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
-    String nodeGoproxy =
-        "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
-            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off";
-
-    ContainerSpec ci =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, node);
-    assertEquals(
-        "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven",
-        ci.env().get("QITS_MAVEN_REPOSITORY_URL"));
-    assertEquals(
-        "http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central",
-        ci.env().get("QITS_MAVEN_CENTRAL_URL"));
-    assertEquals(nodeGoproxy, ci.env().get("GOPROXY"), "qits-3308: Go reads through the node");
-    assertEquals(
-        nodeGoproxy,
-        ci.env().get("QITS_NODE_GOPROXY"),
-        "the one plain-http value qits-ci's Go origin check accepts, set beside GOPROXY");
-    assertFalse(ci.env().containsKey("QITS_NPM_REGISTRY_URL"), "a key the spec lacks stays out");
-    assertFalse(ci.env().containsKey("QITS_NPM_PROXY_URL"));
-    assertEquals("qits_tok_X", ci.env().get("QITS_TOKEN"), "the rest is the spec's");
-
-    assertEquals(
-        SlotPolicy.CI
-            .containerSpec(NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES)
-            .env(),
-        SlotPolicy.CI
-            .containerSpec(
-                NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of())
-            .env(),
-        "not routed: the spec passes through unchanged");
-    assertEquals(
-        "https://registry.qits.example.eu/artifacts/maven/maven",
-        SlotPolicy.CI
-            .containerSpec(NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES)
-            .env()
-            .get("QITS_MAVEN_REPOSITORY_URL"));
-    ContainerSpec unrouted =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, platform, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of());
-    assertEquals(platformGoproxy, unrouted.env().get("GOPROXY"), "off: GOPROXY is the spec's");
-    assertFalse(unrouted.env().containsKey("QITS_NODE_GOPROXY"), "off: no node GOPROXY");
 
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
       ContainerSpec other =
@@ -200,70 +97,11 @@ class SlotPolicyTest {
   }
 
   /**
-   * qits-3308: only the runner names the node's GOPROXY. A CI spec that carries its own {@code
-   * QITS_NODE_GOPROXY} loses it, routed or not, so a spec can never widen what qits-ci's Go origin
-   * check accepts; and a spec with no {@code GOPROXY} gets none of the two.
-   */
-  @Test
-  void aCiSpecsOwnNodeGoproxyIsDroppedAndASpecWithoutGoproxyGetsNone() {
-    Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
-    Map<String, String> forged = new LinkedHashMap<>(env());
-    forged.put("GOPROXY", "https://registry.qits.example.eu/artifacts/go/go,off");
-    forged.put("QITS_NODE_GOPROXY", "http://10.0.0.9:47380/artifacts/registry/evil,off");
-    ContainerSpec unrouted =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, forged, "1001"), ALL_MOUNTS, BUILD, LEASES, Map.of());
-    assertFalse(unrouted.env().containsKey("QITS_NODE_GOPROXY"), "not routed: dropped");
-    ContainerSpec routed =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, forged, "1001"), ALL_MOUNTS, BUILD, LEASES, node);
-    assertEquals(node.get("GOPROXY"), routed.env().get("QITS_NODE_GOPROXY"), "routed: the node's");
-
-    ContainerSpec noGo =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, env(), "1001"), ALL_MOUNTS, BUILD, LEASES, node);
-    assertFalse(noGo.env().containsKey("GOPROXY"), "a key the spec lacks stays out");
-    assertFalse(noGo.env().containsKey("QITS_NODE_GOPROXY"));
-  }
-
-  @Test
-  void aCiLeaseNeverMountsTheCredentialVolumeTheAgentCachesOrAWorkVolume() {
-    for (SlotPolicy.Mounts mounts :
-        List.of(
-            ALL_MOUNTS,
-            new SlotPolicy.Mounts(
-                "qits-system-runner-work-ws-42-1a2b3c4d",
-                "qits-system-runner-dot-claude-1a2b3c4d",
-                "qits-system-runner-m2-1a2b3c4d",
-                "qits-system-runner-pnpm-1a2b3c4d",
-                "qits-system-runner-ci-git-1a2b3c4d",
-                "qits-system-runner-ci-daemon-1a2b3c4d",
-                null))) {
-      ContainerSpec c =
-          SlotPolicy.CI.containerSpec(
-              NAME, spec(CI_IMAGE, Map.of(), "1001"), mounts, BUILD, LEASES);
-      List<String> mounted = new java.util.ArrayList<>();
-      c.volumeMounts().forEach(m -> mounted.add(m.volumeName()));
-      c.sharedMounts().forEach(m -> mounted.add(m.sharedName()));
-      for (String never :
-          List.of(mounts.workVolume(), mounts.credential(), mounts.m2(), mounts.pnpm())) {
-        assertFalse(mounted.contains(never), never + " in " + mounted);
-      }
-      assertEquals(List.of(mounts.ciGit(), mounts.ciDaemon()), mounted);
-      List<String> targets = new java.util.ArrayList<>();
-      c.volumeMounts().forEach(m -> targets.add(m.containerPath()));
-      c.sharedMounts().forEach(m -> targets.add(m.containerPath()));
-      assertFalse(targets.contains("/claude-home"));
-      assertFalse(targets.contains("/workspace"));
-    }
-  }
-
-  /**
    * qits-3003: the node's git routing volume at /run/qits-node in every agent type, after the
-   * other mounts — never in CI, and nothing there when the runner names none.
+   * other mounts, and nothing there when the runner names none.
    */
   @Test
-  void workspaceDeskAndAgentMountTheGitRoutingVolumeAtRunQitsNodeAndCiNever() {
+  void workspaceDeskAndAgentMountTheGitRoutingVolumeAtRunQitsNode() {
     String nodeGit = "qits-system-runner-node-git-1a2b3c4d";
     SlotPolicy.Mounts withRouting =
         new SlotPolicy.Mounts(
@@ -271,8 +109,6 @@ class SlotPolicyTest {
             ALL_MOUNTS.credential(),
             ALL_MOUNTS.m2(),
             ALL_MOUNTS.pnpm(),
-            ALL_MOUNTS.ciGit(),
-            ALL_MOUNTS.ciDaemon(),
             nodeGit);
     ContainerSpec.SharedMount routing = new ContainerSpec.SharedMount(nodeGit, "/run/qits-node");
     for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
@@ -291,42 +127,22 @@ class SlotPolicyTest {
               .noneMatch(m -> m.containerPath().equals("/run/qits-node")),
           "no routing volume named, nothing at /run/qits-node");
     }
-    assertFalse(SlotPolicy.CI.nodeGit);
-    ContainerSpec ci =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, Map.of(), "1001"), withRouting, BUILD, LEASES);
-    assertTrue(
-        ci.sharedMounts().stream()
-            .noneMatch(m -> m.sharedName().equals(nodeGit) || m.containerPath().startsWith("/run")),
-        ci.sharedMounts()::toString);
   }
 
   /**
-   * qits-3419, qits-3463: a CI lease mounts no shared dependency cache — no maven repository,
-   * npm/pnpm store or Go module cache another lease can write — on any target, so nothing at
-   * /caches/m2, /caches/pnpm or /caches/go; only the git and daemon caches. No agent type mounts
-   * anything under /caches/go either.
+   * qits-3419, qits-3463, qits-4010: no agent type mounts anything under /caches/go or a removed CI
+   * cache.
    */
   @Test
-  void aCiLeaseMountsNoSharedDependencyCacheOnlyTheGitAndDaemonCaches() {
-    ContainerSpec ci =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, Map.of(), "1001"), ALL_MOUNTS, BUILD, LEASES);
-    assertEquals(
-        List.of(
-            new ContainerSpec.SharedMount("qits-system-runner-ci-git-1a2b3c4d", "/cache/git"),
-            new ContainerSpec.SharedMount(
-                "qits-system-runner-ci-daemon-1a2b3c4d", "/caches/ci-daemon")),
-        ci.sharedMounts());
-    assertTrue(ci.volumeMounts().isEmpty(), ci.volumeMounts()::toString);
-    for (SlotType type : List.of(SlotType.CI, SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+  void noLeaseMountsARemovedCiCacheOrAGoCache() {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
       ContainerSpec c =
           SlotPolicy.of(type)
               .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
       for (ContainerSpec.SharedMount m : c.sharedMounts()) {
         assertFalse(m.containerPath().startsWith("/caches/go"), type + " " + m);
         assertFalse(
-            m.sharedName().matches(".*-ci-(m2|pnpm|gomod)-.*"), type + " " + c.sharedMounts());
+            m.sharedName().matches(".*-ci-(git|daemon|m2|pnpm|gomod)-.*"), type + " " + c.sharedMounts());
       }
     }
   }
@@ -341,7 +157,6 @@ class SlotPolicyTest {
         assertFalse(m.sharedName().contains("-ci-"), type + " " + m);
       }
       assertFalse(c.env().containsKey("BUILDKIT_HOST"), type.name());
-      assertFalse(c.env().containsKey("QITS_CI_BUILDER_SLOTS"), type.name());
       assertEquals(List.of(LEASES), SlotPolicy.of(type).networks(BUILD, LEASES), type.name());
       assertEquals(List.of(LEASES), SlotPolicy.of(type).networks(null, LEASES), type.name());
       assertEquals(LEASES, c.network(), type.name());
@@ -363,31 +178,18 @@ class SlotPolicyTest {
   }
 
   @Test
-  void aCiLeasesEnvCarriesTheBuildGatesWidthAsQitsCiBuilderSlots() {
-    SlotPolicy.Build wideGate =
-        new SlotPolicy.Build(
-            "qits-system-runner-build-1a2b3c4d",
-            "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234",
-            4);
-    ContainerSpec c =
-        SlotPolicy.CI.containerSpec(
-            NAME, spec(CI_IMAGE, env(), "1001"), ALL_MOUNTS, wideGate, LEASES);
-    assertEquals("4", c.env().get("QITS_CI_BUILDER_SLOTS"));
-  }
-
-  @Test
-  void aCiLeaseWithoutItsBuildPlaneIsNeverSpecified() {
+  void anImageBuildLeaseWithoutItsBuildPlaneIsNeverSpecified() {
     assertThrows(
         IllegalStateException.class,
         () ->
-            SlotPolicy.CI.containerSpec(NAME, spec(CI_IMAGE, Map.of(), "1001"), ALL_MOUNTS, LEASES));
-    assertThrows(IllegalStateException.class, () -> SlotPolicy.CI.networks(null, LEASES));
+            SlotPolicy.IMAGE_BUILD.containerSpec(
+                NAME, spec(RELEASE_IMAGE, Map.of(), "1001"), ALL_MOUNTS, LEASES));
+    assertThrows(IllegalStateException.class, () -> SlotPolicy.IMAGE_BUILD.networks(null, LEASES));
   }
 
   @Test
   void workspaceIsTheDossiersColumn() {
     SlotPolicy ws = SlotPolicy.of(SlotType.WORKSPACE);
-    assertTrue(ws.enabled);
     assertTrue(ws.credentialHome);
     assertTrue(ws.workVolume);
     assertEquals(List.of(Cache.M2, Cache.PNPM), ws.caches);
@@ -399,8 +201,6 @@ class SlotPolicyTest {
     assertFalse(ws.restartUnlessStopped);
     assertFalse(ws.lifecycle().restartsUnlessStopped(), "restart: no");
     assertEquals("ws-", ws.workKeyPrefix);
-    assertEquals(SlotPolicy.RunNetwork.LEASE, ws.runNetwork, "the lease network (qits-2269)");
-    assertTrue(ws.onLeaseNetwork());
     assertEquals(LEASES, ws.runNetwork(LEASES));
     assertEquals(List.of(LEASES), ws.networks(null, LEASES));
 
@@ -411,7 +211,6 @@ class SlotPolicyTest {
   @Test
   void deskIsTheDossiersColumn() {
     SlotPolicy desk = SlotPolicy.of(SlotType.DESK);
-    assertTrue(desk.enabled);
     assertTrue(desk.credentialHome);
     assertTrue(desk.workVolume);
     assertEquals(List.of(Cache.M2, Cache.PNPM), desk.caches);
@@ -423,8 +222,6 @@ class SlotPolicyTest {
     assertTrue(desk.restartUnlessStopped);
     assertTrue(desk.lifecycle().restartsUnlessStopped(), "restart: unless-stopped");
     assertEquals("desk-", desk.workKeyPrefix);
-    assertEquals(SlotPolicy.RunNetwork.LEASE, desk.runNetwork, "the lease network (qits-2269)");
-    assertTrue(desk.onLeaseNetwork());
     assertEquals(LEASES, desk.runNetwork(LEASES));
     assertEquals(List.of(LEASES), desk.networks(null, LEASES));
 
@@ -436,7 +233,6 @@ class SlotPolicyTest {
   void agentIsTheDesksColumnButItsWorkKey() {
     SlotPolicy agent = SlotPolicy.of(SlotType.AGENT);
     assertEquals(SlotType.AGENT, agent.type);
-    assertTrue(agent.enabled);
     assertTrue(agent.credentialHome);
     assertTrue(agent.workVolume);
     assertEquals(List.of(Cache.M2, Cache.PNPM), agent.caches);
@@ -448,8 +244,6 @@ class SlotPolicyTest {
     assertTrue(agent.restartUnlessStopped);
     assertTrue(agent.lifecycle().restartsUnlessStopped(), "restart: unless-stopped");
     assertEquals("agent-", agent.workKeyPrefix);
-    assertEquals(SlotPolicy.RunNetwork.LEASE, agent.runNetwork, "the lease network (qits-2269)");
-    assertTrue(agent.onLeaseNetwork());
     assertTrue(agent.agentVolumes());
     assertEquals(LEASES, agent.runNetwork(LEASES));
     assertEquals(List.of(LEASES), agent.networks(null, LEASES));
@@ -458,7 +252,6 @@ class SlotPolicyTest {
     assertContainer(c, AGENT_IMAGE, "1234", true);
 
     SlotPolicy desk = SlotPolicy.DESK;
-    assertEquals(desk.enabled, agent.enabled);
     assertEquals(desk.credentialHome, agent.credentialHome);
     assertEquals(desk.workVolume, agent.workVolume);
     assertEquals(desk.caches, agent.caches);
@@ -468,7 +261,6 @@ class SlotPolicyTest {
     assertEquals(desk.noNewPrivileges, agent.noNewPrivileges);
     assertEquals(desk.init, agent.init);
     assertEquals(desk.restartUnlessStopped, agent.restartUnlessStopped);
-    assertEquals(desk.runNetwork, agent.runNetwork);
     assertEquals(
         desk.containerSpec(NAME, spec(AGENT_IMAGE, env(), "1234"), MOUNTS, LEASES), c,
         "the same container spec as a desk's, cell for cell");
@@ -532,27 +324,9 @@ class SlotPolicyTest {
   // --- the refusals ------------------------------------------------------------------------------
 
   @Test
-  void aCiLeaseOfTheCiImageAndANonRootUserPasses() {
-    assertEquals(
-        Optional.empty(),
-        SlotPolicy.CI.refusal(entry(SlotType.CI, spec(CI_IMAGE, env(), "1001"), null), IMAGES),
-        "no work key: CI has no work volume");
-    assertTrue(
-        SlotPolicy.CI
-            .refusal(entry(SlotType.CI, spec(WS_IMAGE, env(), "1001"), null), IMAGES)
-            .orElseThrow()
-            .contains("is not a CI image"));
-    assertTrue(
-        SlotPolicy.CI
-            .refusal(entry(SlotType.CI, spec(CI_IMAGE, env(), "0"), null), IMAGES)
-            .orElseThrow()
-            .contains("may not run as user 0"));
-  }
-
-  @Test
   void aSpecEnvKeyThePolicyOwnsIsRefusedNamingIt() {
     for (SlotType type : SlotType.values()) {
-      for (String key : Set.of("BUILDKIT_HOST", "QITS_CI_BUILDER_SLOTS", "HOME", "CLAUDE_CONFIG_DIR")) {
+      for (String key : Set.of("BUILDKIT_HOST", "HOME", "CLAUDE_CONFIG_DIR")) {
         Map<String, String> env = new LinkedHashMap<>(envOf(type));
         env.put(key, "/somewhere");
         Optional<String> refused =
@@ -588,8 +362,7 @@ class SlotPolicyTest {
         SlotPolicy.AGENT
             .refusal(
                 entry(SlotType.AGENT, spec(AGENT_IMAGE, Map.of(), "1000"), "agent-1"),
-                new SlotImages(
-                    REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent"))
+                new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null, null))
             .orElseThrow()
             .contains("no AGENT image is pinned"),
         "a host from before qits-2519 names no agent prefix");
@@ -685,7 +458,6 @@ class SlotPolicyTest {
   @Test
   void releaseIsTheDossiersColumn() {
     SlotPolicy release = SlotPolicy.of(SlotType.RELEASE);
-    assertTrue(release.enabled);
     assertFalse(release.credentialHome, "/claude-home: never");
     assertTrue(release.workVolume, "/workspace: the request's work volume");
     assertEquals(List.of(), release.caches, "no cache: the volume holds the dependencies");
@@ -700,7 +472,6 @@ class SlotPolicyTest {
     assertFalse(release.agentVolumes(), "no external node volume is ever asked after");
     assertEquals("rel-", release.workKeyPrefix);
     assertTrue(release.step);
-    assertTrue(release.onLeaseNetwork(), "the lease network, as the agent types (qits-2269)");
     assertEquals(List.of(LEASES), release.networks(null, LEASES));
 
     SlotPolicy.Mounts mounts =
@@ -709,8 +480,6 @@ class SlotPolicyTest {
             "qits_shared_dot_claude",
             "qits_shared_m2",
             "qits_shared_pnpm",
-            "qits-system-runner-ci-git-1a2b3c4d",
-            "qits-system-runner-ci-daemon-1a2b3c4d",
             "qits-system-runner-node-git-1a2b3c4d");
     LeaseSpec spec =
         new LeaseSpec(RELEASE_IMAGE, stepEnv(), "1001", new Limits("4000m", null, null, null, null));
@@ -734,7 +503,7 @@ class SlotPolicyTest {
     assertEquals(
         new ContainerSpec.SecurityPosture(true, true, "4000m", null, null, null, null),
         c.security(),
-        "CI's hardening, and the memory limit exactly as qits-system wrote it");
+        "cap-drop ALL, no-new-privileges, and the memory limit exactly as qits-system wrote it");
   }
 
   /**
@@ -773,36 +542,29 @@ class SlotPolicyTest {
   }
 
   /**
-   * qits-3377: CI and RELEASE differ in one place. Both put the node mirror's artifacts values in
-   * the lease's environment, each with the values reached from its own networks; the agent types
-   * read the routing file instead.
+   * qits-3377: RELEASE puts the node mirror's artifacts values in the lease's environment, reached
+   * from the lease network; the agent types read the routing file instead.
    */
   @Test
-  void ciAndReleaseGetTheNodesArtifactsInTheEnvironmentTheAgentTypesReadTheFile() {
-    assertEquals(SlotPolicy.NodeArtifacts.CI_NETWORKS, SlotPolicy.CI.nodeArtifacts);
+  void releaseGetsTheNodesArtifactsInTheEnvironmentTheAgentTypesReadTheFile() {
     assertEquals(SlotPolicy.NodeArtifacts.LEASE_NETWORK, SlotPolicy.RELEASE.nodeArtifacts);
     for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
       assertEquals(SlotPolicy.NodeArtifacts.SPEC, agent.nodeArtifacts, agent.toString());
       assertTrue(agent.nodeGit, agent + " mounts the file instead");
     }
-    assertTrue(SlotPolicy.NodeArtifacts.CI_NETWORKS.inEnvironment());
     assertTrue(SlotPolicy.NodeArtifacts.LEASE_NETWORK.inEnvironment());
     assertFalse(SlotPolicy.NodeArtifacts.SPEC.inEnvironment());
 
-    // and everything else between the two stays as it was: RELEASE has no build plane and no
-    // shared cache, CI no work volume
-    assertTrue(SlotPolicy.CI.buildNetwork && SlotPolicy.CI.injectsBuildkitHost);
+    // and RELEASE has no build plane and no shared cache
     assertFalse(SlotPolicy.RELEASE.buildNetwork || SlotPolicy.RELEASE.injectsBuildkitHost);
-    assertEquals(List.of(Cache.CI_GIT, Cache.CI_DAEMON), SlotPolicy.CI.caches);
     assertEquals(List.of(), SlotPolicy.RELEASE.caches);
-    assertFalse(SlotPolicy.CI.workVolume);
     assertTrue(SlotPolicy.RELEASE.workVolume);
   }
 
   /**
    * qits-3377: with the node mirror's artifacts routed, a RELEASE lease's spec values are replaced
    * by the node's — only those the spec sets — and it gets {@code QITS_NODE_GOPROXY} beside {@code
-   * GOPROXY}, as a CI lease does. Nothing else is added: no build plane, no token, no mount but
+   * GOPROXY}. Nothing else is added: no build plane, no token, no mount but
    * its work volume.
    */
   @Test
@@ -836,7 +598,7 @@ class SlotPolicyTest {
 
   /**
    * qits-3377: while the node mirror does not route artifacts — off, not ready, or not reached
-   * from the lease network — a RELEASE lease keeps its spec's addresses, as a CI lease does there,
+   * from the lease network — a RELEASE lease keeps its spec's addresses,
    * and a spec's own {@code QITS_NODE_GOPROXY} is still dropped.
    */
   @Test
@@ -925,7 +687,7 @@ class SlotPolicyTest {
 
   @Test
   void aReleaseSpecMayNotAskForTheBuildPlane() {
-    for (String key : List.of("BUILDKIT_HOST", "QITS_CI_BUILDER_SLOTS")) {
+    for (String key : List.of("BUILDKIT_HOST")) {
       Map<String, String> env = stepEnv();
       env.put(key, "tcp://somewhere:1234");
       assertTrue(
@@ -939,7 +701,6 @@ class SlotPolicyTest {
 
   private static void assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(ContainerSpec c) {
     assertFalse(c.env().containsKey("BUILDKIT_HOST"), "no builder access");
-    assertFalse(c.env().containsKey("QITS_CI_BUILDER_SLOTS"));
     assertFalse(c.env().containsKey("CLAUDE_CONFIG_DIR"));
     assertTrue(
         c.env().keySet().stream()
@@ -981,8 +742,6 @@ class SlotPolicyTest {
         "qits_shared_dot_claude",
         "qits_shared_m2",
         "qits_shared_pnpm",
-        "qits-system-runner-ci-git-1a2b3c4d",
-        "qits-system-runner-ci-daemon-1a2b3c4d",
         "qits-system-runner-node-git-1a2b3c4d");
   }
 
@@ -1092,8 +851,6 @@ class SlotPolicyTest {
             "qits_shared_dot_claude",
             "qits_shared_m2",
             "qits_shared_pnpm",
-            "qits-system-runner-ci-git-1a2b3c4d",
-            "qits-system-runner-ci-daemon-1a2b3c4d",
             "qits-system-runner-node-git-1a2b3c4d");
     ContainerSpec c = p.containerSpec(NAME, spec, mounts, LEASES);
     assertEquals(
@@ -1158,7 +915,7 @@ class SlotPolicyTest {
             .refusal(
                 entry(SlotType.RELEASE, spec(RELEASE_IMAGE, stepEnv(), "1001"), RELEASE_KEY),
                 new SlotImages(
-                    REGISTRY + "ci-", REGISTRY + "workspace", REGISTRY + "project-agent", REGISTRY + "agent"))
+                    REGISTRY + "workspace", REGISTRY + "project-agent", REGISTRY + "agent", null))
             .orElseThrow()
             .contains("no RELEASE image is pinned"),
         "a host from before qits-3372 names no release prefix");
@@ -1305,9 +1062,6 @@ class SlotPolicyTest {
           new LeaseSpec(imageOf(type), env, "1001", new Limits("4g", null, null, null, null));
       LeaseEntry entry = entry(type, spec, key(type));
       SlotPolicy policy = SlotPolicy.of(entry);
-      if (!policy.enabled) {
-        continue;
-      }
       Optional<String> other = policy.refusal(entry, IMAGES);
       assertTrue(
           other.orElseThrow().contains("RELEASE request lease's alone"), type + ": " + other);
@@ -1386,9 +1140,6 @@ class SlotPolicyTest {
               MountPolicy.GIT_READ_ONLY);
       LeaseEntry entry = entry(type, spec, key(type));
       SlotPolicy policy = SlotPolicy.of(entry);
-      if (!policy.enabled) {
-        continue;
-      }
       Optional<String> refused = policy.refusal(entry, IMAGES);
       assertTrue(
           refused.orElseThrow().contains("RELEASE request lease's alone"),
@@ -1466,7 +1217,6 @@ class SlotPolicyTest {
 
   private static String imageOf(SlotType type) {
     return switch (type) {
-      case CI -> CI_IMAGE;
       case WORKSPACE -> WS_IMAGE;
       case DESK -> DESK_IMAGE;
       case AGENT -> AGENT_IMAGE;
@@ -1476,7 +1226,6 @@ class SlotPolicyTest {
 
   private static String key(SlotType type) {
     return switch (type) {
-      case CI -> null;
       case WORKSPACE -> "ws-42";
       case DESK -> "desk-7";
       case AGENT -> "agent-9";

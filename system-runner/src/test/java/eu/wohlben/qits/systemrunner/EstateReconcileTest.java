@@ -36,6 +36,7 @@ import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.HealthCheck;
 import eu.wohlben.qits.systemrunner.protocol.HealthChecked;
 import eu.wohlben.qits.systemrunner.protocol.Inventory;
+import eu.wohlben.qits.systemrunner.protocol.ImageBuild;
 import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
 import eu.wohlben.qits.systemrunner.protocol.LeaseRepository;
 import eu.wohlben.qits.systemrunner.protocol.LeaseReport;
@@ -117,7 +118,6 @@ class EstateReconcileTest {
   private static final SystemRunnerAck ACK =
       new SystemRunnerAck(
           new SlotImages(
-              REGISTRY + "ci-",
               REGISTRY + "workspace",
               REGISTRY + "project-agent",
               null,
@@ -137,7 +137,6 @@ class EstateReconcileTest {
   private static final String PNPM = "qits-system-runner-pnpm-r1";
   private static final String NODE_GIT = "qits-system-runner-node-git-r1";
 
-  private static final String CI_IMAGE = REGISTRY + "ci-slot@sha256:0123";
   private static final String CI_GIT = "qits-system-runner-ci-git-r1";
   private static final String CI_M2 = "qits-system-runner-ci-m2-r1";
   private static final String CI_PNPM = "qits-system-runner-ci-pnpm-r1";
@@ -755,37 +754,31 @@ class EstateReconcileTest {
   // ---- refusals ---------------------------------------------------------------------------------
 
   @Test
-  void aCiLeaseStartsTheBuildPlaneThenRunsSandboxedOnBothNetworksWithItsCachesOnly()
+  void anImageBuildLeaseStartsTheBuildPlaneThenRunsSandboxedOnBothNetworksWithNoNodeVolume()
       throws Exception {
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
     awaitCall(calls -> has(calls, List.of("network", "connect", BUILD_NET, lease(L1))));
     List<String> run = runOf(lease(L1));
     assertEquals(List.of("create", "--init", "--name", lease(L1)), run.subList(0, 4));
-    assertEquals("bridge", run.get(run.indexOf("--network") + 1));
+    assertEquals(LEASE_NET, run.get(run.indexOf("--network") + 1));
     assertTrue(run.contains("--security-opt=no-new-privileges"), run::toString);
     assertTrue(run.contains("--cap-drop=ALL"), run::toString);
     assertFalse(run.contains("--restart"), "restart: no");
     assertTrue(run.contains("BUILDKIT_HOST=tcp://" + BUILDER + ":1234"), run::toString);
-    assertTrue(run.contains("qits.system.runner.slot-type=CI"), run::toString);
-    assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
-    assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
+    assertTrue(run.contains("qits.system.runner.slot-type=IMAGE_BUILD"), run::toString);
     assertTrue(
-        run.stream().noneMatch(e -> e.contains(":/caches/m2") || e.contains(":/caches/pnpm")
-            || e.contains(":/caches/go")),
-        "no shared dependency cache (qits-3463): " + run);
-    for (String never : List.of(DOT_CLAUDE, M2, PNPM, "/claude-home", "/workspace")) {
+        run.stream().noneMatch(e -> e.contains(":/cache") || e.contains("-ci-")),
+        "no cache, and no removed CI cache (qits-4010): " + run);
+    for (String never : List.of(DOT_CLAUDE, M2, PNPM, "/claude-home", ":/workspace")) {
       assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertFalse(run.contains("CLAUDE_CONFIG_DIR=/claude-home/.claude"));
-    for (String cache : List.of(CI_GIT, CI_DAEMON)) {
-      assertEquals(Map.of("qits.system.runner", TARGET), docker.volumes().get(cache), cache);
-    }
-    for (String cache : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+    for (String cache : List.of(CI_GIT, CI_DAEMON, CI_M2, CI_PNPM, CI_GOMOD)) {
       assertFalse(docker.volumes().containsKey(cache), cache + " made");
     }
     List<List<String>> calls = docker.calls();
@@ -802,9 +795,12 @@ class EstateReconcileTest {
         "never the platform builder");
     created(lease(L1));
     docker.answerFor(
-        "inspect", lease(L1), 0, "c-" + L1 + "|running|0|" + L1 + "|CI|" + H1 + "|" + ciMounts()
-            + "\n", "");
-    host.send(new Estate(List.of(ci(L1, H1)), List.of()));
+        "inspect",
+        lease(L1),
+        0,
+        "c-" + L1 + "|running|0|" + L1 + "|IMAGE_BUILD|" + H1 + "|" + noVolumeMounts() + "\n",
+        "");
+    host.send(new Estate(List.of(imageBuild(L1, H1)), List.of()));
     Inventory inventory =
         awaitInventory(i -> i.leases().stream().anyMatch(r -> r.state() == LeaseState.RUNNING));
     assertEquals(LeaseState.RUNNING, report(inventory, L1).state());
@@ -813,13 +809,12 @@ class EstateReconcileTest {
   }
 
   /**
-   * qits-3419: with the node mirror's artifacts option on, a CI lease mounts and makes no
-   * dependency cache — only ci-git and ci-daemon — and the runner removes the old ci-m2, ci-pnpm
-   * and ci-gomod volumes, keeping one that a container still uses (docker refuses its rm) and
-   * asking again at a later look.
+   * qits-3419, qits-4010: with the node mirror's artifacts option on, an image build lease mounts
+   * and makes no cache, and the runner removes every volume of the removed CI slot type, keeping
+   * one that a container still uses (docker refuses its rm) and asking again at a later look.
    */
   @Test
-  void withTheArtifactsMirrorOnACiLeaseGetsNoDependencyCacheAndTheOldOnesAreRemovedWhenUnused()
+  void withTheArtifactsMirrorOnTheRemovedCiCachesAreRemovedWhenUnused()
       throws Exception {
     NodeMirror artifacts =
         new NodeMirror(
@@ -854,26 +849,24 @@ class EstateReconcileTest {
         (h, message) -> {
           if (message instanceof Hello) {
             h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, withArtifacts.extensions()));
-            h.send(new Estate(List.of(ci(L1, H1)), List.of()));
+            h.send(new Estate(List.of(imageBuild(L1, H1)), List.of()));
           }
         };
     start();
 
     awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
     List<String> run = runOf(lease(L1));
-    assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
-    assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
-    for (String never : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+    for (String never : List.of(CI_GIT, CI_DAEMON, CI_M2, CI_PNPM, CI_GOMOD)) {
       assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertTrue(
-        run.contains("qits.system.runner.mounts=" + ciMounts()),
-        "the CI mounts hash is unchanged, so no running CI lease is recreated: " + run);
+        run.contains("qits.system.runner.mounts=" + noVolumeMounts()),
+        "the mounts hash of a lease without volumes is unchanged: " + run);
     awaitTrue(
-        () -> !docker.volumes().containsKey(CI_PNPM) && !docker.volumes().containsKey(CI_GOMOD));
+        () ->
+            List.of(CI_GIT, CI_PNPM, CI_DAEMON, CI_GOMOD).stream()
+                .noneMatch(docker.volumes()::containsKey));
     assertTrue(docker.volumes().containsKey(CI_M2), "in use: kept");
-    assertTrue(docker.volumes().containsKey(CI_GIT));
-    assertTrue(docker.volumes().containsKey(CI_DAEMON));
     assertTrue(
         docker.calls().stream()
             .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.contains("-f")),
@@ -885,11 +878,11 @@ class EstateReconcileTest {
   }
 
   /**
-   * qits-3463: with the artifacts option off, a CI lease mounts no dependency cache either, and the
-   * runner removes the old ones the same way — never forced, an in-use one kept and asked again.
+   * qits-3463, qits-4010: with the artifacts option off, the runner removes the removed CI slot
+   * type's volumes the same way — never forced, an in-use one kept and asked again.
    */
   @Test
-  void withTheArtifactsMirrorOffACiLeaseGetsNoDependencyCacheEitherAndTheOldOnesAreRemoved()
+  void withTheArtifactsMirrorOffTheRemovedCiCachesAreRemovedToo()
       throws Exception {
     for (String cache : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
       docker.volume(cache, Map.of("qits.system.runner", TARGET));
@@ -902,24 +895,22 @@ class EstateReconcileTest {
         "Error response from daemon: remove " + CI_GOMOD + ": volume is in use - [c1]");
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
     List<String> run = runOf(lease(L1));
-    assertTrue(run.contains(CI_GIT + ":/cache/git"), run::toString);
-    assertTrue(run.contains(CI_DAEMON + ":/caches/ci-daemon"), run::toString);
-    for (String never : List.of(CI_M2, CI_PNPM, CI_GOMOD)) {
+    for (String never : List.of(CI_GIT, CI_DAEMON, CI_M2, CI_PNPM, CI_GOMOD)) {
       assertTrue(run.stream().noneMatch(e -> e.contains(never)), never + " in " + run);
     }
     assertTrue(
-        run.contains("qits.system.runner.mounts=" + ciMounts()),
-        "the CI mounts hash is unchanged, so no running CI lease is recreated: " + run);
+        run.contains("qits.system.runner.mounts=" + noVolumeMounts()),
+        "the mounts hash of a lease without volumes is unchanged: " + run);
     awaitTrue(
-        () -> !docker.volumes().containsKey(CI_M2) && !docker.volumes().containsKey(CI_PNPM));
+        () ->
+            List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON).stream()
+                .noneMatch(docker.volumes()::containsKey));
     assertTrue(docker.volumes().containsKey(CI_GOMOD), "in use: kept");
-    assertTrue(docker.volumes().containsKey(CI_GIT));
-    assertTrue(docker.volumes().containsKey(CI_DAEMON));
     assertTrue(
         docker.calls().stream()
             .noneMatch(c -> c.size() > 1 && c.get(0).equals("volume") && c.contains("-f")),
@@ -976,7 +967,7 @@ class EstateReconcileTest {
     assertEquals(
         Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", RR),
         docker.volumes().get(work(RR)));
-    // The agent volumes are the node's, made at the Ack; the CI caches only for a CI lease.
+    // The agent volumes are the node's, made at the Ack; no removed CI cache is ever made.
     for (String never : List.of(CI_GIT, CI_M2, CI_PNPM, CI_DAEMON, CI_GOMOD)) {
       assertFalse(docker.volumes().containsKey(never), never + " was made for a release step");
     }
@@ -1779,11 +1770,11 @@ class EstateReconcileTest {
   }
 
   @Test
-  void whereQitsDnsIsVisibleACiLeaseJoinsQitsPrivateThenItsBuildNetwork() throws Exception {
+  void whereQitsDnsIsVisibleAnImageBuildLeaseJoinsQitsPrivateThenItsBuildNetwork() throws Exception {
     qitsDnsVisible();
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitCall(calls -> has(calls, List.of("start", lease(L1))));
@@ -1839,7 +1830,7 @@ class EstateReconcileTest {
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
     docker.answerFor("network-connect", lease(L1), 1, "", "Error: No such network: " + BUILD_NET);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     Inventory inventory =
@@ -2008,11 +1999,11 @@ class EstateReconcileTest {
   }
 
   @Test
-  void onANodeWithTheTunnelACiLeaseKeepsItsBuildNetworkConnect() throws Exception {
+  void onANodeWithTheTunnelAnImageBuildLeaseKeepsItsBuildNetworkConnect() throws Exception {
     nodeTunnelUp();
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitCall(calls -> has(calls, List.of("network", "connect", BUILD_NET, lease(L1))));
@@ -2036,7 +2027,7 @@ class EstateReconcileTest {
     assertTrue(
         calls.subList(0, joined).stream().noneMatch(c -> c.contains(lease(L1)) && isStart(c)),
         "nothing starts it before the connect: " + calls);
-    // qits-2090: the builder the CI lease started resolves through the tunnel too.
+    // qits-2090: the builder the image build started resolves through the tunnel too.
     List<String> builder = runOf(BUILDER);
     int network = builder.indexOf("--network");
     assertEquals(
@@ -2049,7 +2040,7 @@ class EstateReconcileTest {
   void withoutTheTunnelTheBuilderRunsWithoutResolvers() throws Exception {
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitCall(calls -> has(calls, List.of("network", "connect", BUILD_NET, lease(L1))));
@@ -2230,20 +2221,6 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aCiLeaseStaysOnBridgeAndNeverAsksAfterTheLeaseNetwork() throws Exception {
-    docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
-    docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
-    start();
-
-    awaitCall(calls -> has(calls, List.of("network", "connect", BUILD_NET, lease(L1))));
-    List<String> run = runOf(lease(L1));
-    assertEquals("bridge", run.get(run.indexOf("--network") + 1), "CI is qits-2270's");
-    assertTrue(
-        docker.calls().stream().noneMatch(c -> c.contains(LEASE_NET)), docker.calls()::toString);
-  }
-
-  @Test
   void aWorkspaceLeaseStillOnBridgeIsStaleWhateverItsResolversAndClearsOnTheLeaseNetwork()
       throws Exception {
     nodeTunnelUp();
@@ -2287,20 +2264,24 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aCiLeaseOnBridgeIsNotStaleForItsNetwork() throws Exception {
+  void anImageBuildLeaseOnTheLeaseAndBuildNetworksIsNotStaleForItsNetwork() throws Exception {
     nodeTunnelUp();
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
     awaitCall(calls -> has(calls, List.of("network", "connect", BUILD_NET, lease(L1))));
     created(lease(L1));
 
-    inspectedOn(L1, "CI", ciMounts(), "null", "bridge " + BUILD_NET + " ");
+    inspectedOn(L1, "IMAGE_BUILD", noVolumeMounts(), "null", LEASE_NET + " " + BUILD_NET + " ");
     awaitInventory(i -> leaseOf(i, L1, LeaseReport::resolversStale));
     int sent = host.all(Inventory.class).size();
     inspectedOn(
-        L1, "CI", ciMounts(), "[\"100.96.0.1\",\"192.168.188.1\"]", "bridge " + BUILD_NET + " ");
+        L1,
+        "IMAGE_BUILD",
+        noVolumeMounts(),
+        "[\"100.96.0.1\",\"192.168.188.1\"]",
+        LEASE_NET + " " + BUILD_NET + " ");
     awaitTrue(
         () ->
             host.all(Inventory.class).stream()
@@ -2543,7 +2524,9 @@ class EstateReconcileTest {
           SystemRunnerDomain.offLeaseNetwork(on(type, LEASE_NET, "qits-private"), LEASE_NET), type);
       assertFalse(SystemRunnerDomain.offLeaseNetwork(on(type), LEASE_NET), "none said: " + type);
     }
-    assertFalse(SystemRunnerDomain.offLeaseNetwork(on("CI", "bridge", BUILD_NET), LEASE_NET));
+    assertFalse(
+        SystemRunnerDomain.offLeaseNetwork(on("CI", "bridge", BUILD_NET), LEASE_NET),
+        "a container of the removed CI slot type (qits-4010) is never counted");
     assertFalse(SystemRunnerDomain.offLeaseNetwork(on(null, "bridge"), LEASE_NET));
   }
 
@@ -2731,10 +2714,10 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aCiLeaseWhoseBuildPlaneCannotStartFailsAndRunsNothing() throws Exception {
+  void anImageBuildLeaseWhoseBuildPlaneCannotStartFailsAndRunsNothing() throws Exception {
     docker.answerFor("network-inspect", BUILD_NET, 0, "bridge\n", "");
     docker.answerFor("inspect", BUILDER, 0, "<no value>|running\n", "");
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     Inventory inventory =
@@ -2751,8 +2734,9 @@ class EstateReconcileTest {
     missing(WS_NEXT);
     docker.answerFor("pull", WS_NEXT, 0, "", "");
     docker.hang("pull+" + safe(WS_NEXT), 6);
-    seen(L2, "running", 0, "CI", H1, ciMounts());
-    LeaseEntry ended = new LeaseEntry(L2, SlotType.CI, DesiredState.ENDED, null, H1, null, null);
+    seen(L2, "running", 0, "IMAGE_BUILD", H1, noVolumeMounts());
+    LeaseEntry ended =
+        new LeaseEntry(L2, SlotType.IMAGE_BUILD, DesiredState.ENDED, null, H1, null, null);
     estateThenAck(workspace(L1, H1, "ws-42", WS_NEXT), ended);
     start();
 
@@ -3041,18 +3025,18 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aCiLeaseIsStartingWhileTheBuilderImagePullsThenRunsOnceItLands() throws Exception {
+  void anImageBuildLeaseIsStartingWhileTheBuilderImagePullsThenRunsOnceItLands() throws Exception {
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
     missing(BuildkitSettings.DEFAULT_IMAGE);
     docker.answerFor("pull", BuildkitSettings.DEFAULT_IMAGE, 0, "", "");
     docker.hang("pull+" + safe(BuildkitSettings.DEFAULT_IMAGE), 3);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitInventory(i -> stateOf(i, L1) == LeaseState.STARTING);
     awaitCall(calls -> has(calls, List.of("pull", BuildkitSettings.DEFAULT_IMAGE)));
-    assertTrue(runsOf(lease(L1)).isEmpty(), "no CI lease runs before its builder");
+    assertTrue(runsOf(lease(L1)).isEmpty(), "no image build runs before its builder");
     assertTrue(runsOf(BUILDER).isEmpty(), "the builder waits for its image");
 
     docker.answerFor("image-inspect", BuildkitSettings.DEFAULT_IMAGE, 0, "sha256:bk\n", "");
@@ -3061,14 +3045,14 @@ class EstateReconcileTest {
     assertEquals(
         1,
         docker.calls("pull").stream().filter(c -> c.contains(BuildkitSettings.DEFAULT_IMAGE)).count(),
-        "the Ack's pre-pull and the lease share one pull: " + docker.calls());
+        "one pull of the builder: " + docker.calls());
   }
 
   @Test
-  void anEndedCiLeaseIsRemovedAndTheBuilderStays() throws Exception {
-    seen(L1, "running", 0, "CI", H1, ciMounts());
+  void anEndedImageBuildLeaseIsRemovedAndTheBuilderStays() throws Exception {
+    seen(L1, "running", 0, "IMAGE_BUILD", H1, noVolumeMounts());
     LeaseEntry ended =
-        new LeaseEntry(L1, SlotType.CI, DesiredState.ENDED, null, H1, null, null);
+        new LeaseEntry(L1, SlotType.IMAGE_BUILD, DesiredState.ENDED, null, H1, null, null);
     estateThenAck(ended);
     start();
 
@@ -3307,11 +3291,11 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aCiLeaseNeverRunsTheFirstRunKeys() throws Exception {
+  void anImageBuildLeaseNeverRunsTheFirstRunKeys() throws Exception {
     probeMergesNothing();
     docker.answerFor("network-inspect", BUILD_NET, 1, "", "Error: No such network: " + BUILD_NET);
     docker.answerFor("inspect", BUILDER, 1, "", "Error: No such object: " + BUILDER);
-    estateThenAck(ci(L1, H1));
+    estateThenAck(imageBuild(L1, H1));
     start();
 
     awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
@@ -3506,15 +3490,27 @@ class EstateReconcileTest {
         null);
   }
 
-  private static LeaseEntry ci(String leaseId, String hash) {
+  /** An image build from the git host (qits-3952): the build plane's lease, with no volume. */
+  private static LeaseEntry imageBuild(String leaseId, String hash) {
+    Map<String, String> env = env();
+    env.put(SystemRunnerProtocol.IMAGE_BUILD_GIT_URL, "https://githost.example/git/p/qits-x-service");
+    env.put(SystemRunnerProtocol.IMAGE_BUILD_GIT_SHA, "0123456789abcdef0123456789abcdef01234567");
+    env.put(SystemRunnerProtocol.IMAGE_BUILD_GIT_TOKEN, "tok");
     return new LeaseEntry(
         leaseId,
-        SlotType.CI,
+        SlotType.IMAGE_BUILD,
         DesiredState.RUNNING,
-        new LeaseSpec(CI_IMAGE, env(), "1001", new Limits("4g", "4g", 512L, "2", 800)),
+        new LeaseSpec(RELEASE_IMAGE, env, "1001", new Limits("4g", "4g", 512L, "2", 800)),
         hash,
         null,
-        null);
+        null,
+        0,
+        null,
+        null,
+        new LeaseRepository("p", "qits-x-service"),
+        new ImageBuild(
+            null, ".", "docker", "Dockerfile", null, "registry.example:5000/qits/x:1", true, null,
+            Map.of()));
   }
 
   private static LeaseEntry release(String leaseId, String hash) {
@@ -3535,9 +3531,9 @@ class EstateReconcileTest {
         .mountsHash(SlotPolicy.RELEASE, workVolume);
   }
 
-  private static String ciMounts() {
+  private static String noVolumeMounts() {
     return new TargetVolumes(IDENTITY, TARGET, ExternalVolumes.NONE)
-        .mountsHash(SlotPolicy.CI, null);
+        .mountsHash(SlotPolicy.IMAGE_BUILD_GIT, null);
   }
 
   private static String lease(String leaseId) {

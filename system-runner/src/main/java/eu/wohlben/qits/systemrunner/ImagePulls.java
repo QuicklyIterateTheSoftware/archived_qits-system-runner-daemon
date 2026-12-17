@@ -19,7 +19,7 @@ import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
 /**
- * The node's image pulls, run <b>off the converge lock</b> (qits-1543). A cold pull of a CI slot
+ * The node's image pulls, run <b>off the converge lock</b> (qits-1543). A cold pull of a lease
  * image is gigabytes and can take up to the pull deadline (30 minutes by default); run inside a
  * convergence it held the lock that long, so no lease ended, no other lease started and no
  * inventory went out. Here a convergence only asks: a pull it needs is started on the bounded

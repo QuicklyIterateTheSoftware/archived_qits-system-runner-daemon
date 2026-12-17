@@ -20,8 +20,8 @@ import org.jboss.logging.Logger;
  * <b>A lease resolving through the node tunnel where the node has one</b> (qits-2068): a target off
  * the platform host whose host runs the node tunnel reaches the tunnel's DNS address {@value
  * #DNS_ADDRESS} from {@code bridge}, the runner's own container exactly like a lease. Such
- * a lease keeps its run network — the lease network for WORKSPACE, DESK and AGENT ({@link
- * LeaseNetwork}, qits-2269), {@code bridge} for CI — and no other, and gets {@code --dns
+ * a lease keeps its run network — the lease network ({@link LeaseNetwork}, qits-2269) — and no
+ * other, and gets {@code --dns
  * 100.96.0.1} followed by the runner's own upstreams. qits-gateway holds that address and forwards
  * its port 53 to qits-dns's tunnel view (qits-3259), which answers a platform name with the
  * service's address on {@code qits-private} — reached through the tunnel, whose {@code

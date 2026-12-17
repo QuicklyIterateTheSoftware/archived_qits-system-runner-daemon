@@ -494,13 +494,24 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
     return reports;
   }
 
+  /**
+   * The estate's leases. A lease of the removed {@code CI} slot type (qits-4010), which a host
+   * before it may still send, is dropped, as if the estate did not name it: the runner runs none.
+   * Every other unknown type still refuses the frame.
+   */
   private static List<LeaseEntry> entries(Map<String, Object> map) {
     List<LeaseEntry> entries = new ArrayList<>();
     for (Map<String, Object> lease : objects(map, Field.LEASES)) {
+      if (REMOVED_CI.equals(WireMaps.str(lease, Field.SLOT_TYPE))) {
+        continue;
+      }
       entries.add(entry(lease));
     }
     return entries;
   }
+
+  /** The removed CI slot type's wire spelling (qits-4010). */
+  private static final String REMOVED_CI = "CI";
 
   private static List<LeaseReport> reports(Map<String, Object> map) {
     List<LeaseReport> reports = new ArrayList<>();

@@ -25,13 +25,13 @@ import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
 /**
- * The target's own buildkitd, which every CI lease dials as {@code BUILDKIT_HOST} — ported from
+ * The target's own buildkitd, which every image build lease dials as {@code BUILDKIT_HOST} — ported from
  * qits-ci-runner-daemon's {@code BuildPlane}, with the target's derived names:
  *
  * <ul>
  *   <li>builder {@code qits-system-runner-buildkitd-<id8>}, also its address on the build network
  *       ({@link Names#address()}: {@code tcp://qits-system-runner-buildkitd-<id8>:1234});
- *   <li>network {@code qits-system-runner-build-<id8>}, a bridge every CI lease joins;
+ *   <li>network {@code qits-system-runner-build-<id8>}, a bridge every image build lease joins;
  *   <li>state volume {@code qits-system-runner-buildkitd-state-<id8>}, its content store.
  * </ul>
  *
@@ -41,9 +41,9 @@ import org.jboss.logging.Logger;
  * three are the domain's {@link TeardownItem}s, which the toolkit refuses unless they start with
  * {@code qits-system-runner-}.
  *
- * <p><b>Started on the first CI lease, not at boot</b> ({@link #ensure}): a target that only runs
+ * <p><b>Started on the first image build lease, not at boot</b> ({@link #ensure}): a target that only runs
  * workspaces and desks never pays for a privileged container. Each call re-inspects rather than
- * caching "done", so a builder somebody removed by hand is recreated by the next CI lease.
+ * caching "done", so a builder somebody removed by hand is recreated by the next image build lease.
  *
  * <p><b>Ownership is the stamp label</b> {@code qits.system.runner.buildkitd}: a container under the
  * builder's name without it is somebody else's and is refused, not touched. The stamp hashes the
@@ -68,7 +68,7 @@ import org.jboss.logging.Logger;
  * forwards to those servers, so buildkitd and every {@code RUN} resolve private names through the
  * tunnel. An empty answer — the platform host, a node without the tunnel — adds nothing to either,
  * so such a builder keeps the stamp it had before this seam. The tunnel coming or going changes the
- * stamp, and the next CI lease replaces the builder as a bumped image does; while it is down with
+ * stamp, and the next image build lease replaces the builder as a bumped image does; while it is down with
  * the builder still on its resolvers, a lookup first waits out about 4 s in docker's embedded DNS
  * before the public answer. In production the seam is {@link SteadyResolvers}: a probe that fails
  * for a short while does not drop the resolvers, so it does not move the stamp (qits-2260).
@@ -82,21 +82,21 @@ import org.jboss.logging.Logger;
  *
  * <p><b>Under a memory cap</b> (qits-2503): {@code --memory} {@link #memoryCapBytes()} — the
  * node's release memory as the {@code Ack} names it, else {@code …_BUILDER_CONCURRENT_BUILDS} × 8
- * GiB (qits-3957, {@link BuildkitSettings#budget}) — and no {@code --memory-swap}. The builds a CI lease sends here — a native-image {@code RUN} takes up to 8 GiB —
+ * GiB (qits-3957, {@link BuildkitSettings#budget}) — and no {@code --memory-swap}. The builds an image build lease sends here — a native-image {@code RUN} takes up to 8 GiB —
  * run in the builder's cgroup, outside the lease's own cap, so without one they were memory no
  * placement could count; the runner reports the cap as the node's {@code builderMemoryBytes}. The
  * cap joined the stamp, so the release carrying it changed every existing builder's stamp once, and
- * each was replaced through the path below on the first {@link #ensure} that found no CI lease on
+ * each was replaced through the path below on the first {@link #ensure} that found no image build lease on
  * its network — never under a running build. <b>A raised cap does not wait for that gap</b>
  * (qits-2503): a kept stale builder whose {@code HostConfig.Memory} is below the configured cap gets
- * the cap in place ({@link #raiseInPlace}), because on a busy target CI leases overlap without end
+ * the cap in place ({@link #raiseInPlace}), because on a busy target image build leases overlap without end
  * and a build that needs the new cap kept failing on the old one ({@code cannot allocate memory}).
  * A lower cap is never applied in place — it could OOM a running build — and waits for the
  * replacement.
  *
  * <p><b>Never replaced under a running build</b> (qits-2260): a stale builder that is running and
- * has a CI lease on the build network ({@link #users}) is kept, and the lease starts on it. The
- * first {@link #ensure} that finds no CI lease on the network replaces it. When docker cannot say
+ * has an image build lease on the build network ({@link #users}) is kept, and the lease starts on it. The
+ * first {@link #ensure} that finds no image build lease on the network replaces it. When docker cannot say
  * who is on the network, the builder is kept too. Each replacement, and each first deferral, logs
  * which input changed ({@link #changes}). The one change made to a kept builder is the raised cap
  * above, a {@code docker update} that touches neither the container nor its builds; the stamp label
@@ -203,7 +203,7 @@ final class BuildPlane {
       return names;
     }
 
-    /** What a CI lease is handed as {@code BUILDKIT_HOST}. */
+    /** What an image build lease is handed as {@code BUILDKIT_HOST}. */
     String address() {
       return "tcp://" + builder + ":" + PORT;
     }
@@ -633,8 +633,8 @@ final class BuildPlane {
   }
 
   /**
-   * The width of qits-ci-daemon's target-wide build gate a CI lease is handed as {@code
-   * QITS_CI_BUILDER_SLOTS} ({@link SlotPolicy}): as many builds as the node's release memory holds,
+   * How many image builds the builder takes at once, reported as the node's {@code
+   * builderConcurrentBuilds} for placement: as many builds as the node's release memory holds,
    * capped by {@code …_BUILDER_CONCURRENT_BUILDS} (qits-3957, {@link BuildkitSettings#budget}).
    */
   int concurrentBuilds() {
@@ -683,7 +683,7 @@ final class BuildPlane {
 
   /**
    * The stamp {@link #ensure} starts the builder under now — the resolvers asked afresh, so the
-   * {@code buildkit} health check compares against what the next CI lease would start.
+   * {@code buildkit} health check compares against what the next image build lease would start.
    */
   String configuredStamp() {
     return configuredStamp(resolvers());
@@ -725,7 +725,7 @@ final class BuildPlane {
    * The build network there, made when docker says it is absent: a read-only inspect first, an
    * owner-labelled {@code network create --driver bridge} only then, and "already exists" is the
    * state asked for. Empty when it is there; else why not. {@link #ensure}'s first step, and the
-   * node mirror's (qits-3005), whose image cache binds this network's gateway before any CI lease
+   * node mirror's (qits-3005), whose image cache binds this network's gateway before any image build lease
    * may have made it — the same create either way, so whichever comes first makes it and the other
    * finds it.
    */
@@ -752,10 +752,10 @@ final class BuildPlane {
   }
 
   /**
-   * The network, the state volume and the builder up under the configured stamp. Empty when a CI
-   * lease may start; else why not. Synchronized: two CI leases started at once must not both run
-   * the one name. A stale builder is replaced — the state volume stays — but only when no CI lease
-   * is on the build network; else it is kept, and the lease starts on it (qits-2260).
+   * The network, the state volume and the builder up under the configured stamp. Empty when an image
+   * build lease may start; else why not. Synchronized: two image build leases started at once must
+   * not both run the one name. A stale builder is replaced — the state volume stays — but only when
+   * no image build lease is on the build network; else it is kept, and the lease starts on it (qits-2260).
    */
   synchronized Optional<String> ensure() {
     Optional<String> noNetwork = ensureNetwork();
@@ -813,10 +813,10 @@ final class BuildPlane {
               deferred = pair;
               LOG.infof(
                   "system-runner keeps its stale builder while %s: stamp %s, configured %s,"
-                      + " changed %s; it is replaced once no CI lease is on %s",
+                      + " changed %s; it is replaced once no image build lease is on %s",
                   users == null
-                      ? "docker cannot say which CI leases use it"
-                      : "CI leases use it " + users,
+                      ? "docker cannot say which image build leases use it"
+                      : "image build leases use it " + users,
                   builder.stamp(),
                   stamp,
                   changes(builder.stamp(), dns, running),
@@ -871,7 +871,7 @@ final class BuildPlane {
   }
 
   /**
-   * The running containers on the build network besides the builder — the CI leases that may have
+   * The running containers on the build network besides the builder — the image build leases that may have
    * a build on it. One {@code docker ps}. Null when docker does not answer: the caller then
    * assumes the builder is in use.
    */
@@ -1029,7 +1029,7 @@ final class BuildPlane {
     }
     LOG.infof(
         "system-runner raised its stale builder's memory cap in place: %d -> %d (memory-swap %s ->"
-            + " %d); the builder is still replaced once no CI lease is on %s",
+            + " %d); the builder is still replaced once no image build lease is on %s",
         running.memory(),
         cap,
         running.memorySwap() == null ? "unknown" : running.memorySwap(),

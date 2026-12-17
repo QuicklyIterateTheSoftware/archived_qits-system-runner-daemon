@@ -35,17 +35,14 @@ import java.util.regex.Pattern;
  *       {@code qits.system.runner.work-key=<workKey>}, made for its lease or, held with no lease,
  *       from {@code estate.workVolumes} (qits-3372), kept when its lease ends — it is the work —
  *       and removed only on an {@code estate.purges} entry or with the runner at decommission;
- *   <li>the <b>CI caches</b> ({@code /cache/git}, {@code /caches/ci-daemon} of a CI lease): {@code
- *       qits-system-runner-ci-git-<id8>} and {@code qits-system-runner-ci-daemon-<id8>} (the
- *       per-version qits-ci-daemon binary qits-ci's lease bootstrap caches there, qits-1809), always
- *       the runner's own, created labelled on the first CI lease and never mounted into a WORKSPACE,
- *       DESK or AGENT lease. A CI lease mounts no shared dependency cache: the runner removes the
- *       old {@code ci-m2}, {@code ci-pnpm} and {@code ci-gomod} once no container uses them
- *       (qits-3419, qits-3463);
  *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE, DESK or AGENT lease,
  *       qits-3003): {@code qits-system-runner-node-git-<id8>}, always the runner's own, holding the
- *       {@code gitconfig} {@link NodeMirrorPlane} keeps; never mounted into a CI lease.
+ *       {@code gitconfig} {@link NodeMirrorPlane} keeps.
  * </ul>
+ *
+ * <p>The removed CI slot type's caches ({@code ci-git}, {@code ci-daemon}, {@code ci-m2}, {@code
+ * ci-pnpm}, {@code ci-gomod}) are no lease's any more: the runner removes them once no container
+ * uses them ({@link #retiredCiCaches}, qits-3463, qits-4010).
  *
  * <p>The node volumes are labelled with the runner's ownership label alone: they belong to no
  * lease, so nothing but the decommission removes them, and an external one carries neither the
@@ -56,11 +53,9 @@ final class TargetVolumes {
   static final String DOT_CLAUDE = "dot-claude";
   static final String M2 = "m2";
   static final String PNPM = "pnpm";
-  static final String CI_GIT = "ci-git";
-  static final String CI_M2 = "ci-m2";
-  static final String CI_PNPM = "ci-pnpm";
-  static final String CI_DAEMON = "ci-daemon";
-  static final String CI_GOMOD = "ci-gomod";
+  /** The removed CI slot type's node caches (qits-3463, qits-4010), each removed once unused. */
+  static final List<String> RETIRED_CI_CACHES =
+      List.of("ci-git", "ci-daemon", "ci-m2", "ci-pnpm", "ci-gomod");
 
   /** The label a work volume's key rides under: {@code qits.system.runner.work-key}. */
   static final String WORK_KEY_LABEL_SUFFIX = "work-key";
@@ -95,47 +90,15 @@ final class TargetVolumes {
     return external.pnpm().orElseGet(() -> identity.nodeVolume(targetId, PNPM));
   }
 
-  /** CI's git cache: {@code qits-system-runner-ci-git-<id8>}. */
-  String ciGit() {
-    return identity.nodeVolume(targetId, CI_GIT);
-  }
-
-  /** CI's old maven cache, removed (qits-3463): {@code qits-system-runner-ci-m2-<id8>}. */
-  String ciM2() {
-    return identity.nodeVolume(targetId, CI_M2);
-  }
-
-  /** CI's old pnpm store, removed (qits-3463): {@code qits-system-runner-ci-pnpm-<id8>}. */
-  String ciPnpm() {
-    return identity.nodeVolume(targetId, CI_PNPM);
-  }
-
   /**
-   * CI's qits-ci-daemon cache: {@code qits-system-runner-ci-daemon-<id8>} — the per-version daemon
-   * binary qits-ci's lease bootstrap caches there (qits-1809).
+   * The removed CI slot type's node caches, as this runner named them: {@code
+   * qits-system-runner-ci-git-<id8>} and the rest of {@link #RETIRED_CI_CACHES}. A CI lease could
+   * write the shared ones, so a branch build could plant a jar or module there that a later release
+   * build read with no check (qits-3419, qits-3463); since qits-4010 no lease mounts any of them,
+   * and the runner removes them ({@link #removeUnused}).
    */
-  String ciDaemon() {
-    return identity.nodeVolume(targetId, CI_DAEMON);
-  }
-
-  /** CI's old Go module cache, removed (qits-3463): {@code qits-system-runner-ci-gomod-<id8>}. */
-  String ciGoMod() {
-    return identity.nodeVolume(targetId, CI_GOMOD);
-  }
-
-  /** The CI caches, made labelled on a CI lease's start. */
-  List<String> ciCaches() {
-    return List.of(ciGit(), ciDaemon());
-  }
-
-  /**
-   * CI's old dependency caches: {@code ci-m2}, {@code ci-pnpm} and {@code ci-gomod}. Every CI lease
-   * on the node could write them, so a branch build could plant a jar or module there that a later
-   * release build read with no check. No CI lease mounts them any more, on any target, and the
-   * runner removes them ({@link #removeUnused}, qits-3419, qits-3463).
-   */
-  List<String> ciDependencyCaches() {
-    return List.of(ciM2(), ciPnpm(), ciGoMod());
+  List<String> retiredCiCaches() {
+    return RETIRED_CI_CACHES.stream().map(c -> identity.nodeVolume(targetId, c)).toList();
   }
 
   /** What {@link #removeUnused} did. */
@@ -165,7 +128,7 @@ final class TargetVolumes {
    * The node's git routing volume (qits-3003): {@code qits-system-runner-node-git-<id8>}, always
    * the runner's own, made labelled with the other node volumes and mounted into every WORKSPACE,
    * DESK and AGENT lease at {@code /run/qits-node} ({@link NodeMirrorPlane}). Not in {@link
-   * #mountsHash}, as {@link #ciDaemon()} is not: a lease running when the runner that brings it
+   * #mountsHash}: a lease running when the runner that brings it
    * starts would otherwise be stopped and started again only to gain it; it gains it at its next
    * recreate.
    */
@@ -180,8 +143,6 @@ final class TargetVolumes {
         credential(),
         m2(),
         pnpm(),
-        ciGit(),
-        ciDaemon(),
         nodeGit());
   }
 
@@ -247,19 +208,9 @@ final class TargetVolumes {
   }
 
   /**
-   * {@link #mountsHash(String)} for a lease of {@code policy}: a CI lease's is over the CI caches
-   * it mounts, an agent type's over its work volume and the node's, a RELEASE lease's over its work
-   * volume alone.
-   *
-   * <p>{@code ciDaemon()} (qits-1809) is deliberately <b>not</b> in the CI branch. A CI container
-   * belongs to one lease, so every new lease mounts the cache anyway; folding it in would only make
-   * the upgraded runner read each CI container still running as carrying other volumes, stop it and
-   * start it again — killing every run in flight at the upgrade. A lease without the mount fetches
-   * its daemon into {@code /tmp}, as before.
-   *
-   * <p>The CI branch still names the old {@code ci-m2} and {@code ci-pnpm}, which no CI lease
-   * mounts any more (qits-3419, qits-3463): the hash stays what it was, so the runner that drops
-   * them recreates no CI lease that runs.
+   * {@link #mountsHash(String)} for a lease of {@code policy}: an agent type's is over its work
+   * volume and the node's, a RELEASE lease's over its work volume alone, and one that mounts no
+   * volume (an image build from the git host) over {@link #NO_VOLUMES}.
    */
   String mountsHash(SlotPolicy policy, String workVolume) {
     return mountsHash(policy, workVolume, null);
@@ -283,9 +234,21 @@ final class TargetVolumes {
           : hash(String.join("\n", policy.type.name(), work, mountPolicy.name()));
     }
     if (!policy.agentVolumes()) {
-      return hash(String.join("\n", "ci", ciGit(), ciM2(), ciPnpm()));
+      return hash(String.join("\n", NO_VOLUMES, volume("ci-git"), volume("ci-m2"), volume("ci-pnpm")));
     }
     return mountsHash(workVolume);
+  }
+
+  /**
+   * The hash input's head for a lease that mounts no volume. Its value and the three names after it
+   * are what the removed CI branch hashed (qits-4010), kept so the runner that removes it does not
+   * read a running image build as carrying other volumes and recreate it.
+   */
+  static final String NO_VOLUMES = "ci";
+
+  /** {@code qits-system-runner-<suffix>-<id8>}. */
+  private String volume(String suffix) {
+    return identity.nodeVolume(targetId, suffix);
   }
 
   private static String hash(String mounts) {

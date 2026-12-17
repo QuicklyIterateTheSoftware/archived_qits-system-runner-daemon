@@ -18,7 +18,7 @@ import java.util.Set;
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit,
  *       releaseIsolation}}
- *     → Ack{slots, adoptedLeases, slotImages{ci, workspace, desk, agent?, release?}, probeImage,
+ *     → Ack{slots, adoptedLeases, slotImages{workspace, desk, agent?, release?}, probeImage,
  *         registryMirrors,
  *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
  *         githostUrl, eventsUrl, projectsUrl, registryUrl?, mirrorUrl?, imageMirrorUrl?},
@@ -59,12 +59,6 @@ public final class SystemRunnerProtocol {
    */
   public static final RunnerVocabulary VOCABULARY =
       new RunnerVocabulary("heldLeases", "adoptedLeases");
-
-  /**
-   * A CI lease's {@code FAILED} detail on runner versions before the CI slot policy (qits-1543);
-   * kept so a server can still read an old target's answer.
-   */
-  public static final String CI_NOT_ENABLED = "ci slots are not enabled on this runner version";
 
   /**
    * The environment key of a RELEASE lease's spec that holds its step script (qits-3372). The
@@ -383,7 +377,6 @@ public final class SystemRunnerProtocol {
     public static final String RELEASE_ISOLATION = "releaseIsolation";
     // the Ack extension
     public static final String SLOT_IMAGES = "slotImages";
-    public static final String CI = "ci";
     public static final String WORKSPACE = "workspace";
     public static final String DESK = "desk";
     public static final String AGENT = "agent";

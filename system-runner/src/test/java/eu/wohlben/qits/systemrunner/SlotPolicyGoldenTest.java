@@ -18,7 +18,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * The {@code docker create} argv of every CI, WORKSPACE, DESK and AGENT lease shape, compared byte
+ * The {@code docker create} argv of every WORKSPACE, DESK and AGENT lease shape, compared byte
  * for byte with the recording in {@value #GOLDEN}. Recorded before qits-3377 gave RELEASE leases
  * the node mirror's addresses, so it proves that change left the other types as they were.
  *
@@ -39,17 +39,14 @@ class SlotPolicyGoldenTest {
           "qits_shared_dot_claude",
           "qits_shared_m2",
           "qits_shared_pnpm",
-          "qits-system-runner-ci-git-1a2b3c4d",
-          "qits-system-runner-ci-daemon-1a2b3c4d",
           "qits-system-runner-node-git-1a2b3c4d");
   private static final SlotPolicy.Build BUILD =
       new SlotPolicy.Build(
           "qits-system-runner-build-1a2b3c4d",
-          "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234",
-          2);
+          "tcp://qits-system-runner-buildkitd-1a2b3c4d:1234");
 
   @Test
-  void ciAndTheAgentTypesCreateExactlyTheRecordedArgv() throws IOException {
+  void theAgentTypesCreateExactlyTheRecordedArgv() throws IOException {
     String rendered = render();
     Path golden = Path.of(GOLDEN);
     if (Boolean.getBoolean("golden.record")) {
@@ -144,7 +141,7 @@ class SlotPolicyGoldenTest {
     mirrors.put("mirror-on", node);
     StringBuilder out = new StringBuilder();
     for (SlotType type :
-        List.of(SlotType.CI, SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+        List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
       SlotPolicy policy = SlotPolicy.of(type);
       for (Map.Entry<String, Map<String, String>> env : envs.entrySet()) {
         for (Map.Entry<String, Map<String, String>> mirror : mirrors.entrySet()) {

@@ -17,7 +17,7 @@ import org.junit.jupiter.api.Test;
 /**
  * The two patterns exactly, and what they let a lease take over: a retired workspaces runner's
  * workspace for a WORKSPACE lease, a retired desk runner's desk for a DESK lease, and nothing else
- * — not the other kind's, not this runner's own, not a person's container, not a CI lease's.
+ * — not the other kind's, not this runner's own, not a person's container.
  *
  * <p>The workspace row id is a plain decimal {@code long} (qits-workspaces-runner-daemon's {@code
  * WorkspaceNames}), never a uuid — a uuid in that slot is refused, unlike the desk slot, which is
@@ -43,7 +43,7 @@ class LegacyAdoptionTest {
     assertTrue(LegacyAdoption.allowed(SlotType.DESK, OLD_DESK));
     assertFalse(LegacyAdoption.allowed(SlotType.WORKSPACE, OLD_DESK));
     assertFalse(LegacyAdoption.allowed(SlotType.DESK, OLD_WS));
-    assertFalse(LegacyAdoption.allowed(SlotType.CI, OLD_WS));
+    assertFalse(LegacyAdoption.allowed(SlotType.AGENT, OLD_WS));
     assertEquals(Optional.empty(), LegacyAdoption.refusal(entry(SlotType.WORKSPACE, OLD_WS, OLD_WS)));
     assertEquals(Optional.empty(), LegacyAdoption.refusal(entry(SlotType.DESK, OLD_DESK, OLD_DESK)));
     LeaseEntry plain =
@@ -92,7 +92,7 @@ class LegacyAdoptionTest {
         LegacyAdoption.refusal(entry(SlotType.WORKSPACE, null, OLD_WS)));
     assertEquals(
         Optional.of("adopt name not allowed"),
-        LegacyAdoption.refusal(entry(SlotType.CI, OLD_WS, OLD_WS)));
+        LegacyAdoption.refusal(entry(SlotType.AGENT, OLD_WS, OLD_WS)));
   }
 
   @Test

@@ -44,8 +44,6 @@ class SystemRunnerBinaryTest {
     assertEquals(1, SystemRunnerProtocol.CAPABILITY_VERSION);
     assertEquals("heldLeases", SystemRunnerProtocol.VOCABULARY.heldField());
     assertEquals("adoptedLeases", SystemRunnerProtocol.VOCABULARY.adoptedField());
-    assertEquals(
-        "ci slots are not enabled on this runner version", SystemRunnerProtocol.CI_NOT_ENABLED);
     assertEquals("adopt name not allowed", SystemRunnerProtocol.ADOPT_NOT_ALLOWED);
   }
 }

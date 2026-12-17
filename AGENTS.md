@@ -44,23 +44,23 @@ asserts every cell. A `LeaseSpec` can say an image, an environment, a user and l
 mount, a network, a capability, `--init` or a restart. A change to what a slot type may do is a
 change to that table, reviewed as one, with the test cell beside it.
 
-- **CI never mounts the credential volume, the agent caches or a work volume**, and WORKSPACE and
-  DESK never a CI cache or `BUILDKIT_HOST`; `SlotPolicyTest` holds both. A CI lease's build
+- **An image build never mounts the credential volume or the agent caches**, and WORKSPACE, DESK
+  and AGENT never get `BUILDKIT_HOST`; `SlotPolicyTest` holds both. An image build's build
   network is a `docker network connect` of the runner's own (`BuildPlane.connect`); a failed
-  connect removes the container again.
+  connect removes the container again. The CI slot type is removed (qits-4010): the codec drops
+  an `estate` lease of it, and the `Ack`'s `slotImages.ci` is ignored.
 - **No lease process starts before its networks are joined** (qits-2270): `docker create`, then
   each `docker network connect` (`qits-private`, then the build network), then `docker start`
   (`LeaseLauncher.launch`). Never the driver's `run`, which starts the container before it joins
-  `extraNetworks`: a CI lease on a tunnel node would see the tunnel's resolver beside a public one,
-  and musl asks both at once. `EstateReconcileTest` pins the order.
-- **WORKSPACE, DESK and AGENT run on the runner's lease network, CI on `bridge`** (`LeaseNetwork`,
+  `extraNetworks`. `EstateReconcileTest` pins the order.
+- **Every lease runs on the runner's lease network** (`LeaseNetwork`,
   qits-2269): `qits-system-runner-leases-<id8>`, owner-labelled, `enable_icc=false`, made by the
-  runner's own `docker network create` when a look says it is absent, before every WORKSPACE, DESK or AGENT
+  runner's own `docker network create` when a look says it is absent, before every
   `docker create`, whose `--network` it is — so the lease has docker's embedded `127.0.0.11` from
   the create on. One that cannot be made fails the lease — never a fallback to `bridge`, where
   docker writes the `--dns` servers into resolv.conf and musl asks them all at once. It is the
-  create's network (`SlotPolicy.RunNetwork`), a teardown item after every container, and a
-  WORKSPACE, DESK or AGENT lease found on other networks is reported `resolversStale`.
+  create's network (`SlotPolicy.runNetwork`), a teardown item after every container, and a
+  lease found off it is reported `resolversStale`.
 - **On the platform host every lease joins `qits-private` with qits-dns's VIP as first resolver**
   (`PlatformDns`, qits-2062, qits-3261): the one swarm service labelled
   `qits.platform.deployments.app-name=qits-dns`, its VIP on the overlay, then the runner's own
@@ -94,20 +94,15 @@ change to that table, reviewed as one, with the test cell beside it.
   setting only lowers it. Never a fixed per-node width. The cap is in the
   stamp, so a changed width replaces the builder (never under a running build, qits-2260), and the
   inventory reports it as `node.builderMemoryBytes` (`NodeMemory`'s fifth, nullable component) —
-  the builds a lease sends there run in the builder's cgroup, outside every lease's cap. The gate's
+  the builds a lease sends there run in the builder's cgroup, outside every lease's cap. The builder's
   width itself travels as `node.builderConcurrentBuilds` (the sixth, qits-2568), which placement
-  caps the image-building CI leases by (width + 1). A **raised**
-  cap does not wait for that replacement: a stale builder kept under CI leases whose
+  caps the image builds by (width + 1). A **raised**
+  cap does not wait for that replacement: a stale builder kept under image builds whose
   `HostConfig.Memory` is below the cap gets it in place (`docker update --memory --memory-swap`,
   `BuildPlane.raiseInPlace` through `DockerArgv.updateMemory`, qits-2565; swap keeps docker's
   ratio); a lower cap, or `0` (unlimited), is never applied in place. The stamp label stays stale, so the builder is still replaced at the next gap.
-- **A CI lease's builds queue at a target-wide FIFO build gate before they reach the builder**,
-  implemented by qits-ci-daemon's `buildctl` shim against a gate directory under `/cache/git` — not
-  by buildkitd's own `max-parallelism`. The gate's width is as many 8 GiB builds as the
-  cap holds, at least one, capped by `…_BUILDER_CONCURRENT_BUILDS` (`BuildPlane.concurrentBuilds`,
-  qits-3957), handed to the lease as `QITS_CI_BUILDER_SLOTS` (`SlotPolicy.Build`). Waiting at the
-  gate does not count against the CI step's deadline (qits-1807), and a build no longer waits inside
-  buildkitd's own per-operation semaphore instead.
+- **The builder's width is as many 8 GiB builds as its cap holds**, at least one, capped by
+  `…_BUILDER_CONCURRENT_BUILDS` (`BuildPlane.concurrentBuilds`, qits-3957).
 - **The builder pulls through the node's image cache first** (qits-3005): while the `Ack`'s
   `nodeMirror.images` is on and `NodeMirrorPlane` has read the build network's gateway, the domain
   hands the plane a `BuildPlane.NodeCache` (`withNodeCache`, under the domain's plan lock, after the
@@ -153,7 +148,7 @@ change to that table, reviewed as one, with the test cell beside it.
   node cache first while it serves, the `Ack`'s and the environment's mirrors, the http registries)
   and nothing else, so its buildkitd pulls as a shared build does. Decided at the create, never
   hashed; a spec's own is dropped. The cache's `<build gateway>:47381` is a host address, so the lease
-  network reaches it as a CI lease on `bridge` reaches the lease gateway's 47380.
+  network reaches it as it reaches the lease gateway's 47380.
 - **An image build that names a repository builds from git** (qits-3952, `SlotPolicy.IMAGE_BUILD_GIT`):
   no work volume. Its wrapper fetches the one commit `QITS_IMAGE_BUILD_GIT_SHA` of
   `QITS_IMAGE_BUILD_GIT_URL` with `QITS_IMAGE_BUILD_GIT_TOKEN` into the container's `/tmp`, drops
@@ -167,18 +162,17 @@ change to that table, reviewed as one, with the test cell beside it.
   preparer sees every request and a request's lease only its own. A request's lease mounts its
   volume at `/workspace` and at `/work/<work key>`, the preparer's path for it, which is also a
   command's default workdir there: git worktree links are absolute paths.
-- **CI and RELEASE both read artifacts through the node mirror** (qits-3377): one cell,
+- **RELEASE reads artifacts through the node mirror** (qits-3377): one cell,
   `SlotPolicy.NodeArtifacts`, says which types put the node's artifacts values (and
   `QITS_NODE_GOPROXY`) in the lease's environment and from which networks they must be reached —
-  `CI_NETWORKS` (`NodeMirrorPlane.ciArtifacts`) for CI, `LEASE_NETWORK`
-  (`NodeMirrorPlane.leaseArtifacts`) for RELEASE, `SPEC` for the agent types, which read
+  `LEASE_NETWORK` (`NodeMirrorPlane.leaseArtifacts`) for RELEASE, `SPEC` for the agent types, which read
   `artifacts.env`. Never branch on the slot type for this; change the cell. `LEASE_NETWORK` also
   carries `QITS_NODE_GIT_URL` while the git routing is written (`NodeMirrorPlane.leaseGit`), so the
   release checkout fetches from the node mirror first. A RELEASE command never starts with the platform's URLs while
   the `Ack` turns a mirror part on that is not routed yet (qits-3986, `NodeMirrorPlane.releaseWaits`):
   it is refused for now, naming the mirror; an own-builder lease's commands get the builder's
   registry tables of the moment. The git state volume's root is made `0755` before git is routed. `SlotPolicyGoldenTest` holds the create argv
-  of CI, WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
+  of WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
 - **A release container borrows the node git mirror's objects, read-only** (qits-3545,
   `NodeGitObjectsView`, `SlotPolicy.nodeGitObjects`): a RELEASE entry's `repository` gets
   `<projectId>/<name>.git/objects` of the mirror's state volume by `volume-subpath` at
@@ -216,10 +210,9 @@ them — unset means recorded, `-` means the runner's own;
 `BuildkitSettings`: `…_BUILDKIT_IMAGE`, `…_BUILDKIT_MAX_PARALLELISM`, `…_BUILDER_CONCURRENT_BUILDS` (a cap),
 `…_BUILDKIT_HTTP_REGISTRIES`, `…_BUILDKIT_REGISTRY_MIRRORS`, likewise;
 `KernelLogSettings`: `…_KMSG`, qits-3206, where empty means off).
-`…_BUILDKIT_MAX_PARALLELISM` defaults to the runner's own slot total. It only sets how far the
-builds the build gate admitted fan out their own stages; the gate (`…_BUILDER_CONCURRENT_BUILDS`),
-not buildkitd's semaphore, bounds how many builds — native-image builds included — run at once
-(qits-1807).
+`…_BUILDKIT_MAX_PARALLELISM` defaults to the runner's own slot total. It only sets how far a
+build fans out its own stages; placement, by the builder's width (`…_BUILDER_CONCURRENT_BUILDS`
+caps it), bounds how many builds — native-image builds included — run at once.
 
 **An external node volume is never the runner's.** It is never created, labelled or removed; a
 missing one fails the lease before `docker run`, because `-v` would create it empty.
