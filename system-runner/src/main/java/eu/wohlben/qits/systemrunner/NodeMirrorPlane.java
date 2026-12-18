@@ -328,6 +328,7 @@ final class NodeMirrorPlane {
       List.of(
           "QITS_MAVEN_REPOSITORY_URL",
           "QITS_MAVEN_CENTRAL_URL",
+          "QITS_MAVEN_GOOGLE_URL",
           "QITS_NPM_REGISTRY_URL",
           "QITS_NPM_PROXY_URL",
           "GOPROXY");
@@ -1537,6 +1538,7 @@ final class NodeMirrorPlane {
     Map<String, String> values = new LinkedHashMap<>();
     values.put("QITS_MAVEN_REPOSITORY_URL", registry + "/artifacts/maven/maven");
     values.put("QITS_MAVEN_CENTRAL_URL", mirror + "/mirror/maven/central");
+    values.put("QITS_MAVEN_GOOGLE_URL", mirror + "/mirror/maven/google");
     values.put("QITS_NPM_REGISTRY_URL", registry + "/artifacts/npm/npm/");
     values.put("QITS_NPM_PROXY_URL", mirror + "/npm/npmjs/");
     values.put("GOPROXY", registry + "/artifacts/go/go," + mirror + "/mirror/go/golang,off");

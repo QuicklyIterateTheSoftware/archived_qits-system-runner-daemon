@@ -1099,6 +1099,7 @@ enum SlotPolicy {
         List.of(
             "QITS_MAVEN_REPOSITORY_URL",
             "QITS_MAVEN_CENTRAL_URL",
+            "QITS_MAVEN_GOOGLE_URL",
             "QITS_NPM_REGISTRY_URL",
             "QITS_NPM_PROXY_URL",
             "GOPROXY")) {

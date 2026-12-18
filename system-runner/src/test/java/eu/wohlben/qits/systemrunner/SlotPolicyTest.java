@@ -581,7 +581,7 @@ class SlotPolicyTest {
     expected.putAll(node);
     expected.put("GONOSUMDB", "qits.example.eu");
     expected.put("QITS_NODE_GOPROXY", node.get("GOPROXY"));
-    assertEquals(expected, c.env(), "the node's five values, the node's GOPROXY, the rest the spec's");
+    assertEquals(expected, c.env(), "the node's six values, the node's GOPROXY, the rest the spec's");
     assertEquals(
         "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven",
         c.env().get("QITS_MAVEN_REPOSITORY_URL"));
@@ -725,6 +725,7 @@ class SlotPolicyTest {
     Map<String, String> env = stepEnv();
     env.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
     env.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
+    env.put("QITS_MAVEN_GOOGLE_URL", "https://mirror.qits.example.eu/mirror/maven/google");
     env.put("QITS_NPM_REGISTRY_URL", "https://registry.qits.example.eu/artifacts/npm/npm/");
     env.put("QITS_NPM_PROXY_URL", "https://mirror.qits.example.eu/npm/npmjs/");
     env.put(
@@ -1441,6 +1442,16 @@ class SlotPolicyTest {
         script.contains(
             " --import-cache 'type=registry,ref=r.example.eu/qits/x:latest' --export-cache 'type=inline'"
                 + " --metadata-file"));
+  }
+
+  @Test
+  void imageBuildPassesTheNodeGoogleMavenUrlAsABuildArg() {
+    String google = "http://172.18.0.1:47380/artifacts/mirror/mirror/maven/google";
+    String script =
+        SlotPolicy.imageBuildWrapper(
+            pushBuild(List.of(), null, false, Map.of()),
+            Map.of("QITS_MAVEN_GOOGLE_URL", google));
+    assertTrue(script.contains("build-arg:QITS_MAVEN_GOOGLE_URL=" + google));
   }
 
   @Test

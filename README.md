@@ -500,8 +500,8 @@ environment is readable by other processes of the same user in that container; t
 - **Dependencies through the node mirror** (qits-3377): a step gets no token, and the platform's
   registries answer 401 without one. So while `artifacts.env` is written (the mirror healthy and
   reached from the lease network), a RELEASE lease created then gets the node's
-  `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`,
-  `QITS_NPM_PROXY_URL` and `GOPROXY` in place of its spec's (only those the spec sets), and
+  `QITS_MAVEN_REPOSITORY_URL`, `QITS_MAVEN_CENTRAL_URL`, `QITS_MAVEN_GOOGLE_URL`,
+  `QITS_NPM_REGISTRY_URL`, `QITS_NPM_PROXY_URL` and `GOPROXY` in place of its spec's (only those the spec sets), and
   `QITS_NODE_GOPROXY` with `GOPROXY`; a spec's own `QITS_NODE_GOPROXY`
   is dropped. While the mirror routes none, the lease keeps the spec's addresses.
 - **Git through the node mirror first** (qits-3377): while the git routing (`gitconfig`) is written
@@ -902,6 +902,7 @@ is `healthy` and a probe from the lease network reached `/ready/artifacts`, it h
 
     QITS_NODE_MAVEN_REPOSITORY_URL=http://<gateway>:47380/artifacts/registry/artifacts/maven/maven
     QITS_NODE_MAVEN_CENTRAL_URL=http://<gateway>:47380/artifacts/mirror/mirror/maven/central
+    QITS_NODE_MAVEN_GOOGLE_URL=http://<gateway>:47380/artifacts/mirror/mirror/maven/google
     QITS_NODE_NPM_REGISTRY_URL=http://<gateway>:47380/artifacts/registry/artifacts/npm/npm/
     QITS_NODE_NPM_PROXY_URL=http://<gateway>:47380/artifacts/mirror/npm/npmjs/
     QITS_NODE_GOPROXY=http://<gateway>:47380/artifacts/registry/artifacts/go/go,http://<gateway>:47380/artifacts/mirror/mirror/go/golang,off
@@ -910,7 +911,7 @@ which the workspace profile, npm shim and jdtls wrapper read on every invocation
 empty, and they keep the platform URLs. The workspace image does not read `QITS_NODE_GOPROXY` yet:
 it sets no platform `GOPROXY` at all. **RELEASE leases** (qits-3377) mount neither file: while `artifacts.env` is written, a RELEASE
 lease **created** then gets the node's values in place of its spec's `QITS_MAVEN_REPOSITORY_URL`,
-`QITS_MAVEN_CENTRAL_URL`, `QITS_NPM_REGISTRY_URL`, `QITS_NPM_PROXY_URL` and `GOPROXY` (only those
+`QITS_MAVEN_CENTRAL_URL`, `QITS_MAVEN_GOOGLE_URL`, `QITS_NPM_REGISTRY_URL`, `QITS_NPM_PROXY_URL` and `GOPROXY` (only those
 the spec sets; never part of the spec-hash or mounts label). With `GOPROXY` the lease also gets
 `QITS_NODE_GOPROXY`, the same value (qits-3308): the Go origin check accepts a plain `http` entry
 only when it is one of that variable's, so only the runner sets it and a spec's own is dropped. A
