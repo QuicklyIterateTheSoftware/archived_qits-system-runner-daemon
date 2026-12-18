@@ -370,6 +370,79 @@ class MemorySamplerTest {
     assertEquals(1L, sampler.lease("l1").oomKills());
   }
 
+  // ---- a lease killed whole (qits-4051) -----------------------------------------------------------
+
+  @Test
+  void aLeaseWhoseCgroupVanishedWhileListedRunningHoldsTheNodesKillsForItsExitedReport()
+      throws IOException {
+    events(root, 0, 131);
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(scope, 0, 0);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(131L, sampler.node().nodeOomKills());
+    assertEquals(297L, sampler.node().kernelOomKills());
+
+    // Every process of the container is killed at its limit; systemd removes the empty scope
+    // before docker reports the container gone, so this look lists it running with no cgroup while
+    // the kernel already counts eleven kills.
+    events(root, 0, 142);
+    Files.writeString(vmstat, "oom_kill 308\n");
+    Files.writeString(tmp.resolve("meminfo"), "MemTotal:       8388608 kB\n");
+    Files.delete(scope.resolve("memory.events"));
+    Files.delete(scope);
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(131L, sampler.node().nodeOomKills(), "held: no lease could carry the rise");
+    assertEquals(297L, sampler.node().kernelOomKills(), "held: no lease could carry the rise");
+    assertEquals(8388608L * 1024, sampler.node().memoryTotalBytes(), "the rest is fresh");
+    assertEquals(0L, sampler.lease("l1").oomKills());
+
+    // The next look lists it exited with docker's OOMKilled: the rise travels with that report.
+    sampler.sample(List.of(exited("l1", ID1)));
+    assertEquals(142L, sampler.node().nodeOomKills());
+    assertEquals(308L, sampler.node().kernelOomKills());
+  }
+
+  @Test
+  void aVanishedCgroupHoldsTheKillsBackOnlyForABoundedNumberOfLooks() throws IOException {
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(scope, 0, 0);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+
+    Files.writeString(vmstat, "oom_kill 300\n");
+    Files.delete(scope.resolve("memory.events"));
+    Files.delete(scope);
+    for (int look = 1; look <= MemorySampler.HOLD_LOOKS; look++) {
+      sampler.sample(List.of(running("l1", ID1)));
+      assertEquals(297L, sampler.node().kernelOomKills(), "look " + look + " holds");
+    }
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(300L, sampler.node().kernelOomKills(), "a docker that never says exited is let go");
+  }
+
+  @Test
+  void aLeaseWhoseCgroupWasNeverFoundHoldsNothingBack() throws IOException {
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+    Files.writeString(vmstat, "oom_kill 300\n");
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(300L, sampler.node().kernelOomKills());
+  }
+
+  @Test
+  void aLeaseStillReadableHoldsNothingBack() throws IOException {
+    Path scope = Files.createDirectories(root.resolve("system.slice/docker-" + ID1 + ".scope"));
+    events(scope, 0, 0);
+    MemorySampler sampler = sampler();
+    sampler.sample(List.of(running("l1", ID1)));
+    events(scope, 1, 1);
+    Files.writeString(vmstat, "oom_kill 298\n");
+    sampler.sample(List.of(running("l1", ID1)));
+    assertEquals(298L, sampler.node().kernelOomKills(), "the lease's rise rides beside it");
+    assertEquals(1L, sampler.lease("l1").oomKills());
+  }
+
   @Test
   void aContainerIdNamesItsLeaseWhileTheLastLookListedIt() throws IOException {
     MemorySampler sampler = sampler();

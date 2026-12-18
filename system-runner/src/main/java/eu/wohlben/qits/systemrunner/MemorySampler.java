@@ -76,6 +76,18 @@ import java.util.function.Supplier;
  * cgroup-parent} is part of every {@code RUN}'s cache key — so a kill while several builds run is
  * credited to each of them: they share the builder's cap, which is what the kernel enforced.
  *
+ * <p><b>A lease that died between the listing and the read holds the node's kill counters back</b>
+ * (qits-4051). A kill that takes a lease container's every process empties its cgroup, and
+ * systemd removes an empty scope at once — before docker reports the container gone. A look that
+ * listed the container running then finds its cgroup missing while {@code /proc/vmstat} already
+ * counts the kills, and an inventory carrying both would raise the node's counter with no lease's
+ * rising beside it: qits-system credits a node's kills to the leases whose count rose in the same
+ * frame, so the kills would read as outside every lease. So while a lease listed running has lost
+ * the cgroup an earlier look read, the node's {@code nodeOomKills} and {@code kernelOomKills} stay
+ * at the last look's figures, for at most {@value #HOLD_LOOKS} looks: the next listing has the
+ * container exited with docker's {@code OOMKilled}, and its report and the node's rise travel in
+ * the same frame. A lease whose cgroup was never found holds nothing back.
+ *
  * <p>Nothing here throws: no tree, no file, no permission all read as null.
  */
 final class MemorySampler {
@@ -88,6 +100,9 @@ final class MemorySampler {
 
   /** How deep below the root the fallback search looks for a lease's cgroup. */
   static final int SEARCH_DEPTH = 3;
+
+  /** How many looks one vanished lease cgroup holds the node's kill counters back, at most. */
+  static final int HOLD_LOOKS = 3;
 
   /** What an inventory reports of one lease; every field may be null. */
   record LeaseMemory(Long oomKills, Long oomEvents, Long memoryPeakBytes) {
@@ -106,6 +121,9 @@ final class MemorySampler {
   private final Path loadavg;
   private final IntSupplier processors;
   private final Map<String, Sample> samples = new HashMap<>();
+
+  /** Per container whose cgroup vanished while it was listed running: the looks it has held. */
+  private final Map<String, Integer> holding = new HashMap<>();
   private volatile Map<String, String> leaseByContainer = Map.of();
 
   /** The builder's full container id, asked only while a lease may have a build in it. */
@@ -197,7 +215,9 @@ final class MemorySampler {
    * one, forget a lease that is no longer listed.
    */
   synchronized void sample(List<LeaseContainers.Seen> now) {
+    NodeMemory previous = node;
     node = readNode();
+    Set<String> vanished = new HashSet<>();
     Set<String> listed = new HashSet<>();
     Map<String, String> containers = new HashMap<>();
     for (LeaseContainers.Seen seen : now) {
@@ -219,6 +239,10 @@ final class MemorySampler {
       }
       Path dir = last != null && isDirectory(last.dir()) ? last.dir() : resolve(seen.id());
       if (dir == null) {
+        if (last != null) {
+          // qits-4051: the cgroup an earlier look read is gone while docker still lists it running.
+          vanished.add(seen.id());
+        }
         continue;
       }
       CgroupMemory memory = new CgroupMemory(dir);
@@ -226,6 +250,9 @@ final class MemorySampler {
       Long peak = memory.peakBytes();
       if (events == null && peak == null) {
         // The container stopped between the listing and the read: keep what the last look saw.
+        if (last != null) {
+          vanished.add(seen.id());
+        }
         continue;
       }
       LeaseMemory before = last == null ? LeaseMemory.NONE : last.memory();
@@ -243,6 +270,39 @@ final class MemorySampler {
     credited.keySet().retainAll(listed);
     leaseByContainer = Map.copyOf(containers);
     sampleBuilder(now);
+    holdKills(previous, vanished);
+  }
+
+  /**
+   * The node's kill counters back at {@code previous}'s while a container in {@code vanished} has
+   * held them fewer than {@value #HOLD_LOOKS} looks (qits-4051); a counter the last look did not
+   * read is not held.
+   */
+  private void holdKills(NodeMemory previous, Set<String> vanished) {
+    holding.keySet().retainAll(vanished);
+    boolean hold = false;
+    for (String id : vanished) {
+      if (holding.merge(id, 1, Integer::sum) <= HOLD_LOOKS) {
+        hold = true;
+      }
+    }
+    if (!hold || previous == null || node == null) {
+      return;
+    }
+    node =
+        new NodeMemory(
+            previous.nodeOomKills() != null ? previous.nodeOomKills() : node.nodeOomKills(),
+            previous.kernelOomKills() != null ? previous.kernelOomKills() : node.kernelOomKills(),
+            node.memoryMaxBytes(),
+            node.memoryTotalBytes(),
+            node.builderMemoryBytes(),
+            node.builderConcurrentBuilds(),
+            node.memoryAvailableBytes(),
+            node.swapTotalBytes(),
+            node.swapFreeBytes(),
+            node.memoryPressureFullAvg300(),
+            node.cpuCount(),
+            node.cpuLoad1());
   }
 
   /**
