@@ -185,6 +185,9 @@ class EstateReconcileTest {
   /** Run first in the domain's every {@code onAck}: nothing unless a test holds the Ack back. */
   private Runnable beforeAck = () -> {};
 
+  /** The node's kvm device: none, whatever the machine running the suite has (qits-4172). */
+  private KvmProbe kvm = KvmProbe.ABSENT;
+
   /** The node mirror's helper image: the runner's own (none here) unless a test names one. */
   private Supplier<Optional<String>> mirrorHelper;
 
@@ -229,6 +232,49 @@ class EstateReconcileTest {
             true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true, true),
         SystemRunnerCapabilities.of(hello.capabilities()));
     assertFalse(CODEC.encode(hello).containsKey("heldLeases"), "absent on a first connection");
+  }
+
+  // ---- kvm (qits-4172) ---------------------------------------------------------------------------
+
+  private static LeaseEntry kvmDesk(String leaseId, String hash) {
+    LeaseSpec plain = spec(DESK_IMAGE, env());
+    return new LeaseEntry(
+        leaseId,
+        SlotType.DESK,
+        DesiredState.RUNNING,
+        new LeaseSpec(
+            plain.image(), plain.env(), plain.user(), plain.limits(), null, List.of("kvm")),
+        hash,
+        "desk-" + DESK_ID,
+        null);
+  }
+
+  @Test
+  void aNodeWithKvmSaysSoInItsHelloAndALeaseThatRequiresItGetsTheDeviceAndItsGroup()
+      throws Exception {
+    kvm = () -> Optional.of(new KvmProbe.Device("/dev/kvm", 994));
+    estateThenAck(kvmDesk(L1, H1), workspace(L2, H2));
+    start();
+
+    assertTrue(SystemRunnerCapabilities.of(host.await(Hello.class).capabilities()).kvm());
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty() && !runsOf(lease(L2)).isEmpty());
+    List<String> run = runOf(lease(L1));
+    assertEquals("/dev/kvm", run.get(run.indexOf("--device") + 1), run::toString);
+    assertEquals("994", run.get(run.indexOf("--group-add") + 1), run::toString);
+    List<String> plain = runOf(lease(L2));
+    assertFalse(plain.contains("--device"), plain::toString);
+    assertFalse(plain.contains("--group-add"), plain::toString);
+  }
+
+  @Test
+  void aLeaseThatRequiresKvmOnANodeWithoutItFailsAndNoContainerIsMade() throws Exception {
+    estateThenAck(kvmDesk(L1, H1));
+    start();
+
+    assertFalse(SystemRunnerCapabilities.of(host.await(Hello.class).capabilities()).kvm());
+    Inventory failed = awaitInventory(i -> leaseOf(i, L1, r -> r.state() == LeaseState.FAILED));
+    assertTrue(report(failed, L1).detail().contains("requires kvm"), report(failed, L1)::detail);
+    assertTrue(runsOf(lease(L1)).isEmpty(), "no container");
   }
 
   // ---- node records (qits-3206) -----------------------------------------------------------------
@@ -3510,6 +3556,7 @@ class EstateReconcileTest {
             resolvConf,
             tunnelProbe);
     domain.beforeAck(beforeAck);
+    domain.kvmProbe(kvm);
     if (mirrorHelper != null) {
       domain.mirrorHelperImage(mirrorHelper);
     }

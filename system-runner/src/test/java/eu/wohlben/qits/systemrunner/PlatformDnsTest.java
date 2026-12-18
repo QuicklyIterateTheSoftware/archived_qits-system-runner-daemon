@@ -388,4 +388,15 @@ class PlatformDnsTest {
     assertEquals(Optional.empty(), PlatformDns.vipOn("", NET_ID));
     assertEquals(Optional.empty(), PlatformDns.vipOn("ingress00 10.0.0.7/24\n", NET_ID));
   }
+
+  @Test
+  void theResolversAndNetworksAreReplacedAndAKvmLeasesDeviceAndGroupKept() {
+    ContainerSpec kvm =
+        ContainerSpec.builder("img:1").device("/dev/kvm").groupAdd("994").build();
+    ContainerSpec resolved = PlatformDns.with(kvm, List.of("10.0.0.2"), List.of("qits-private"));
+    assertEquals(List.of("/dev/kvm"), resolved.devices(), "qits-4172");
+    assertEquals(List.of("994"), resolved.groupAdd());
+    assertEquals(List.of("10.0.0.2"), resolved.dns());
+    assertEquals(List.of("qits-private"), resolved.extraNetworks());
+  }
 }

@@ -185,6 +185,9 @@ final class LeaseLauncher {
    */
   private final Map<String, AppliedMemory> appliedMemory = new ConcurrentHashMap<>();
 
+  /** The node's kvm device (qits-4172), asked at the create of a lease that requires it. */
+  private final KvmProbe kvm;
+
   LeaseLauncher(
       RunnerIdentity identity,
       RunnerDocker docker,
@@ -201,7 +204,9 @@ final class LeaseLauncher {
       Function<SlotPolicy.NodeArtifacts, Map<String, String>> nodeArtifacts,
       ReleaseWork releaseWork,
       NodeGitObjectsView nodeGit,
-      UserNamespaceProfile userNamespaces) {
+      UserNamespaceProfile userNamespaces,
+      KvmProbe kvm) {
+    this.kvm = kvm;
     this.userNamespaces = userNamespaces;
     this.releaseWork = releaseWork;
     this.nodeGit = nodeGit;
@@ -558,7 +563,8 @@ final class LeaseLauncher {
               spec.env(),
               spec.user(),
               new Limits(entry.memory(), null, l.pidsLimit(), l.cpus(), l.oomScoreAdj()),
-              spec.mountPolicy());
+              spec.mountPolicy(),
+              spec.requires());
     }
     // qits-3959: a request lease that builds its images itself, with user namespaces of its own
     // (apparmor=unconfined on a host with AppArmor). Should none be given, it runs as a plain
@@ -576,7 +582,9 @@ final class LeaseLauncher {
             "system-runner runs lease %s without its own image builder", leaseId);
         Map<String, String> env = new java.util.LinkedHashMap<>(spec.env());
         env.remove(SystemRunnerProtocol.RELEASE_IMAGE_BUILDER);
-        spec = new LeaseSpec(spec.image(), env, spec.user(), spec.limits(), spec.mountPolicy());
+        spec =
+            new LeaseSpec(
+                spec.image(), env, spec.user(), spec.limits(), spec.mountPolicy(), spec.requires());
       } else {
         // qits-3959: the registry tables the shared builder pulls with now — the node cache first
         // while it serves — so the request's own buildkitd pulls as a shared build does. Decided
@@ -613,7 +621,8 @@ final class LeaseLauncher {
               nodeArtifacts.apply(policy.nodeArtifacts),
               mirrorObjects.env(),
               entry.imageBuild(),
-              builderRegistries);
+              builderRegistries,
+              spec.requires().isEmpty() ? null : kvm.probe().orElse(null));
     } catch (IllegalArgumentException | IllegalStateException refused) {
       return failed(leaseId, "the lease spec was refused: " + refused.getMessage());
     }

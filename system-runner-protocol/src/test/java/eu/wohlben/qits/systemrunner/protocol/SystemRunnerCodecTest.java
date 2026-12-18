@@ -603,8 +603,23 @@ class SystemRunnerCodecTest {
             "hostname",
             "credentialVolume",
             "buildkit",
-            "releaseIsolation"),
+            "releaseIsolation",
+            "kvm"),
         List.copyOf(capabilities.keySet()));
+    SystemRunnerCapabilities kvm =
+        new SystemRunnerCapabilities(
+            true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true,
+            true);
+    assertEquals(true, kvm.toWire().extensions().get("kvm"));
+    assertEquals(kvm, SystemRunnerCapabilities.of(kvm.toWire()));
+    Map<String, Object> beforeKvm = new LinkedHashMap<>(kvm.toWire().extensions());
+    beforeKvm.remove("kvm");
+    assertFalse(
+        SystemRunnerCapabilities.of(
+                new eu.wohlben.qits.runner.protocol.RunnerCapabilities(
+                    true, "amd64", "linux", Map.of(), beforeKvm))
+            .kvm(),
+        "a runner before qits-4172 has no kvm");
     SystemRunnerCapabilities isolating =
         new SystemRunnerCapabilities(
             true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true);
@@ -1162,6 +1177,30 @@ class SystemRunnerCodecTest {
         Json.write(CODEC.encode(none)).contains(limits + "}"),
         "a spec without a policy is the document it always was");
     assertNull(new LeaseSpec(DESK_IMAGE, Map.of(), "1001", null).mountPolicy());
+  }
+
+  @Test
+  void aSpecsRequiresIsSpelledAfterTheMountPolicyRoundTripsAndIsLeftOutWhenEmpty() {
+    LeaseSpec plain = new LeaseSpec(DESK_IMAGE, Map.of(), "1001", new Limits("1g", null, null, null, null));
+    LeaseSpec kvm =
+        new LeaseSpec(
+            plain.image(), plain.env(), plain.user(), plain.limits(), MountPolicy.GIT_READ_ONLY,
+            List.of("kvm"));
+    Estate estate =
+        new Estate(
+            List.of(
+                new LeaseEntry(
+                    L1, SlotType.RELEASE, DesiredState.RUNNING, kvm, "h", "rel-qrels-rr-1", null)),
+            List.of());
+    assertEquals(estate, CODEC.decode(CODEC.encode(estate)));
+    String wire = Json.write(CODEC.encode(estate));
+    assertTrue(
+        wire.contains("\"mountPolicy\":\"GIT_READ_ONLY\",\"requires\":[\"kvm\"]}"), wire);
+    assertEquals(List.of(), plain.requires());
+    assertFalse(
+        Json.write(CODEC.encode(new Estate(List.of(releaseWith(null)), List.of())))
+            .contains("requires"),
+        "a spec that requires nothing is the document it always was");
   }
 
   @Test

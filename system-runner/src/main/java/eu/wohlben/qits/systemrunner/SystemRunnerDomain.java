@@ -406,6 +406,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   private volatile Runnable beforeAck = () -> {};
 
+  /**
+   * The node's {@code /dev/kvm} (qits-4172): the {@code Hello}'s {@code kvm} and the device a lease
+   * that requires it gets. The host's own but for the suite, whose node has none.
+   */
+  private volatile KvmProbe kvmProbe = KvmProbe.HOST;
+
   private final Object inventoryLock = new Object();
 
   private ScheduledFuture<?> tick;
@@ -799,7 +805,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             mirror::artifactsFor,
             releaseWork,
             new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()),
-            new UserNamespaceProfile(settings.stateDir()));
+            new UserNamespaceProfile(settings.stateDir()),
+            () -> kvmProbe.probe());
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -926,8 +933,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * The base's three facts and this target's own: {@code slots} (the server's total), {@code
    * engineId} and {@code hostname} from {@code docker info} (asked until docker answers once, and
    * the cgroup driver with them, for {@link MemorySampler}), the
-   * credential volume every agent lease mounts, and {@code buildkit: true}: every IMAGE_BUILD lease
-   * gets the target's own builder ({@link BuildPlane}).
+   * credential volume every agent lease mounts, {@code buildkit: true}: every IMAGE_BUILD lease
+   * gets the target's own builder ({@link BuildPlane}), and {@code kvm}: whether {@link KvmProbe}
+   * finds a usable {@code /dev/kvm} now (qits-4172).
    */
   @Override
   public RunnerCapabilities capabilities(HostFacts host) {
@@ -939,7 +947,16 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   SystemRunnerCapabilities capabilities(boolean dockerHere, String arch, String os) {
     return new SystemRunnerCapabilities(
-        dockerHere, arch, os, slots, engineId, engineHost, volumes.credential(), true, true);
+        dockerHere,
+        arch,
+        os,
+        slots,
+        engineId,
+        engineHost,
+        volumes.credential(),
+        true,
+        true,
+        kvmProbe.probe().isPresent());
   }
 
   private void readEngine() {
@@ -1207,6 +1224,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The suite's seam: {@code hook} runs first in every {@link #onAck} (qits-2475). */
   void beforeAck(Runnable hook) {
     beforeAck = hook;
+  }
+
+  /** The suite's seam for the node's kvm device ({@link KvmProbe}). */
+  void kvmProbe(KvmProbe probe) {
+    kvmProbe = probe;
   }
 
   /**

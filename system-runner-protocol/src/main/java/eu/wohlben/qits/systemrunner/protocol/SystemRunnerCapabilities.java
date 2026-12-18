@@ -10,7 +10,7 @@ import java.util.Map;
  * What a target says about itself in its {@code Hello}'s {@code capabilities} (and its
  * registration): the base's {@code docker}, {@code arch} and {@code os}, and this runner's
  * extension keys {@code slots}, {@code engineId}, {@code hostname}, {@code credentialVolume} and
- * {@code buildkit} and {@code releaseIsolation}, in that order after the base's.
+ * {@code buildkit}, {@code releaseIsolation} and {@code kvm}, in that order after the base's.
  *
  * @param docker whether the docker socket is here
  * @param arch {@code amd64}, {@code arm64}, …
@@ -27,6 +27,9 @@ import java.util.Map;
  * @param releaseIsolation whether this runner honours {@link LeaseSpec#mountPolicy()} and {@link
  *     Exec#secretFiles()} (qits-3510). qits-system sends neither to a runner without it, so an old
  *     runner never silently runs a step with less isolation than asked; absent reads as false
+ * @param kvm whether this node's {@code /dev/kvm} is there, a character device, and opens
+ *     read-write for the runner (qits-4172): a lease whose {@link LeaseSpec#requires()} holds
+ *     {@code kvm} is placed only here, and gets the device. Absent reads as false
  */
 public record SystemRunnerCapabilities(
     boolean docker,
@@ -37,7 +40,24 @@ public record SystemRunnerCapabilities(
     String hostname,
     String credentialVolume,
     boolean buildkit,
-    boolean releaseIsolation) {
+    boolean releaseIsolation,
+    boolean kvm) {
+
+  /** Capabilities of a runner before qits-4172: no kvm. */
+  public SystemRunnerCapabilities(
+      boolean docker,
+      String arch,
+      String os,
+      int slots,
+      String engineId,
+      String hostname,
+      String credentialVolume,
+      boolean buildkit,
+      boolean releaseIsolation) {
+    this(
+        docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, releaseIsolation,
+        false);
+  }
 
   /** Capabilities of a runner before qits-3510: no release isolation. */
   public SystemRunnerCapabilities(
@@ -49,7 +69,7 @@ public record SystemRunnerCapabilities(
       String hostname,
       String credentialVolume,
       boolean buildkit) {
-    this(docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, false);
+    this(docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, false, false);
   }
 
   /** The wire value: the base's keys and these extensions, no labels. */
@@ -61,6 +81,7 @@ public record SystemRunnerCapabilities(
     ext.put(Field.CREDENTIAL_VOLUME, credentialVolume);
     ext.put(Field.BUILDKIT, buildkit);
     ext.put(Field.RELEASE_ISOLATION, releaseIsolation);
+    ext.put(Field.KVM, kvm);
     return new RunnerCapabilities(docker, arch, os, Map.of(), ext);
   }
 
@@ -76,6 +97,7 @@ public record SystemRunnerCapabilities(
         WireMaps.str(ext, Field.HOSTNAME),
         WireMaps.str(ext, Field.CREDENTIAL_VOLUME),
         WireMaps.boolVal(ext, Field.BUILDKIT),
-        WireMaps.boolVal(ext, Field.RELEASE_ISOLATION));
+        WireMaps.boolVal(ext, Field.RELEASE_ISOLATION),
+        WireMaps.boolVal(ext, Field.KVM));
   }
 }

@@ -56,7 +56,8 @@ import java.util.UUID;
  * or exec {@code state} this version knows, or a lease; an exec's {@code execs} absent is none.
  * qits-3510 added a spec's {@code mountPolicy}, after {@code limits}, and an exec's {@code
  * secretFiles}, after {@code execIds}: each left out when null or false, absent reads as none, and
- * a value this version does not know is a refusal. qits-3983 added a lease entry's {@code
+ * a value this version does not know is a refusal. qits-4172 added a spec's {@code requires}, after
+ * {@code mountPolicy}, left out when empty and absent read as none. qits-3983 added a lease entry's {@code
  * memoryGeneration}, after {@code imageBuild} and left out when {@code 0}, and a lease report's
  * {@code memoryLimitGeneration}, after {@code digest} and left out when null; absent reads as
  * those.
@@ -590,6 +591,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
       // qits-3510: left out when null, so a spec without one is the document it always was
       map.put(Field.MOUNT_POLICY, s.mountPolicy().name());
     }
+    if (!s.requires().isEmpty()) {
+      // qits-4172: left out when empty, so a spec without one is the document it always was
+      map.put(Field.REQUIRES, s.requires());
+    }
     return map;
   }
 
@@ -621,7 +626,10 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         limits,
         mountPolicy == null
             ? null
-            : constant(MountPolicy.class, mountPolicy, Field.SPEC + "." + Field.MOUNT_POLICY));
+            : constant(MountPolicy.class, mountPolicy, Field.SPEC + "." + Field.MOUNT_POLICY),
+        // qits-4172: absent is none. Read as it is: a value this runner does not know fails the
+        // one lease in its slot policy, never the whole frame
+        map.get(Field.REQUIRES) == null ? List.of() : WireMaps.stringList(map, Field.REQUIRES));
   }
 
   /**

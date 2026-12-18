@@ -294,6 +294,8 @@ public final class SystemRunnerProtocol {
     public static final String OOM_SCORE_ADJ = "oomScoreAdj";
     // spec, qits-3510: left out when null
     public static final String MOUNT_POLICY = "mountPolicy";
+    // spec, qits-4172: the capabilities its target must have, left out when empty
+    public static final String REQUIRES = "requires";
     // inventory
     public static final String STATE = "state";
     public static final String EXIT_CODE = "exitCode";
@@ -379,6 +381,9 @@ public final class SystemRunnerProtocol {
     public static final String BUILDKIT = "buildkit";
     // the Hello capabilities extension, qits-3510: absent from a runner before it (read as false)
     public static final String RELEASE_ISOLATION = "releaseIsolation";
+    // the Hello capabilities extension, qits-4172: absent from a runner before it (read as false);
+    // also the one value a spec's REQUIRES knows
+    public static final String KVM = "kvm";
     // the Ack extension
     public static final String SLOT_IMAGES = "slotImages";
     public static final String WORKSPACE = "workspace";

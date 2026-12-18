@@ -1171,6 +1171,90 @@ class SlotPolicyTest {
     assertTrue(volumes.isWork("qits-system-runner-work-ws-git-1a2b3c4d"), "a workspace's is");
   }
 
+  // --- kvm (qits-4172) ---------------------------------------------------------------------------
+
+  private static final KvmProbe.Device KVM = new KvmProbe.Device("/dev/kvm", 994);
+
+  private static LeaseSpec requiring(LeaseSpec spec, List<String> requires) {
+    return new LeaseSpec(
+        spec.image(), spec.env(), spec.user(), spec.limits(), spec.mountPolicy(), requires);
+  }
+
+  private static ContainerSpec withKvm(SlotPolicy policy, LeaseSpec spec, KvmProbe.Device kvm) {
+    return policy.containerSpec(
+        NAME,
+        spec,
+        policy == SlotPolicy.RELEASE ? releaseMounts().withWorkKey(RELEASE_KEY) : ALL_MOUNTS,
+        null,
+        LEASES,
+        Map.of(),
+        Map.of(),
+        null,
+        null,
+        kvm);
+  }
+
+  @Test
+  void aLeaseThatRequiresKvmGetsTheDeviceAndItsHostGroupAndNothingElse() {
+    for (SlotPolicy policy : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.RELEASE)) {
+      String image = policy == SlotPolicy.RELEASE ? RELEASE_IMAGE : WS_IMAGE;
+      LeaseSpec plain = spec(image, envOf(policy.type), "1001");
+      ContainerSpec without = withKvm(policy, plain, KVM);
+      ContainerSpec with = withKvm(policy, requiring(plain, List.of("kvm")), KVM);
+      assertEquals(List.of("/dev/kvm"), with.devices(), policy::toString);
+      assertEquals(List.of("994"), with.groupAdd(), "numeric: the image need not name it");
+      assertEquals(
+          without,
+          new ContainerSpec(
+              with.image(),
+              with.entrypoint(),
+              with.args(),
+              with.env(),
+              with.extraLabels(),
+              with.network(),
+              with.aliases(),
+              with.addHosts(),
+              with.volumeMounts(),
+              with.sharedMounts(),
+              with.hostDockerSocket(),
+              with.security(),
+              with.pullPolicy(),
+              with.explicitName(),
+              with.user(),
+              with.init(),
+              with.dns(),
+              with.extraNetworks()),
+          "every other part is the type's as it was");
+    }
+  }
+
+  @Test
+  void aLeaseThatRequiresNothingGetsNoDeviceOnANodeWithKvmAndIsTheSpecItWasBefore() {
+    LeaseSpec plain = spec(WS_IMAGE, env(), "1001");
+    ContainerSpec onKvm = withKvm(SlotPolicy.WORKSPACE, plain, KVM);
+    assertEquals(List.of(), onKvm.devices());
+    assertEquals(List.of(), onKvm.groupAdd());
+    assertEquals(
+        SlotPolicy.WORKSPACE.containerSpec(NAME, plain, ALL_MOUNTS, null, LEASES), onKvm);
+  }
+
+  @Test
+  void aLeaseThatRequiresKvmOnANodeWithoutItIsRefused() {
+    LeaseSpec kvm = requiring(spec(WS_IMAGE, env(), "1001"), List.of("kvm"));
+    IllegalStateException refused =
+        assertThrows(IllegalStateException.class, () -> withKvm(SlotPolicy.WORKSPACE, kvm, null));
+    assertTrue(refused.getMessage().contains("requires kvm"), refused::getMessage);
+  }
+
+  @Test
+  void aCapabilityThisRunnerDoesNotKnowIsRefusedNeverIgnored() {
+    LeaseSpec gpu = requiring(spec(WS_IMAGE, env(), "1001"), List.of("gpu"));
+    IllegalArgumentException refused =
+        assertThrows(
+            IllegalArgumentException.class, () -> withKvm(SlotPolicy.WORKSPACE, gpu, KVM));
+    assertTrue(refused.getMessage().contains("gpu"), refused::getMessage);
+  }
+
   // --- fixtures ----------------------------------------------------------------------------------
 
   private static Map<String, String> env() {

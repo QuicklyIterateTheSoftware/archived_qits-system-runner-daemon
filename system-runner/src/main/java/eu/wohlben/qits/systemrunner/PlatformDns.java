@@ -426,7 +426,8 @@ final class PlatformDns {
   }
 
   /**
-   * The spec with these two components replaced and every other one as it was; also {@link
+   * The spec with these two components replaced and every other one as it was — a kvm lease's
+   * device and group included (qits-4172); also {@link
    * NodeTunnel}'s route, so both build the spec the same way.
    */
   static ContainerSpec with(
@@ -449,7 +450,9 @@ final class PlatformDns {
         spec.user(),
         spec.init(),
         dns,
-        extraNetworks);
+        extraNetworks,
+        spec.devices(),
+        spec.groupAdd());
   }
 
   private static List<String> lines(String output) {

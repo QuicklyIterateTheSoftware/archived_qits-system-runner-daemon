@@ -92,6 +92,11 @@ import java.util.Set;
  *   /work/<work key>/git ({@link #gitViews}). Refused on the preparer, which writes the store, and
  *   on every other type. Decided by the spec, so in its hash, and in the mounts label
  *
+ *   KVM (qits-4172): any lease whose spec requires kvm. Its type's every cell, plus --device
+ *   /dev/kvm and --group-add the device's numeric host group ({@link KvmProbe}); refused on a node
+ *   without a usable one, and a capability this runner does not know is refused. Decided by the
+ *   spec, so in its hash; no other lease's create changes
+ *
  *   IMAGE BUILDER (qits-3959): a RELEASE request lease whose spec env says
  *   QITS_RELEASE_IMAGE_BUILDER=rootless-buildkit ({@link #imageBuilder}). RELEASE in every cell but
  *   these: a numeric uid (refused otherwise) run as uid:uid, no no-new-privileges, and after
@@ -799,6 +804,50 @@ enum SlotPolicy {
       Map<String, String> nodeGitEnv,
       ImageBuild imageBuild,
       String builderRegistries) {
+    return containerSpec(
+        name,
+        spec,
+        mounts,
+        build,
+        leaseNetwork,
+        nodeArtifacts,
+        nodeGitEnv,
+        imageBuild,
+        builderRegistries,
+        null);
+  }
+
+  /**
+   * The same, with the node's kvm device ({@link KvmProbe}, qits-4172), or null when it has none.
+   * A spec whose {@link LeaseSpec#requires()} holds {@code kvm} gets {@code --device} the device and
+   * {@code --group-add} its numeric host group, so the lease's non-root user opens it, and nothing
+   * else; on a node without one it is refused. Every other spec gets neither, whatever the node
+   * has. A capability this runner does not know is refused, never ignored: the lease would run with
+   * less than its owner asked for. Never hashed: {@code requires} is part of the server's spec, so
+   * its spec hash already says it.
+   */
+  ContainerSpec containerSpec(
+      String name,
+      LeaseSpec spec,
+      Mounts mounts,
+      Build build,
+      String leaseNetwork,
+      Map<String, String> nodeArtifacts,
+      Map<String, String> nodeGitEnv,
+      ImageBuild imageBuild,
+      String builderRegistries,
+      KvmProbe.Device kvm) {
+    for (String capability : spec.requires()) {
+      if (!SystemRunnerProtocol.Field.KVM.equals(capability)) {
+        throw new IllegalArgumentException(
+            "it requires the capability " + capability + ", which this runner does not know");
+      }
+    }
+    boolean wantsKvm = spec.requires().contains(SystemRunnerProtocol.Field.KVM);
+    if (wantsKvm && kvm == null) {
+      throw new IllegalStateException(
+          "it requires kvm, and this node has no usable " + KvmProbe.DEVICE);
+    }
     if (injectsBuildkitHost && (build == null || build.buildkitHost() == null)) {
       throw new IllegalStateException("a " + type + " lease needs its build plane");
     }
@@ -912,6 +961,9 @@ enum SlotPolicy {
       // volume's root and its one file are root's (0755, 0644) and a lease never runs as root, so
       // the lease's user reads it and cannot write it.
       b.shared(mounts.nodeGit(), NODE_GIT_TARGET);
+    }
+    if (wantsKvm) {
+      b.device(kvm.path()).groupAdd(Integer.toString(kvm.gid()));
     }
     return b.build();
   }
