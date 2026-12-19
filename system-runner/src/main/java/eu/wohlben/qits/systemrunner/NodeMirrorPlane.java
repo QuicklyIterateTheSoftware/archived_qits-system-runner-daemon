@@ -108,7 +108,7 @@ import org.jboss.logging.Logger;
  * too — a rebuilt cache is cheaper than a reset that never happens.
  *
  * <p><b>The routing files</b> live in the node volume {@code qits-system-runner-node-git-<id8>},
- * which every WORKSPACE, DESK and AGENT lease mounts at {@code /run/qits-node} ({@link
+ * which every WORKSPACE and DESK lease mounts at {@code /run/qits-node} ({@link
  * SlotPolicy}):
  *
  * <ul>

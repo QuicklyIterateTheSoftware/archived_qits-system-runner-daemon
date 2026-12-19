@@ -18,7 +18,7 @@ import java.util.Set;
  * <pre>
  *   Hello{heldLeases, capabilities{…, slots, engineId, hostname, credentialVolume, buildkit,
  *       releaseIsolation}}
- *     → Ack{slots, adoptedLeases, slotImages{workspace, desk, agent?, release?}, probeImage,
+ *     → Ack{slots, adoptedLeases, slotImages{workspace, desk, release?}, probeImage,
  *         registryMirrors,
  *         nodeMirror?{git, artifacts?, images?, image, clientId, clientSecret, tokenUrl,
  *         githostUrl, eventsUrl, projectsUrl, registryUrl?, mirrorUrl?, imageMirrorUrl?},
@@ -388,7 +388,6 @@ public final class SystemRunnerProtocol {
     public static final String SLOT_IMAGES = "slotImages";
     public static final String WORKSPACE = "workspace";
     public static final String DESK = "desk";
-    public static final String AGENT = "agent";
     // qits-3372: the release step images' prefix, left out while null
     public static final String RELEASE = "release";
     public static final String PROBE_IMAGE = "probeImage";

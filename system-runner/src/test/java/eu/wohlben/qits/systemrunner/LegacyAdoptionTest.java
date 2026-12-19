@@ -43,7 +43,6 @@ class LegacyAdoptionTest {
     assertTrue(LegacyAdoption.allowed(SlotType.DESK, OLD_DESK));
     assertFalse(LegacyAdoption.allowed(SlotType.WORKSPACE, OLD_DESK));
     assertFalse(LegacyAdoption.allowed(SlotType.DESK, OLD_WS));
-    assertFalse(LegacyAdoption.allowed(SlotType.AGENT, OLD_WS));
     assertEquals(Optional.empty(), LegacyAdoption.refusal(entry(SlotType.WORKSPACE, OLD_WS, OLD_WS)));
     assertEquals(Optional.empty(), LegacyAdoption.refusal(entry(SlotType.DESK, OLD_DESK, OLD_DESK)));
     LeaseEntry plain =
@@ -90,19 +89,6 @@ class LegacyAdoptionTest {
     assertEquals(
         Optional.of("adopt name not allowed"),
         LegacyAdoption.refusal(entry(SlotType.WORKSPACE, null, OLD_WS)));
-    assertEquals(
-        Optional.of("adopt name not allowed"),
-        LegacyAdoption.refusal(entry(SlotType.AGENT, OLD_WS, OLD_WS)));
-  }
-
-  @Test
-  void anAgentLeaseHasNoRetiredRunnerToAdoptFrom() {
-    assertEquals(Optional.empty(), LegacyAdoption.pattern(SlotType.AGENT));
-    assertFalse(LegacyAdoption.allowed(SlotType.AGENT, OLD_WS));
-    assertFalse(LegacyAdoption.allowed(SlotType.AGENT, OLD_DESK));
-    assertEquals(
-        Optional.of("adopt name not allowed"),
-        LegacyAdoption.refusal(entry(SlotType.AGENT, OLD_DESK, OLD_DESK)));
   }
 
   @Test

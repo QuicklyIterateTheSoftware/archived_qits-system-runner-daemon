@@ -90,7 +90,7 @@ class LeaseImagesPassTest {
 
   private static final SystemRunnerAck ACK =
       new SystemRunnerAck(
-          new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null, null),
+          new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null),
           WS_IMAGE,
           null);
 

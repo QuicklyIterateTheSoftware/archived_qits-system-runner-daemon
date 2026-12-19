@@ -37,11 +37,9 @@ class SlotPolicyTest {
       new SlotImages(
           REGISTRY + "workspace",
           REGISTRY + "project-agent",
-          REGISTRY + "agent",
           REGISTRY + "build-images");
   private static final String WS_IMAGE = REGISTRY + "workspace:2026.1023.1";
   private static final String DESK_IMAGE = REGISTRY + "project-agent:2026.1023.1";
-  private static final String AGENT_IMAGE = REGISTRY + "agent:2026.1123.1";
   private static final String RELEASE_IMAGE = REGISTRY + "build-images/ci-slot:2026.1207.1";
   private static final String RELEASE_KEY = "rel-qrels-rr-1";
   private static final String STEP = "./mvnw -B verify";
@@ -82,7 +80,7 @@ class SlotPolicyTest {
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
     assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
 
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       ContainerSpec other =
           SlotPolicy.of(type)
               .containerSpec(
@@ -101,7 +99,7 @@ class SlotPolicyTest {
    * other mounts, and nothing there when the runner names none.
    */
   @Test
-  void workspaceDeskAndAgentMountTheGitRoutingVolumeAtRunQitsNode() {
+  void workspaceAndDeskMountTheGitRoutingVolumeAtRunQitsNode() {
     String nodeGit = "qits-system-runner-node-git-1a2b3c4d";
     SlotPolicy.Mounts withRouting =
         new SlotPolicy.Mounts(
@@ -111,7 +109,7 @@ class SlotPolicyTest {
             ALL_MOUNTS.pnpm(),
             nodeGit);
     ContainerSpec.SharedMount routing = new ContainerSpec.SharedMount(nodeGit, "/run/qits-node");
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       SlotPolicy policy = SlotPolicy.of(type);
       assertTrue(policy.nodeGit, type.name());
       ContainerSpec c =
@@ -135,7 +133,7 @@ class SlotPolicyTest {
    */
   @Test
   void noLeaseMountsARemovedCiCacheOrAGoCache() {
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       ContainerSpec c =
           SlotPolicy.of(type)
               .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
@@ -149,7 +147,7 @@ class SlotPolicyTest {
 
   @Test
   void aWorkspaceOrDeskLeaseNeverMountsACiCacheOrGetsBuildkitHost() {
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       ContainerSpec c =
           SlotPolicy.of(type)
               .containerSpec(NAME, spec(imageOf(type), env(), "1000"), ALL_MOUNTS, BUILD, LEASES);
@@ -165,7 +163,7 @@ class SlotPolicyTest {
 
   @Test
   void aWorkspaceOrDeskLeaseWithoutItsLeaseNetworkIsNeverSpecified() {
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       SlotPolicy policy = SlotPolicy.of(type);
       for (String none : java.util.Arrays.asList(null, "", " ")) {
         assertThrows(
@@ -229,43 +227,6 @@ class SlotPolicyTest {
     assertContainer(c, DESK_IMAGE, "1234", true);
   }
 
-  @Test
-  void agentIsTheDesksColumnButItsWorkKey() {
-    SlotPolicy agent = SlotPolicy.of(SlotType.AGENT);
-    assertEquals(SlotType.AGENT, agent.type);
-    assertTrue(agent.credentialHome);
-    assertTrue(agent.workVolume);
-    assertEquals(List.of(Cache.M2, Cache.PNPM), agent.caches);
-    assertFalse(agent.buildNetwork);
-    assertFalse(agent.injectsBuildkitHost);
-    assertFalse(agent.capDropAll);
-    assertFalse(agent.noNewPrivileges);
-    assertTrue(agent.init, "--init, as the desk");
-    assertTrue(agent.restartUnlessStopped);
-    assertTrue(agent.lifecycle().restartsUnlessStopped(), "restart: unless-stopped");
-    assertEquals("agent-", agent.workKeyPrefix);
-    assertTrue(agent.agentVolumes());
-    assertEquals(LEASES, agent.runNetwork(LEASES));
-    assertEquals(List.of(LEASES), agent.networks(null, LEASES));
-
-    ContainerSpec c = agent.containerSpec(NAME, spec(AGENT_IMAGE, env(), "1234"), MOUNTS, LEASES);
-    assertContainer(c, AGENT_IMAGE, "1234", true);
-
-    SlotPolicy desk = SlotPolicy.DESK;
-    assertEquals(desk.credentialHome, agent.credentialHome);
-    assertEquals(desk.workVolume, agent.workVolume);
-    assertEquals(desk.caches, agent.caches);
-    assertEquals(desk.buildNetwork, agent.buildNetwork);
-    assertEquals(desk.injectsBuildkitHost, agent.injectsBuildkitHost);
-    assertEquals(desk.capDropAll, agent.capDropAll);
-    assertEquals(desk.noNewPrivileges, agent.noNewPrivileges);
-    assertEquals(desk.init, agent.init);
-    assertEquals(desk.restartUnlessStopped, agent.restartUnlessStopped);
-    assertEquals(
-        desk.containerSpec(NAME, spec(AGENT_IMAGE, env(), "1234"), MOUNTS, LEASES), c,
-        "the same container spec as a desk's, cell for cell");
-  }
-
   /**
    * What WORKSPACE and DESK share: the spec's image, user, env and limits; the credential volume
    * at {@code /claude-home} and {@code CLAUDE_CONFIG_DIR} beside it; the work volume at {@code
@@ -304,7 +265,7 @@ class SlotPolicyTest {
 
   @Test
   void aWorkspaceOrDeskLeaseAlwaysMountsTheCredentialVolumeAtClaudeHome() {
-    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       for (String credential : List.of("qits-system-runner-dot-claude-1a2b3c4d", "qits_shared_dot_claude")) {
         ContainerSpec c =
             SlotPolicy.of(type)
@@ -354,19 +315,6 @@ class SlotPolicyTest {
             .orElseThrow()
             .contains("is not a DESK image"));
     assertTrue(
-        SlotPolicy.AGENT
-            .refusal(entry(SlotType.AGENT, spec(DESK_IMAGE, Map.of(), "1000"), "agent-1"), IMAGES)
-            .orElseThrow()
-            .contains("is not a AGENT image"));
-    assertTrue(
-        SlotPolicy.AGENT
-            .refusal(
-                entry(SlotType.AGENT, spec(AGENT_IMAGE, Map.of(), "1000"), "agent-1"),
-                new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null, null))
-            .orElseThrow()
-            .contains("no AGENT image is pinned"),
-        "a host from before qits-2519 names no agent prefix");
-    assertTrue(
         SlotPolicy.WORKSPACE
             .refusal(entry(SlotType.WORKSPACE, spec(WS_IMAGE, Map.of(), "1000"), "ws-1"), SlotImages.NONE)
             .orElseThrow()
@@ -394,18 +342,6 @@ class SlotPolicyTest {
           Optional.empty(),
           SlotPolicy.DESK.refusal(entry(SlotType.DESK, spec(DESK_IMAGE, Map.of(), user), "desk-1"), IMAGES),
           user);
-      assertEquals(
-          Optional.empty(),
-          SlotPolicy.AGENT.refusal(
-              entry(SlotType.AGENT, spec(AGENT_IMAGE, Map.of(), user), "agent-1"), IMAGES),
-          user);
-    }
-    for (String root : List.of("0", "root", "0:0")) {
-      assertTrue(
-          SlotPolicy.AGENT
-              .refusal(entry(SlotType.AGENT, spec(AGENT_IMAGE, Map.of(), root), "agent-1"), IMAGES)
-              .isPresent(),
-          root);
     }
   }
 
@@ -430,26 +366,6 @@ class SlotPolicyTest {
                 SlotType.DESK,
                 spec(DESK_IMAGE, Map.of(), "1000"),
                 "desk-5ca0e7e9-7dd8-4128-bbdd-58aa40d9b397"),
-            IMAGES));
-    for (String wrong : java.util.Arrays.asList(null, "desk-1", "ws-1", "agent-../x")) {
-      assertTrue(
-          SlotPolicy.AGENT
-              .refusal(entry(SlotType.AGENT, spec(AGENT_IMAGE, Map.of(), "1000"), wrong), IMAGES)
-              .isPresent(),
-          String.valueOf(wrong));
-    }
-    assertTrue(
-        SlotPolicy.DESK
-            .refusal(entry(SlotType.DESK, spec(DESK_IMAGE, Map.of(), "1000"), "agent-1"), IMAGES)
-            .isPresent(),
-        "an agent's work key is never a desk's");
-    assertEquals(
-        Optional.empty(),
-        SlotPolicy.AGENT.refusal(
-            entry(
-                SlotType.AGENT,
-                spec(AGENT_IMAGE, Map.of(), "1000"),
-                "agent-5ca0e7e9-7dd8-4128-bbdd-58aa40d9b397"),
             IMAGES));
   }
 
@@ -548,7 +464,7 @@ class SlotPolicyTest {
   @Test
   void releaseGetsTheNodesArtifactsInTheEnvironmentTheAgentTypesReadTheFile() {
     assertEquals(SlotPolicy.NodeArtifacts.LEASE_NETWORK, SlotPolicy.RELEASE.nodeArtifacts);
-    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK)) {
       assertEquals(SlotPolicy.NodeArtifacts.SPEC, agent.nodeArtifacts, agent.toString());
       assertTrue(agent.nodeGit, agent + " mounts the file instead");
     }
@@ -672,7 +588,7 @@ class SlotPolicyTest {
    */
   @Test
   void theAgentTypesNeverGetTheGitBaseInTheirEnvironment() {
-    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK, SlotPolicy.AGENT)) {
+    for (SlotPolicy agent : List.of(SlotPolicy.WORKSPACE, SlotPolicy.DESK)) {
       ContainerSpec c =
           agent.containerSpec(
               NAME,
@@ -915,8 +831,7 @@ class SlotPolicyTest {
         SlotPolicy.RELEASE
             .refusal(
                 entry(SlotType.RELEASE, spec(RELEASE_IMAGE, stepEnv(), "1001"), RELEASE_KEY),
-                new SlotImages(
-                    REGISTRY + "workspace", REGISTRY + "project-agent", REGISTRY + "agent", null))
+                new SlotImages(REGISTRY + "workspace", REGISTRY + "project-agent", null))
             .orElseThrow()
             .contains("no RELEASE image is pinned"),
         "a host from before qits-3372 names no release prefix");
@@ -1304,7 +1219,6 @@ class SlotPolicyTest {
     return switch (type) {
       case WORKSPACE -> WS_IMAGE;
       case DESK -> DESK_IMAGE;
-      case AGENT -> AGENT_IMAGE;
       case RELEASE, IMAGE_BUILD -> RELEASE_IMAGE;
     };
   }
@@ -1313,7 +1227,6 @@ class SlotPolicyTest {
     return switch (type) {
       case WORKSPACE -> "ws-42";
       case DESK -> "desk-7";
-      case AGENT -> "agent-9";
       case RELEASE, IMAGE_BUILD -> RELEASE_KEY;
     };
   }

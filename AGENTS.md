@@ -44,11 +44,12 @@ asserts every cell. A `LeaseSpec` can say an image, an environment, a user and l
 mount, a network, a capability, `--init` or a restart. A change to what a slot type may do is a
 change to that table, reviewed as one, with the test cell beside it.
 
-- **An image build never mounts the credential volume or the agent caches**, and WORKSPACE, DESK
-  and AGENT never get `BUILDKIT_HOST`; `SlotPolicyTest` holds both. An image build's build
+- **An image build never mounts the credential volume or the agent caches**, and WORKSPACE and
+  DESK never get `BUILDKIT_HOST`; `SlotPolicyTest` holds both. An image build's build
   network is a `docker network connect` of the runner's own (`BuildPlane.connect`); a failed
-  connect removes the container again. The CI slot type is removed (qits-4010): the codec drops
-  an `estate` lease of it, and the `Ack`'s `slotImages.ci` is ignored.
+  connect removes the container again. The CI (qits-4010) and AGENT (qits-4213) slot types are
+  removed: the codec drops an `estate` lease of either, and the `Ack`'s `slotImages.ci` and
+  `slotImages.agent` are ignored.
 - **No lease process starts before its networks are joined** (qits-2270): `docker create`, then
   each `docker network connect` (`qits-private`, then the build network), then `docker start`
   (`LeaseLauncher.launch`). Never the driver's `run`, which starts the container before it joins
@@ -172,7 +173,7 @@ change to that table, reviewed as one, with the test cell beside it.
   the `Ack` turns a mirror part on that is not routed yet (qits-3986, `NodeMirrorPlane.releaseWaits`):
   it is refused for now, naming the mirror; an own-builder lease's commands get the builder's
   registry tables of the moment. The git state volume's root is made `0755` before git is routed. `SlotPolicyGoldenTest` holds the create argv
-  of WORKSPACE, DESK and AGENT byte for byte, and RELEASE's in a file of its own.
+  of WORKSPACE and DESK byte for byte, and RELEASE's in a file of its own.
 - **A release container borrows the node git mirror's objects, read-only** (qits-3545,
   `NodeGitObjectsView`, `SlotPolicy.nodeGitObjects`): a RELEASE entry's `repository` gets
   `<projectId>/<name>.git/objects` of the mirror's state volume by `volume-subpath` at

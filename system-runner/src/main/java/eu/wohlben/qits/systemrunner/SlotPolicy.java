@@ -27,28 +27,28 @@ import java.util.Set;
  * tenant's volume. {@code SlotPolicyTest} asserts every cell.
  *
  * <pre>
- *                     WORKSPACE                DESK                  AGENT                 RELEASE
- *   image prefix      Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.agent  Ack.slotImages.release, a directory
- *   user              spec, never 0            spec, never 0         spec, never 0         spec, never 0
- *   /claude-home      credential volume, rw    credential volume, rw credential volume, rw never
- *   /workspace        work volume              work volume           work volume           work volume
- *   work volume       ws-<rowId>               desk-<deskId>         agent-<agentId>       rel-<request>
- *   caches            m2, pnpm                 m2, pnpm              m2, pnpm              none
- *   /run/qits-node    node-git volume          node-git volume       node-git volume       never
- *   artifacts (§)     artifacts.env there      artifacts.env there   artifacts.env there   the node's in the spec env
- *   node git (¶)      gitconfig there          gitconfig there       gitconfig there       QITS_NODE_GIT_URL
- *   mirror objects (‡) never                   never                 never                 the entry's repository's, ro
- *   networks          the lease network        the lease network     the lease network     the lease network
- *                     + qits-private (*)       + qits-private (*)    + qits-private (*)    + qits-private (*)
- *   BUILDKIT_HOST     never                    never                 never                 never
- *   command           the image's              the image's           the image's           STEP_WRAPPER: QITS_RELEASE_STEP once,
- *                                                                                          or HOLD_WRAPPER without it (qits-3601)
- *   cap-drop / nnp    no / no                  no / no               no / no               yes / yes
- *   --init            yes                      yes                   yes                   yes
- *   restart           no                       unless-stopped        unless-stopped        no
+ *                     WORKSPACE                DESK                  RELEASE
+ *   image prefix      Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.release, a directory
+ *   user              spec, never 0            spec, never 0         spec, never 0
+ *   /claude-home      credential volume, rw    credential volume, rw never
+ *   /workspace        work volume              work volume           work volume
+ *   work volume       ws-<rowId>               desk-<deskId>         rel-<request>
+ *   caches            m2, pnpm                 m2, pnpm              none
+ *   /run/qits-node    node-git volume          node-git volume       never
+ *   artifacts (§)     artifacts.env there      artifacts.env there   the node's in the spec env
+ *   node git (¶)      gitconfig there          gitconfig there       QITS_NODE_GIT_URL
+ *   mirror objects (‡) never                   never                 the entry's repository's, ro
+ *   networks          the lease network        the lease network     the lease network
+ *                     + qits-private (*)       + qits-private (*)    + qits-private (*)
+ *   BUILDKIT_HOST     never                    never                 never
+ *   command           the image's              the image's           STEP_WRAPPER: QITS_RELEASE_STEP once,
+ *                                                                    or HOLD_WRAPPER without it (qits-3601)
+ *   cap-drop / nnp    no / no                  no / no               yes / yes
+ *   --init            yes                      yes                   yes
+ *   restart           no                       unless-stopped        no
  *   on ENDED          container removed, work volume kept
  *
- *   resolvers         the node's (+)           the node's (+)        the node's (+)
+ *   resolvers         the node's (+)           the node's (+)
  *
  *   PREPARER (qits-3601): a RELEASE lease with role PREPARER. RELEASE in every cell but these: the
  *   target's release work volume whole at /work instead of a request's at /workspace, restart
@@ -178,25 +178,6 @@ enum SlotPolicy {
       true,
       true,
       "desk-",
-      false,
-      NodeArtifacts.SPEC),
-  /**
-   * A long-running agent (qits-2519): DESK's policy in every cell, its work volume {@code
-   * agent-<agentId>} alone different.
-   */
-  AGENT(
-      SlotType.AGENT,
-      true,
-      true,
-      List.of(Cache.M2, Cache.PNPM),
-      false,
-      false,
-      false,
-      false,
-      true,
-      true,
-      true,
-      "agent-",
       false,
       NodeArtifacts.SPEC),
   /**
@@ -379,8 +360,8 @@ enum SlotPolicy {
 
   /**
    * The volumes a lease of a type that has them mounts, as the runner named them: the work volume,
-   * and the credential volume and the agent caches for WORKSPACE, DESK and AGENT. {@code nodeGit}
-   * (qits-3003) is the node's git routing volume, which WORKSPACE, DESK and AGENT mount at {@value
+   * and the credential volume and the agent caches for WORKSPACE and DESK. {@code nodeGit}
+   * (qits-3003) is the node's git routing volume, which WORKSPACE and DESK mount at {@value
    * #NODE_GIT_TARGET}; null mounts nothing there. {@code workKey}
    * (qits-3601) is a RELEASE lease's request, {@code rel-<request>}: its work volume is mounted at
    * {@code /work/<workKey>} too ({@link #workAlias}); null for every other lease.
@@ -424,7 +405,7 @@ enum SlotPolicy {
    */
   enum NodeArtifacts {
     /**
-     * The spec's environment as it is. WORKSPACE, DESK and AGENT read {@code
+     * The spec's environment as it is. WORKSPACE and DESK read {@code
      * /run/qits-node/artifacts.env} themselves.
      */
     SPEC,
@@ -544,7 +525,6 @@ enum SlotPolicy {
     return switch (type) {
       case WORKSPACE -> WORKSPACE;
       case DESK -> DESK;
-      case AGENT -> AGENT;
       case RELEASE -> RELEASE;
       case IMAGE_BUILD -> IMAGE_BUILD;
     };
@@ -734,7 +714,7 @@ enum SlotPolicy {
    * only the runner may set it, and a spec's own is dropped. {@link
    * NodeMirrorPlane#NODE_GIT_URL} is added, not replaced, when the values carry it (RELEASE while
    * the git routing is written, qits-3377), and a spec's own is dropped.
-   * WORKSPACE, DESK and AGENT ignore the node's values: they read {@code /run/qits-node/*}
+   * WORKSPACE and DESK ignore the node's values: they read {@code /run/qits-node/*}
    * themselves, so their environment stays the spec's. Never part of the spec-hash or mounts label, like {@link
    * PlatformDns}'s additions: a running lease keeps the URLs it was created with.
    *

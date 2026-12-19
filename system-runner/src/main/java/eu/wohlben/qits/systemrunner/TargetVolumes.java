@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
  *       {@code qits.system.runner.work-key=<workKey>}, made for its lease or, held with no lease,
  *       from {@code estate.workVolumes} (qits-3372), kept when its lease ends — it is the work —
  *       and removed only on an {@code estate.purges} entry or with the runner at decommission;
- *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE, DESK or AGENT lease,
+ *   <li>the <b>git routing volume</b> ({@code /run/qits-node} of a WORKSPACE or DESK lease,
  *       qits-3003): {@code qits-system-runner-node-git-<id8>}, always the runner's own, holding the
  *       {@code gitconfig} {@link NodeMirrorPlane} keeps.
  * </ul>
@@ -126,8 +126,8 @@ final class TargetVolumes {
 
   /**
    * The node's git routing volume (qits-3003): {@code qits-system-runner-node-git-<id8>}, always
-   * the runner's own, made labelled with the other node volumes and mounted into every WORKSPACE,
-   * DESK and AGENT lease at {@code /run/qits-node} ({@link NodeMirrorPlane}). Not in {@link
+   * the runner's own, made labelled with the other node volumes and mounted into every WORKSPACE
+   * and DESK lease at {@code /run/qits-node} ({@link NodeMirrorPlane}). Not in {@link
    * #mountsHash}: a lease running when the runner that brings it
    * starts would otherwise be stopped and started again only to gain it; it gains it at its next
    * recreate.

@@ -50,7 +50,7 @@ import org.jboss.logging.Logger;
  *       estate again;
  *   <li><b>RUNNING</b>, no container, the images here → every external node volume asked after, the adopted container stopped and removed and the
  *       adopted volume asked after — or the work volume and the runner's own node volumes made
- *       labelled — then, for a WORKSPACE, DESK or AGENT lease, Claude Code's first-run keys made
+ *       labelled — then, for a WORKSPACE or DESK lease, Claude Code's first-run keys made
  *       sure of on the credential volume ({@link ClaudeFirstRun}), then {@code create}, each network join and
  *       {@code start} ({@link #launch});
  *   <li><b>RUNNING</b>, a container whose {@code spec-hash}, {@code mounts} and {@code generation}
@@ -151,7 +151,7 @@ final class LeaseLauncher {
   private final NodeGitObjectsView nodeGit;
 
   /**
-   * @param leaseNetwork the network WORKSPACE, DESK and AGENT leases run on (qits-2269)
+   * @param leaseNetwork the network WORKSPACE and DESK leases run on (qits-2269)
    * @param firstRun the login probe's: the same volume, container name and deadline, one run at a
    *     time with the probe's own
    * @param probeImage the latest {@code Ack.probeImage}, null when the host named none

@@ -121,7 +121,6 @@ class EstateReconcileTest {
           new SlotImages(
               REGISTRY + "workspace",
               REGISTRY + "project-agent",
-              null,
               REGISTRY + "build-images"),
           WS_IMAGE,
           null);

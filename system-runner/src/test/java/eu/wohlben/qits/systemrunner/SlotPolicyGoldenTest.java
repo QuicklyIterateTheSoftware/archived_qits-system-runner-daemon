@@ -18,7 +18,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * The {@code docker create} argv of every WORKSPACE, DESK and AGENT lease shape, compared byte
+ * The {@code docker create} argv of every WORKSPACE and DESK lease shape, compared byte
  * for byte with the recording in {@value #GOLDEN}. Recorded before qits-3377 gave RELEASE leases
  * the node mirror's addresses, so it proves that change left the other types as they were.
  *
@@ -140,8 +140,7 @@ class SlotPolicyGoldenTest {
     mirrors.put("mirror-off", Map.of());
     mirrors.put("mirror-on", node);
     StringBuilder out = new StringBuilder();
-    for (SlotType type :
-        List.of(SlotType.WORKSPACE, SlotType.DESK, SlotType.AGENT)) {
+    for (SlotType type : List.of(SlotType.WORKSPACE, SlotType.DESK)) {
       SlotPolicy policy = SlotPolicy.of(type);
       for (Map.Entry<String, Map<String, String>> env : envs.entrySet()) {
         for (Map.Entry<String, Map<String, String>> mirror : mirrors.entrySet()) {

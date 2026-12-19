@@ -122,7 +122,7 @@ import org.jboss.logging.Logger;
  * choice ({@link NodeResolvers}, asked from the periodic look off the converge lock and kept a
  * minute) is not the container's first one — a lease created before qits-dns was its first
  * resolver (qits-3261: one created with a private edge's VIP), or while the node tunnel did not
- * answer. A WORKSPACE, DESK or AGENT lease not on the lease network ({@link LeaseNetwork},
+ * answer. A WORKSPACE or DESK lease not on the lease network ({@link LeaseNetwork},
  * qits-2269) — one created on {@code bridge} before it — is stale whatever its
  * resolvers, so the owner's refresh moves it over. One WARN per lease that turns stale, none per
  * look; the runner never recreates a lease for it. The owner does, by raising the entry's {@code
@@ -260,7 +260,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** Guards every write of {@link #buildPlane}: an {@code Ack}'s and a mirror convergence's. */
   private final Object planLock = new Object();
 
-  /** The network WORKSPACE, DESK and AGENT leases run on (qits-2269). */
+  /** The network WORKSPACE and DESK leases run on (qits-2269). */
   private final LeaseNetwork leaseNetwork;
 
   /** The node mirror and the git routing file (qits-3003), converged on {@link #mirrorWork}. */
@@ -304,7 +304,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   private final Set<String> staleWarned = ConcurrentHashMap.newKeySet();
 
-  /** The same for a WORKSPACE, DESK or AGENT lease off the lease network, in its own words. */
+  /** The same for a WORKSPACE or DESK lease off the lease network, in its own words. */
   private final Set<String> offNetworkWarned = ConcurrentHashMap.newKeySet();
 
   /** The last convergence's STARTING words per lease for {@code inventory}: the pull it awaits. */
@@ -1357,7 +1357,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     return List.copyOf(items);
   }
 
-  /** The network WORKSPACE, DESK and AGENT leases run on. */
+  /** The network WORKSPACE and DESK leases run on. */
   LeaseNetwork leaseNetwork() {
     return leaseNetwork;
   }
@@ -2203,7 +2203,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    *
    * <p>A lease with a container carries its resolvers, and whether they are stale against the
    * node's last resolver choice — warned of once when one turns stale (qits-2091) — or, for a
-   * WORKSPACE, DESK or AGENT lease, because it is not on the lease network (qits-2269).
+   * WORKSPACE or DESK lease, because it is not on the lease network (qits-2269).
    */
   Optional<Inventory> inventory(List<LeaseContainers.Seen> now) {
     Map<String, LeaseReport> leases = new HashMap<>();

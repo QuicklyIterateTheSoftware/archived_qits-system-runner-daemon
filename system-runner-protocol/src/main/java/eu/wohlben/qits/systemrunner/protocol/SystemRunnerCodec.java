@@ -505,14 +505,15 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
   }
 
   /**
-   * The estate's leases. A lease of the removed {@code CI} slot type (qits-4010), which a host
-   * before it may still send, is dropped, as if the estate did not name it: the runner runs none.
-   * Every other unknown type still refuses the frame.
+   * The estate's leases. A lease of a removed slot type — {@code CI} (qits-4010) or {@code AGENT}
+   * (qits-4213) — which a host before it may still send, is dropped, as if the estate did not name
+   * it: the runner runs none. Every other unknown type still refuses the frame.
    */
   private static List<LeaseEntry> entries(Map<String, Object> map) {
     List<LeaseEntry> entries = new ArrayList<>();
     for (Map<String, Object> lease : objects(map, Field.LEASES)) {
-      if (REMOVED_CI.equals(WireMaps.str(lease, Field.SLOT_TYPE))) {
+      String slotType = WireMaps.str(lease, Field.SLOT_TYPE);
+      if (REMOVED_CI.equals(slotType) || REMOVED_AGENT.equals(slotType)) {
         continue;
       }
       entries.add(entry(lease));
@@ -522,6 +523,9 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
 
   /** The removed CI slot type's wire spelling (qits-4010). */
   private static final String REMOVED_CI = "CI";
+
+  /** The removed AGENT slot type's wire spelling (qits-4213). */
+  private static final String REMOVED_AGENT = "AGENT";
 
   private static List<LeaseReport> reports(Map<String, Object> map) {
     List<LeaseReport> reports = new ArrayList<>();

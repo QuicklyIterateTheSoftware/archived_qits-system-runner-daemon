@@ -37,7 +37,6 @@ class ImageBuildFromGitTest {
       new SlotImages(
           REGISTRY + "workspace",
           REGISTRY + "project-agent",
-          REGISTRY + "agent",
           REGISTRY + "build-images");
   private static final String IMAGE = REGISTRY + "build-images/ci-slot:2026.1215.1";
   private static final String SHA = "0123456789abcdef0123456789abcdef01234567";

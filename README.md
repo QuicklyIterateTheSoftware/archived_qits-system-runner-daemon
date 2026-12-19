@@ -190,26 +190,26 @@ Reading them:
 A spec carries an image, an environment, a user and limits — nothing else. Everything below is
 fixed in the runner (`SlotPolicy`, every cell asserted by `SlotPolicyTest`):
 
-| | WORKSPACE | DESK | AGENT | RELEASE |
-|---|---|---|---|---|
-| image must start with | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.agent` | `Ack.slotImages.release`, as a directory: `…/qits/build-images` admits `…/qits/build-images/<name>:<tag>` |
-| user | spec, never 0 | spec, never 0 | spec, never 0 | spec, never 0 |
-| `/claude-home` | credential volume, rw | credential volume, rw | credential volume, rw | never |
-| `/workspace` | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`agent-<agentId>`) | work volume (`rel-<request>`) |
-| caches | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | as WORKSPACE | none |
-| `/run/qits-node` | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | as WORKSPACE | never |
-| networks | the lease network, + `qits-private` on the platform host | as WORKSPACE | as WORKSPACE | as WORKSPACE |
-| resolvers | the node's; qits-dns's VIP first on the platform host (no list there: the lease fails), else `100.96.0.1` first where the node tunnel answers | as WORKSPACE | as WORKSPACE | as WORKSPACE |
-| artifacts addresses | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
-| `QITS_NODE_GOPROXY` | the spec's | as WORKSPACE | as WORKSPACE | the runner's, with the node's `GOPROXY`; a spec's own dropped |
-| `QITS_NODE_GIT_URL` | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
-| `/qits-node-git` (qits-3545) | never | never | never | the entry's repository's objects, read-only, while the mirror holds it; the preparer the whole git mirror (see "The mirror's objects, borrowed") |
-| `BUILDKIT_HOST` | never | never | never | never |
-| command | the image's | the image's | the image's | the step script, once (see "Release steps") |
-| cap-drop ALL, no-new-privileges | no, no | no, no | no, no | yes, yes |
-| `--init` | no | yes | yes | yes |
-| restart | no | unless-stopped | unless-stopped | no |
-| on ENDED | container removed, work volume kept | as WORKSPACE | as WORKSPACE | as WORKSPACE |
+| | WORKSPACE | DESK | RELEASE |
+|---|---|---|---|
+| image must start with | `Ack.slotImages.workspace` | `Ack.slotImages.desk` | `Ack.slotImages.release`, as a directory: `…/qits/build-images` admits `…/qits/build-images/<name>:<tag>` |
+| user | spec, never 0 | spec, never 0 | spec, never 0 |
+| `/claude-home` | credential volume, rw | credential volume, rw | never |
+| `/workspace` | work volume (`ws-<rowId>`) | work volume (`desk-<deskId>`) | work volume (`rel-<request>`) |
+| caches | `m2` → `/caches/m2`, `pnpm` → `/caches/pnpm` | as WORKSPACE | none |
+| `/run/qits-node` | the git routing volume (`node-git`), the lease's user can read it and not write it | as WORKSPACE | never |
+| networks | the lease network, + `qits-private` on the platform host | as WORKSPACE | as WORKSPACE |
+| resolvers | the node's; qits-dns's VIP first on the platform host (no list there: the lease fails), else `100.96.0.1` first where the node tunnel answers | as WORKSPACE | as WORKSPACE |
+| artifacts addresses | the spec's; the lease reads `/run/qits-node/artifacts.env` itself | as WORKSPACE | the node mirror's in place of the spec's, reached from the lease network (qits-3377) |
+| `QITS_NODE_GOPROXY` | the spec's | as WORKSPACE | the runner's, with the node's `GOPROXY`; a spec's own dropped |
+| `QITS_NODE_GIT_URL` | the spec's; the lease reads `/run/qits-node/gitconfig` itself | as WORKSPACE | `http://<gateway>:47380/git/` while the git routing is written, else none; a spec's own dropped (qits-3377) |
+| `/qits-node-git` (qits-3545) | never | never | the entry's repository's objects, read-only, while the mirror holds it; the preparer the whole git mirror (see "The mirror's objects, borrowed") |
+| `BUILDKIT_HOST` | never | never | never |
+| command | the image's | the image's | the step script, once (see "Release steps") |
+| cap-drop ALL, no-new-privileges | no, no | no, no | yes, yes |
+| `--init` | no | yes | yes |
+| restart | no | unless-stopped | no |
+| on ENDED | container removed, work volume kept | as WORKSPACE | as WORKSPACE |
 
 RELEASE (qits-3377, `SlotPolicy.NodeArtifacts`) gets the node mirror's artifacts addresses in its
 environment, so it needs no token to read dependencies. It gets no shared cache: a branch build
@@ -229,9 +229,9 @@ other over it. On docker's default `bridge` a lease's `--dns` servers go straigh
 the LAN upstream's public answer wins and the request misses the service. On a user-defined network the lease
 gets `nameserver 127.0.0.11`, docker's embedded DNS, which asks the `--dns` servers in order — from
 the `docker create` on, since the lease network is its `--network`. The runner looks the network up
-before every WORKSPACE, DESK or AGENT `docker create` and makes it only when docker says it
+before every WORKSPACE or DESK `docker create` and makes it only when docker says it
 is absent; one docker cannot say about, or cannot make, fails the lease with docker's words — never a
-fallback to `bridge`. A running WORKSPACE, DESK or AGENT lease not on it (one from before) is reported
+fallback to `bridge`. A running WORKSPACE or DESK lease not on it (one from before) is reported
 `resolversStale` whatever its resolvers, with one WARN, until its owner refreshes it through the
 generation.
 
@@ -370,11 +370,10 @@ and only then runs `docker start` — for every type. Every lease is created on 
 lease network already, so it has docker's embedded DNS (`127.0.0.11`) from its start; a container on
 `bridge` alone has its `--dns` servers in `/etc/resolv.conf` as they are, and musl asks them all at
 once, so a private app could resolve to a public address. The builder needs no such step: it runs
-on the build network only. WORKSPACE, DESK and AGENT get `CLAUDE_CONFIG_DIR=/claude-home/.claude`
+on the build network only. WORKSPACE and DESK get `CLAUDE_CONFIG_DIR=/claude-home/.claude`
 from the policy; a spec env key the policy owns — `BUILDKIT_HOST`, `HOME`, `CLAUDE_CONFIG_DIR` — is
 `FAILED` with a detail naming it. A WORKSPACE lease's work key is `ws-<rowId>`, a DESK lease's
-`desk-<deskId>`, an AGENT lease's `agent-<agentId>`. AGENT (qits-2519, qits-agents' long-running
-agent) is DESK's policy in every cell but its work key.
+`desk-<deskId>`.
 
 ### Release steps
 
@@ -549,7 +548,7 @@ takes over. Only names matching the retired runners' own patterns are accepted
 - WORKSPACE: `^qits-workspaces-runner-ws-[0-9]+-[0-9a-f]{8}$` (the workspace row id, a plain
   decimal `long`, never a uuid)
 - DESK: `^qits-projects-desk-runner-desk-[0-9a-f-]{36}-[0-9a-f]{8}$`
-- AGENT, RELEASE and IMAGE_BUILD: none — no retired runner ever held them, so any `adopt` on them is refused
+- RELEASE and IMAGE_BUILD: none — no retired runner ever held them, so any `adopt` on them is refused
 
 Before the lease starts, the runner stops and removes that container (if present) and mounts that
 volume as `/workspace`. It never creates such a volume, removes one only on a `purges` entry, and
@@ -620,7 +619,7 @@ Claude reads PRESENT only when it is logged in **and** its first-run keys (onboa
 `.claude/settings.json`; the probe and a successful sign-in merge in the ones that are absent and
 never overwrite one that is set (`ClaudeFirstRun`). The keys are not login state (qits-2088): the
 probe merges them into a signed-out volume too (it still reads ABSENT), and the runner makes sure of
-them before every WORKSPACE, DESK or AGENT lease container is created — in the probe image when it is on
+them before every WORKSPACE or DESK lease container is created — in the probe image when it is on
 the node, else the lease's own — so no agent lease starts on an unseeded volume. A merge that fails
 there is logged and never fails the lease.
 
@@ -715,13 +714,13 @@ the running leases by their label.
 | the removed CI caches | `qits-system-runner-ci-git-<id8>`, `-ci-daemon-`, `-ci-m2-`, `-ci-pnpm-` and `-ci-gomod-`, from runners before qits-4010: no lease mounts them, and the runner removes each once no container uses it, never forced (qits-3463, qits-4010) | `qits.system.runner=<id>` |
 | the builder | container `qits-system-runner-buildkitd-<id8>` (`--privileged`, `--restart unless-stopped`, `--memory` the node's release memory, else `_BUILDER_CONCURRENT_BUILDS` × 8 GiB), on the build network | `qits.system.runner.buildkitd=<stamp>` — **not** the owner label, which the reconcile removes by |
 | the build network | bridge `qits-system-runner-build-<id8>` | `qits.system.runner=<id>` |
-| the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE, DESK and AGENT lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
+| the lease network | bridge `qits-system-runner-leases-<id8>` (`enable_icc=false`), every WORKSPACE and DESK lease's at `docker create`; a teardown item, after every container | `qits.system.runner=<id>` |
 | the builder's state | volume `qits-system-runner-buildkitd-state-<id8>` | `qits.system.runner.buildkitd=state` |
 | the node mirror | container `qits-system-runner-mirror-<id8>` (`--network host`, listening on the lease network's gateway at port 47380 and, while images is on, on the build network's gateway at port 47381, `--restart unless-stopped`, `--memory` 512 MiB), while the `Ack`'s `nodeMirror.git`, `nodeMirror.artifacts` or `nodeMirror.images` is true | `qits.system.runner.mirror=<stamp>` — **not** the owner label, as the builder |
 | the node mirror's state | volume `qits-system-runner-mirror-state-<id8>` at `/var/lib/qits-mirror-node` while git is on, kept when the option goes off; removed by a git reset (qits-3021) | `qits.system.runner.mirror=state` |
 | the node mirror's artifacts cache | volume `qits-system-runner-mirror-artifacts-<id8>` at `/var/lib/qits-mirror-node-artifacts` while artifacts is on, kept when the option goes off; removed by an artifacts reset (qits-3004) | `qits.system.runner.mirror=artifacts` |
 | the node mirror's image cache | volume `qits-system-runner-mirror-images-<id8>` at `/var/lib/qits-mirror-node-images` while images is on, kept when the option goes off; removed by an images reset (qits-3005) | `qits.system.runner.mirror=images` |
-| the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig` and `artifacts.env` (qits-3004); every WORKSPACE, DESK and AGENT lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
+| the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig` and `artifacts.env` (qits-3004); every WORKSPACE and DESK lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
 | the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
 | the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`) | none — a teardown item |
 
@@ -862,7 +861,7 @@ new install line: qits-system re-sends its `Ack`, and the runner converges at on
   runs no mirror (one WARN per `Ack` that says so) and routes nothing.
 
 **The routing file.** The runner keeps `gitconfig` in the git routing volume, which every
-WORKSPACE, DESK and AGENT lease mounts at `/run/qits-node` and the workspace image's
+WORKSPACE and DESK lease mounts at `/run/qits-node` and the workspace image's
 `/etc/qits-gitconfig` includes (`[include] path = /run/qits-node/gitconfig`). While git is on,
 the mirror container's own health check says `healthy` (the image's `HEALTHCHECK` probes the
 mirror's `/ready`, every part that is on) **and** a probe from the lease network reached its git
@@ -964,7 +963,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 | `QITS_SYSTEM_RUNNER_ID` | The target id the targets page minted. | required |
 | `QITS_SYSTEM_RUNNER_REGISTRATION_TOKEN` | One-time registration token, needed until registered. | required until registered |
 | `QITS_SYSTEM_RUNNER_SLOTS` | How many leases this machine runs, reported to the server. **The server decides the target's actual total from its memory and an operator's setting, and sends it back in every `Ack`; this is only the reported figure.** | `1` |
-| `QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME` | An existing docker volume every WORKSPACE, DESK and AGENT lease (and the login probe) mounts at `/claude-home`; `-` for the runner's own. Recorded in `node-volumes.json`. | unset: the recorded one, else `qits-system-runner-dot-claude-<id8>` |
+| `QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME` | An existing docker volume every WORKSPACE and DESK lease (and the login probe) mounts at `/claude-home`; `-` for the runner's own. Recorded in `node-volumes.json`. | unset: the recorded one, else `qits-system-runner-dot-claude-<id8>` |
 | `QITS_SYSTEM_RUNNER_M2_VOLUME` | Likewise for `/caches/m2`. | unset: the recorded one, else the runner's own |
 | `QITS_SYSTEM_RUNNER_PNPM_VOLUME` | Likewise for `/caches/pnpm`. | unset: the recorded one, else the runner's own |
 | `QITS_SYSTEM_RUNNER_STATE_DIR` | Where `client.json` and `node-volumes.json` live — the state volume's mount point. | `/var/lib/qits-system-runner` |
@@ -1024,12 +1023,12 @@ frames are this repository's (`SystemRunnerCodec`).
            detail, text, offset, more, execs:[{execId, state, exitCode, oomKilled, detail}]}
     upgrade{…} … retire{…} … quarantined{…} … reinstated{…}
 
-`slotType` is `WORKSPACE|DESK|AGENT|RELEASE|IMAGE_BUILD` (a `CI` lease from a host before
-qits-4010 is dropped), `desired` `RUNNING|ENDED`, `state`
+`slotType` is `WORKSPACE|DESK|RELEASE|IMAGE_BUILD` (a `CI` lease from a host before
+qits-4010 or an `AGENT` lease from a host before qits-4213 is dropped), `desired` `RUNNING|ENDED`, `state`
 `STARTING|RUNNING|EXITED|FAILED|ENDED`, a sign-in's `state`
 `STARTING|AWAITING_CODE|AWAITING_BROWSER|SUCCEEDED|FAILED|EXPIRED|CANCELLED`. `spec` is `{image, env{}, user, limits{memory, memorySwap,
 pidsLimit, cpus, oomScoreAdj}}`; `workVolume` is the lease's **work key** (`ws-<rowId>`,
-`desk-<deskId>`, `agent-<agentId>`, `rel-<request>`, null for a type without one), from which the runner derives the volume's name. `warmImages` is a
+`desk-<deskId>`, `rel-<request>`, null for a type without one), from which the runner derives the volume's name. `warmImages` is a
 list of full image references (`registry…/qits/workspace:<version>`, or `…@sha256:<digest>`) to keep
 pulled; absent or null is empty, which is what a server before it sends, so it is not a capability
 bump — both codecs ignore a field they do not know. The `?` fields of an `inventory` (qits-1818) are
