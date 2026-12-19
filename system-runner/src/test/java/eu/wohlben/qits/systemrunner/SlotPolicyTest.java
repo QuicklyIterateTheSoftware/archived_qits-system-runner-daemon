@@ -77,7 +77,7 @@ class SlotPolicyTest {
     platform.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
     String platformGoproxy =
         "https://registry.qits.example.eu/artifacts/go/go,"
-            + "https://mirror.qits.example.eu/mirror/go/golang,off";
+            + "https://registry.qits.example.eu/artifacts/go/golang,off";
     platform.put("GOPROXY", platformGoproxy);
     Map<String, String> node = NodeMirrorPlane.nodeArtifacts("172.30.0.1");
     assertEquals(NodeMirrorPlane.ARTIFACTS_VARIABLES, List.copyOf(node.keySet()));
@@ -586,7 +586,7 @@ class SlotPolicyTest {
         "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven",
         c.env().get("QITS_MAVEN_REPOSITORY_URL"));
     assertEquals(
-        "http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/", c.env().get("QITS_NPM_PROXY_URL"));
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/", c.env().get("QITS_NPM_PROXY_URL"));
     assertEquals("qits_tok_X", c.env().get("QITS_TOKEN"), "only the token the requester passed");
     assertReleaseHasNoBuildPlaneNoTokenAndNoSharedMount(c);
 
@@ -724,14 +724,14 @@ class SlotPolicyTest {
   private static Map<String, String> releasePlatformEnv() {
     Map<String, String> env = stepEnv();
     env.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
-    env.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
-    env.put("QITS_MAVEN_GOOGLE_URL", "https://mirror.qits.example.eu/mirror/maven/google");
+    env.put("QITS_MAVEN_CENTRAL_URL", "https://registry.qits.example.eu/artifacts/maven/central");
+    env.put("QITS_MAVEN_GOOGLE_URL", "https://registry.qits.example.eu/artifacts/maven/google");
     env.put("QITS_NPM_REGISTRY_URL", "https://registry.qits.example.eu/artifacts/npm/npm/");
-    env.put("QITS_NPM_PROXY_URL", "https://mirror.qits.example.eu/npm/npmjs/");
+    env.put("QITS_NPM_PROXY_URL", "https://registry.qits.example.eu/artifacts/npm/npmjs/");
     env.put(
         "GOPROXY",
         "https://registry.qits.example.eu/artifacts/go/go,"
-            + "https://mirror.qits.example.eu/mirror/go/golang,off");
+            + "https://registry.qits.example.eu/artifacts/go/golang,off");
     env.put("GONOSUMDB", "qits.example.eu");
     return env;
   }

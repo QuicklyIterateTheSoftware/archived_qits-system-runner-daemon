@@ -1600,7 +1600,7 @@ class EstateReconcileTest {
             }
           };
       start();
-      awaitTrue(() -> domain.buildPlane().toml().contains("172.31.0.1:47381/m/quay"));
+      awaitTrue(() -> domain.buildPlane().toml().contains("172.31.0.1:47381/r/quay"));
 
       host.send(new Estate(List.of(builderLease(L1, H1), pipeline(L2, H2, "1024m")), List.of()));
       awaitTrue(() -> !runsOf(lease(L1)).isEmpty() && !runsOf(lease(L2)).isEmpty());
@@ -1618,11 +1618,11 @@ class EstateReconcileTest {
       assertTrue(
           registries.contains(
               "[registry.\"quay.io\"]\n"
-                  + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+                  + "  mirrors = [\"172.31.0.1:47381/r/quay\", \"mirror.qits.example.eu/quay\"]\n"),
           registries);
       assertTrue(
           registries.contains(
-              "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+              "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/r\"]\n"),
           registries);
       assertTrue(registries.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"));
       assertFalse(registries.contains("[worker"), registries);
@@ -2574,7 +2574,7 @@ class EstateReconcileTest {
                 .buildPlane()
                 .toml()
                 .contains(
-                    "mirrors = [\"172.31.0.1:47381/m/hub\", \"mirror.qits.example.eu/hub\"]"));
+                    "mirrors = [\"172.31.0.1:47381/r/hub\", \"mirror.qits.example.eu/hub\"]"));
     assertTrue(domain.buildPlane().toml().contains("[registry.\"172.31.0.1:47381\"]\n  http = true"));
     assertTrue(
         docker.calls().stream().noneMatch(c -> c.contains(BUILDER)),

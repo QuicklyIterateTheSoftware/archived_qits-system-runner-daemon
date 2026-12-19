@@ -421,17 +421,17 @@ class BuildPlaneTest {
     assertTrue(
         toml.contains(
             "[registry.\"docker.io\"]\n"
-                + "  mirrors = [\"172.31.0.1:47381/m/hub\", \"mirror.qits.example.eu/hub\"]\n"),
+                + "  mirrors = [\"172.31.0.1:47381/r/hub\", \"mirror.qits.example.eu/hub\"]\n"),
         toml);
     assertTrue(
         toml.contains(
             "[registry.\"quay.io\"]\n"
-                + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+                + "  mirrors = [\"172.31.0.1:47381/r/quay\", \"mirror.qits.example.eu/quay\"]\n"),
         toml);
     assertTrue(
         toml.contains(
             "[registry.\"registry.access.redhat.com\"]\n"
-                + "  mirrors = [\"172.31.0.1:47381/m/redhat\","
+                + "  mirrors = [\"172.31.0.1:47381/r/redhat\","
                 + " \"mirror.qits.example.eu/redhat\"]\n"),
         toml);
     assertTrue(
@@ -440,7 +440,7 @@ class BuildPlaneTest {
         toml);
     assertTrue(
         toml.contains(
-            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/r\"]\n"),
         toml);
     assertTrue(toml.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"), toml);
     assertFalse(
@@ -488,7 +488,7 @@ class BuildPlaneTest {
         "asking twice never stacks a second entry");
     assertEquals(
         1,
-        cached.toml().split("172\\.31\\.0\\.1:47381/m/hub", -1).length - 1,
+        cached.toml().split("172\\.31\\.0\\.1:47381/r/hub", -1).length - 1,
         cached.toml());
   }
 
@@ -519,11 +519,11 @@ class BuildPlaneTest {
     assertTrue(
         registries.contains(
             "[registry.\"quay.io\"]\n"
-                + "  mirrors = [\"172.31.0.1:47381/m/quay\", \"mirror.qits.example.eu/quay\"]\n"),
+                + "  mirrors = [\"172.31.0.1:47381/r/quay\", \"mirror.qits.example.eu/quay\"]\n"),
         registries);
     assertTrue(
         registries.contains(
-            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/m\"]\n"),
+            "[registry.\"mirror.qits.example.eu\"]\n  mirrors = [\"172.31.0.1:47381/r\"]\n"),
         registries);
     assertTrue(registries.contains("[registry.\"172.31.0.1:47381\"]\n  http = true\n"), registries);
     assertTrue(registries.contains("[registry.\"registry.lan:5000\"]\n  http = true\n"), registries);
@@ -537,7 +537,7 @@ class BuildPlaneTest {
     BuildPlane cached = base.withRegistryMirrors(platformMirrors()).withNodeCache(CACHE);
 
     assertEquals(CACHE, cached.withSlots(6).nodeCache());
-    assertTrue(cached.withSlots(6).toml().contains("172.31.0.1:47381/m/hub"));
+    assertTrue(cached.withSlots(6).toml().contains("172.31.0.1:47381/r/hub"));
     assertNull(
         base.withRegistryMirrors(platformMirrors()).nodeCache(), "the environment's plane has none");
   }

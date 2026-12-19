@@ -1534,14 +1534,13 @@ final class NodeMirrorPlane {
    */
   static Map<String, String> nodeArtifacts(String gateway) {
     String registry = "http://" + gateway + ":" + PORT + "/artifacts/registry";
-    String mirror = "http://" + gateway + ":" + PORT + "/artifacts/mirror";
     Map<String, String> values = new LinkedHashMap<>();
     values.put("QITS_MAVEN_REPOSITORY_URL", registry + "/artifacts/maven/maven");
-    values.put("QITS_MAVEN_CENTRAL_URL", mirror + "/mirror/maven/central");
-    values.put("QITS_MAVEN_GOOGLE_URL", mirror + "/mirror/maven/google");
+    values.put("QITS_MAVEN_CENTRAL_URL", registry + "/artifacts/maven/central");
+    values.put("QITS_MAVEN_GOOGLE_URL", registry + "/artifacts/maven/google");
     values.put("QITS_NPM_REGISTRY_URL", registry + "/artifacts/npm/npm/");
-    values.put("QITS_NPM_PROXY_URL", mirror + "/npm/npmjs/");
-    values.put("GOPROXY", registry + "/artifacts/go/go," + mirror + "/mirror/go/golang,off");
+    values.put("QITS_NPM_PROXY_URL", registry + "/artifacts/npm/npmjs/");
+    values.put("GOPROXY", registry + "/artifacts/go/go," + registry + "/artifacts/go/golang,off");
     return values;
   }
 

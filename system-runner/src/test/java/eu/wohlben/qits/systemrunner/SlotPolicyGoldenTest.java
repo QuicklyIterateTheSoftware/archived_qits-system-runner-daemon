@@ -186,13 +186,13 @@ class SlotPolicyGoldenTest {
   private static Map<String, String> platform() {
     Map<String, String> env = plain();
     env.put("QITS_MAVEN_REPOSITORY_URL", "https://registry.qits.example.eu/artifacts/maven/maven");
-    env.put("QITS_MAVEN_CENTRAL_URL", "https://mirror.qits.example.eu/mirror/maven/central");
+    env.put("QITS_MAVEN_CENTRAL_URL", "https://registry.qits.example.eu/artifacts/maven/central");
     env.put("QITS_NPM_REGISTRY_URL", "https://registry.qits.example.eu/artifacts/npm/npm/");
-    env.put("QITS_NPM_PROXY_URL", "https://mirror.qits.example.eu/npm/npmjs/");
+    env.put("QITS_NPM_PROXY_URL", "https://registry.qits.example.eu/artifacts/npm/npmjs/");
     env.put(
         "GOPROXY",
         "https://registry.qits.example.eu/artifacts/go/go,"
-            + "https://mirror.qits.example.eu/mirror/go/golang,off");
+            + "https://registry.qits.example.eu/artifacts/go/golang,off");
     env.put("GONOSUMDB", "qits.example.eu");
     return env;
   }

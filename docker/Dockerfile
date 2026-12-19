@@ -54,7 +54,7 @@
 # alpine-family image — and the runner image is `docker:*-cli`, alpine. The static musl binary costs
 # about 5% in size over the glibc-dynamic one.
 #
-# `mirror.qits.${QITS_DOMAIN}/quay/…` (TOOLCHAIN_BASE) is qits-mirror's pull-through mirror of
+# `registry.qits.${QITS_DOMAIN}/quay/…` (TOOLCHAIN_BASE) is qits-artifacts' pull-through mirror of
 # quay.io. The tag is upstream's, unchanged — the mirror revalidates it, so `jdk-25` still moves when
 # quay moves it.
 #
@@ -98,7 +98,7 @@ ARG QITS_MAVEN_REPOSITORY_URL=
 ARG TOOLCHAIN_MAVEN_ROOT=${QITS_MAVEN_REPOSITORY_URL:-https://registry.qits.${QITS_DOMAIN}/artifacts/maven/maven}
 ARG MUSL_URL=${TOOLCHAIN_MAVEN_ROOT}/eu/wohlben/qits/toolchain/x86_64-linux-musl-native/11.2.1/x86_64-linux-musl-native-11.2.1.tgz
 ARG ZLIB_URL=${TOOLCHAIN_MAVEN_ROOT}/eu/wohlben/qits/toolchain/zlib/1.3.1/zlib-1.3.1.tar.gz
-ARG TOOLCHAIN_BASE=mirror.qits.${QITS_DOMAIN}/quay/quarkus/ubi10-quarkus-graalvmce-builder-image:jdk-25
+ARG TOOLCHAIN_BASE=registry.qits.${QITS_DOMAIN}/quay/quarkus/ubi10-quarkus-graalvmce-builder-image:jdk-25
 # A stage name by default. An image name instead (a prebuilt toolchain) skips the two stages.
 ARG BUILDER_IMAGE=toolchain
 
@@ -161,7 +161,7 @@ COPY . .
 #     it resolvable: its exact-id `qits-maven-network` mirror is the one thing that outranks Maven's
 #     http blocker, and it reads QITS_MAVEN_REPOSITORY_URL — set in the RUN below, as
 #     qits-projects-daemon's docker/Dockerfile sets it.
-#   https://mirror.qits.$QITS_DOMAIN/mirror/maven/central      Maven Central cache (qits-mirror)
+#   https://registry.qits.$QITS_DOMAIN/artifacts/maven/central   Maven Central cache (qits-artifacts)
 #
 # Both answer 401 anonymously on the edge, so every build that resolves through them needs a
 # credential: the two secret mounts on the mvnw RUN below, exported as the QITS_MAVEN_AUTH_USR/
@@ -189,7 +189,7 @@ RUN --mount=type=secret,id=qits-client-id \
     --mount=type=secret,id=qits-client-secret \
     export QITS_MAVEN_AUTH_USR="$(cat /run/secrets/qits-client-id 2>/dev/null || true)"; \
     export QITS_MAVEN_AUTH_PSW="$(cat /run/secrets/qits-client-secret 2>/dev/null || true)"; \
-    export QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://mirror.qits.$QITS_DOMAIN/mirror/maven/central}"; \
+    export QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://registry.qits.$QITS_DOMAIN/artifacts/maven/central}"; \
     export QITS_MAVEN_REPOSITORY_URL="${QITS_MAVEN_REPOSITORY_URL:-https://registry.qits.$QITS_DOMAIN/artifacts/maven/maven}"; \
     for url in "$QITS_MAVEN_REPOSITORY_URL" "$QITS_MAVEN_CENTRAL_URL"; do \
       host=; \

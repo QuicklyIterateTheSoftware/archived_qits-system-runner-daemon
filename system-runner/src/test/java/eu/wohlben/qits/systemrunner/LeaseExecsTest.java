@@ -1022,10 +1022,10 @@ class LeaseExecsTest {
     awaitTrue(() -> Files.exists(ed("e-mirror-on").resolve("exit")));
     String outOn = Files.readString(ed("e-mirror-on").resolve("log")).trim();
     assertEquals(
-        "http://172.18.0.1:47380/artifacts/mirror/mirror/maven/central"
+        "http://172.18.0.1:47380/artifacts/registry/artifacts/maven/central"
             + "|http://172.18.0.1:47380/artifacts/registry/artifacts/maven/maven"
-            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/mirror/mirror/go/golang,off"
-            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/mirror/mirror/go/golang,off"
+            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/registry/artifacts/go/golang,off"
+            + "|http://172.18.0.1:47380/artifacts/registry/artifacts/go/go,http://172.18.0.1:47380/artifacts/registry/artifacts/go/golang,off"
             + "|http://172.18.0.1:47380/git/",
         outOn);
 
@@ -1121,7 +1121,7 @@ class LeaseExecsTest {
     assertEquals(DockerStatus.OK, started.status(), started::toString);
     awaitTrue(() -> Files.exists(ed("e-routed").resolve("exit")));
     assertEquals(
-        "http://172.18.0.1:47380/artifacts/mirror/mirror/maven/central",
+        "http://172.18.0.1:47380/artifacts/registry/artifacts/maven/central",
         Files.readString(ed("e-routed").resolve("log")).trim());
   }
 

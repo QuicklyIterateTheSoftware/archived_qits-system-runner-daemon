@@ -1089,24 +1089,24 @@ class NodeMirrorPlaneTest {
 
   private static final String ARTIFACTS_ENV =
       "QITS_NODE_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven\n"
-          + "QITS_NODE_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/mirror/mirror/maven/central\n"
-          + "QITS_NODE_MAVEN_GOOGLE_URL=http://172.30.0.1:47380/artifacts/mirror/mirror/maven/google\n"
+          + "QITS_NODE_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central\n"
+          + "QITS_NODE_MAVEN_GOOGLE_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/google\n"
           + "QITS_NODE_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/\n"
-          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/mirror/npm/npmjs/\n"
+          + "QITS_NODE_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/\n"
           + "QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
-          + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off\n";
+          + "http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off\n";
 
   @Test
   void theArtifactsFileNamesTheFiveNodeUrlsAtTheLeaseGatewayGoproxyLast() {
     assertEquals(ARTIFACTS_ENV, NodeMirrorPlane.artifactsEnv(GATEWAY));
     assertTrue(NodeMirrorPlane.ARTIFACTS_VARIABLES.contains("GOPROXY"), "qits-3308");
     assertEquals(
-        "http://172.30.0.1:47380/artifacts/mirror/mirror/maven/google",
+        "http://172.30.0.1:47380/artifacts/registry/artifacts/maven/google",
         NodeMirrorPlane.nodeArtifacts(GATEWAY).get("QITS_MAVEN_GOOGLE_URL"),
         "qits-4168: the Google Maven mirror beside Central");
     assertEquals(
         "http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,"
-            + "http://172.30.0.1:47380/artifacts/mirror/mirror/go/golang,off",
+            + "http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off",
         NodeMirrorPlane.nodeArtifacts(GATEWAY).get("GOPROXY"),
         "hosted first, then the proxy cache, then off");
     assertEquals(

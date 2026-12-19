@@ -318,17 +318,23 @@ final class BuildPlane {
             if (host.equals(registryHost)) {
               first.add(address() + "/r");
             }
-            if (host.equals(imageMirrorHost)) {
-              first.add(address() + "/m");
+            if (host.equals(imageMirrorHost) && !imageMirrorHost.equals(registryHost)) {
+              first.add(address() + "/r");
             }
             for (String target : targets) {
-              if (imageMirrorHost == null) {
-                break;
+              if (registryHost != null) {
+                if (target.equals(registryHost)) {
+                  first.add(address() + "/r");
+                } else if (target.startsWith(registryHost + "/")) {
+                  first.add(address() + "/r/" + target.substring(registryHost.length() + 1));
+                }
               }
-              if (target.equals(imageMirrorHost)) {
-                first.add(address() + "/m");
-              } else if (target.startsWith(imageMirrorHost + "/")) {
-                first.add(address() + "/m/" + target.substring(imageMirrorHost.length() + 1));
+              if (imageMirrorHost != null && !imageMirrorHost.equals(registryHost)) {
+                if (target.equals(imageMirrorHost)) {
+                  first.add(address() + "/r");
+                } else if (target.startsWith(imageMirrorHost + "/")) {
+                  first.add(address() + "/r/" + target.substring(imageMirrorHost.length() + 1));
+                }
               }
             }
             for (String target : first) {
