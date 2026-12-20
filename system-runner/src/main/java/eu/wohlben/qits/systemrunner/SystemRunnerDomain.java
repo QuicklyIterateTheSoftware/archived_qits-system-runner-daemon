@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import eu.wohlben.qits.containers.driver.ContainersDriver;
 import eu.wohlben.qits.containers.driver.docker.DockerArgv;
+import eu.wohlben.qits.containers.driver.docker.SwarmArgv;
 import eu.wohlben.qits.runner.protocol.Ack;
 import eu.wohlben.qits.runner.protocol.DomainCodec;
 import eu.wohlben.qits.runner.protocol.RunnerCapabilities;
@@ -736,12 +737,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             docker,
             this::hostCleanupScope,
             this::protectedImages,
-            () -> {
-              BuildPlane plane = buildPlane;
-              return plane == null
-                  ? Optional.empty()
-                  : plane.builderId().map(id -> plane.names().builder());
-            },
+            this::runningBuilder,
             clock);
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker, hostCleanup);
     this.releaseWork =
@@ -1397,6 +1393,33 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   HostCleanup.Scope hostCleanupScope() {
     Estate e = estate;
     return HostCleanup.Scope.of(e == null ? null : e.hostCleanup());
+  }
+
+  /**
+   * The runner's own builder's name while it runs, for the build-cache prune (qits-4261): a
+   * listing of running containers by the builder's stamp label, the name accepted only when it is
+   * exactly the one the plane derives — so a target with no builder is never exec'd into, and no
+   * argv names the builder unless it is there. Empty when docker could not say.
+   */
+  Optional<String> runningBuilder() {
+    BuildPlane plane = buildPlane;
+    if (plane == null) {
+      return Optional.empty();
+    }
+    RunnerDocker.Result listed =
+        docker.run(
+            DockerArgv.ps(
+                docker.binary(),
+                false,
+                List.of(SwarmArgv.labelFilter(plane.stampLabel())),
+                "{{.Names}}"));
+    if (!listed.ok()) {
+      return Optional.empty();
+    }
+    String builder = plane.names().builder();
+    return listed.stdout().lines().map(String::strip).anyMatch(builder::equals)
+        ? Optional.of(builder)
+        : Optional.empty();
   }
 
   /**
