@@ -274,6 +274,38 @@ class ImagePullsTest {
     assertEquals(expected, calls.get());
   }
 
+  /**
+   * qits-4266: every pull that succeeded, a warm one's included, tells the hook its image, before
+   * a lease's convergence runs again; a failed one never does.
+   */
+  @Test
+  void everySuccessfulPullWarmOnesIncludedTellsTheHookAndAFailedOneDoesNot() throws Exception {
+    List<String> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+    pulls.afterEveryPull(told::add);
+    String warm = IMAGE + "-warm";
+    String failing = IMAGE + "-failing";
+
+    pulls.status(IMAGE, () -> Optional.empty());
+    settle();
+    pulls.warm(warm, () -> Optional.empty());
+    awaitIdle();
+    pulls.status(failing, () -> Optional.of("no such image"));
+    settle();
+
+    assertEquals(List.of(IMAGE, warm), told);
+  }
+
+  @Test
+  void aHookThatThrowsChangesNothingAboutThePull() throws Exception {
+    pulls.afterEveryPull(
+        image -> {
+          throw new IllegalStateException("boom");
+        });
+    pulls.status(IMAGE, () -> Optional.empty());
+    settle();
+    assertEquals(ImagePulls.Status.READY, pulls.status(IMAGE, () -> Optional.empty()));
+  }
+
   private void settle() throws InterruptedException {
     assertTrue(settled.tryAcquire(10, TimeUnit.SECONDS), "the pull settled");
   }

@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -130,6 +131,9 @@ final class ImagePulls {
   private final Duration firstRetry;
   private final Duration maxRetry;
 
+  /** Told the image of every pull that succeeded, warm ones included ({@link #afterEveryPull}). */
+  private volatile Consumer<String> pulledHook = image -> {};
+
   // All below under this object's monitor.
   private final Set<String> running = new HashSet<>();
   /** When each of {@link #running} started. */
@@ -179,6 +183,15 @@ final class ImagePulls {
     this.clock = clock;
     this.firstRetry = firstRetry;
     this.maxRetry = maxRetry;
+  }
+
+  /**
+   * Run {@code hook} with the image after every pull that succeeded, a warm one's included, on the
+   * pull's thread and before {@code settled} (qits-4266: the platform host removes the image a new
+   * version superseded right away). A hook that throws is logged and changes nothing.
+   */
+  void afterEveryPull(Consumer<String> hook) {
+    pulledHook = hook == null ? image -> {} : hook;
   }
 
   /** The pause after the {@code attempt}th failed pull in a row: doubling, capped. */
@@ -399,6 +412,11 @@ final class ImagePulls {
           warm ? "warm image " : "", image, outcome.get(), retryAt.truncatedTo(ChronoUnit.SECONDS));
     } else {
       LOG.infof("system-runner pulled %s%s in %s", warm ? "warm image " : "", image, took);
+      try {
+        pulledHook.accept(image);
+      } catch (RuntimeException e) {
+        LOG.warnf("system-runner could not act on the pull of %s: %s", image, e.getMessage());
+      }
     }
     if (warm) {
       return; // nobody waits on it: nothing to converge again

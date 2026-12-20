@@ -32,7 +32,9 @@ import org.jboss.logging.Logger;
  * …_BUILDKIT_MAX_PARALLELISM}, {@code …_BUILDER_CONCURRENT_BUILDS}, {@code
  * …_BUILDKIT_HTTP_REGISTRIES}, {@code …_BUILDKIT_REGISTRY_MIRRORS}), where the node's memory
  * facts are read ({@link CgroupSettings}: {@code …_HOST_CGROUP}, {@code …_VMSTAT}), where the
- * kernel log is read ({@link KernelLogSettings}: {@code …_KMSG}, qits-3206) and the Claude
+ * kernel log is read ({@link KernelLogSettings}: {@code …_KMSG}, qits-3206), the disk a
+ * speculative pull leaves free ({@link PullRoom.Reserve}: {@code …_PULL_RESERVE}, qits-4266;
+ * an unreadable one is the default with one WARN, never a refusal) and the Claude
  * hand-over's kill switch ({@link ClaudeHandOver#enabled}: {@code …_CLAUDE_HANDOVER}) — are
  * parsed here from the same environment, in runner mode only, and an invalid one refuses to start
  * with {@link RunnerExit#MISCONFIGURED} and one sentence naming the variable, as the toolkit's own
@@ -93,6 +95,7 @@ public class Main {
     BuildkitSettings buildkit = BuildkitSettings.DEFAULTS;
     CgroupSettings cgroups = CgroupSettings.DEFAULTS;
     KernelLogSettings kmsg = KernelLogSettings.DEFAULTS;
+    PullRoom.Reserve pullReserve = PullRoom.DEFAULT_RESERVE;
     boolean claudeHandover = true;
     if (!answersBeforeQuarkus(args, env)) {
       try {
@@ -100,6 +103,7 @@ public class Main {
         buildkit = BuildkitSettings.parse(identity, env);
         cgroups = CgroupSettings.parse(identity, env);
         kmsg = KernelLogSettings.parse(identity, env);
+        pullReserve = PullRoom.Reserve.parse(identity, env);
         claudeHandover = ClaudeHandOver.enabled(identity, env);
       } catch (RunnerSettings.Invalid invalid) {
         LOG.errorf("%s cannot start: %s. Exiting.", identity.logName(), invalid.getMessage());
@@ -111,9 +115,12 @@ public class Main {
     CgroupSettings memory = cgroups;
     boolean handover = claudeHandover;
     KernelLogSettings kernelLog = kmsg;
+    PullRoom.Reserve reserve = pullReserve;
     return RunnerLauncher.main(
         identity,
-        settings -> new SystemRunnerDomain(settings, volumes, plane, memory, handover, kernelLog),
+        settings ->
+            new SystemRunnerDomain(settings, volumes, plane, memory, handover, kernelLog)
+                .withPullReserve(reserve),
         vertx,
         args,
         env,

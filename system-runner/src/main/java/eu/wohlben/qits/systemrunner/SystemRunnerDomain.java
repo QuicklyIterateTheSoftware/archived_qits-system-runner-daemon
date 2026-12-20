@@ -203,6 +203,21 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   private final ImagePulls pulls;
 
+  /**
+   * Whether a speculative pull (warm, or the pre-pull at the {@code Ack}) leaves the disk its
+   * reserve (qits-4266); {@link Main} sets the reserve read from the environment.
+   */
+  private volatile PullRoom pullRoom;
+
+  /** The old platform images: the housekeeping's pass, and the sweep after a pull on NODE. */
+  private final LeaseImagesPass leaseImages;
+
+  /** The one thread the sweep after a pull runs on (qits-4266), never a pull's or a frame's. */
+  private final ThreadPoolExecutor sweepWork;
+
+  /** A sweep after a pull is queued: pulls that settle together coalesce into one. */
+  private final AtomicBoolean sweepQueued = new AtomicBoolean();
+
   /** The sign-ins' slow steps: a thread each while one runs, so none waits on a probe or a tick. */
   private final ExecutorService signInWork;
 
@@ -730,6 +745,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             clock,
             ImagePulls.FIRST_PULL_RETRY,
             ImagePulls.MAX_PULL_RETRY);
+    this.pullRoom = PullRoom.of(docker, settings.stateDir(), PullRoom.Reserve.OFF);
+    this.leaseImages = new LeaseImagesPass(this::imageScope, docker);
+    this.sweepWork = daemonPool("system-runner-sweep", 1);
+    pulls.afterEveryPull(this::afterPull);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
     this.hostCleanup =
         new HostCleanup(
@@ -1215,9 +1234,66 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   private Optional<String> registryPull(String image) {
     RunnerSession current = session;
-    return current == null
-        ? Optional.of("no session: the registry login comes with the Ack")
-        : current.registry().pull(image);
+    if (current == null) {
+      return Optional.of("no session: the registry login comes with the Ack");
+    }
+    Optional<String> outcome = current.registry().pull(image);
+    if (outcome.isEmpty()) {
+      afterPull(image);
+    }
+    return outcome;
+  }
+
+  /**
+   * The reserve a speculative pull leaves free (qits-4266), {@link Main}'s reading of {@code
+   * QITS_SYSTEM_RUNNER_PULL_RESERVE} ({@link PullRoom#DEFAULT_RESERVE} when unset). A domain made
+   * without it — a suite's — has the reserve off, so no test depends on its machine's free disk.
+   */
+  SystemRunnerDomain withPullReserve(PullRoom.Reserve reserve) {
+    pullRoom = PullRoom.of(docker, stateDir, reserve);
+    return this;
+  }
+
+  /** The suite's seam: what decides whether a speculative pull fits on the disk. */
+  void pullRoom(PullRoom room) {
+    pullRoom = room;
+  }
+
+  /**
+   * A pull of {@code image} succeeded (qits-4266). On the platform host — {@code
+   * estate.hostCleanup} {@code NODE} — the old platform images go now ({@link LeaseImagesPass}),
+   * not at the next housekeeping six hours on: a slot image's new version is gigabytes, and the one
+   * it superseded is removed once no container uses it. Coalesced, on its own thread; elsewhere
+   * nothing changes.
+   */
+  void afterPull(String image) {
+    if (closing || decommissioning || hostCleanupScope() != HostCleanup.Scope.NODE) {
+      return;
+    }
+    if (!sweepQueued.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      unlessClosing(sweepWork)
+          .execute(
+              () -> {
+                sweepQueued.set(false);
+                try {
+                  int removed = leaseImages.sweep(LOG);
+                  if (removed > 0) {
+                    LOG.infof(
+                        "system-runner removed %d superseded platform image(s) after pulling %s",
+                        removed, image);
+                  }
+                } catch (RuntimeException e) {
+                  LOG.warnf(
+                      "system-runner could not remove superseded images after pulling %s: %s",
+                      image, e.getMessage());
+                }
+              });
+    } catch (RejectedExecutionException stopping) {
+      sweepQueued.set(false);
+    }
   }
 
   /** The node mirror's plane (qits-3003). */
@@ -1258,7 +1334,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (kept != null) {
         for (LeaseEntry entry : kept.leases()) {
           if (entry.desired() == DesiredState.RUNNING && entry.spec() != null) {
-            launcher.prefetch(entry.spec().image(), session);
+            launcher.prefetch(entry.spec().image(), session, pullRoom::admits);
           }
         }
         pulls.retryWarm();
@@ -1327,6 +1403,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     pullWork.shutdownNow();
     warmWork.shutdownNow();
     reconvergeWork.shutdownNow();
+    sweepWork.shutdownNow();
     dockerWork.shutdownNow();
     mirrorWork.shutdownNow();
     List<LeaseContainers.Seen> seen;
@@ -1382,8 +1459,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The old lease images, then the host cleanup's scheduled subset, after the toolkit's passes. */
   @Override
   public List<HousekeepingPass> housekeeping() {
-    return List.of(
-        new LeaseImagesPass(this::imageScope, docker), new HostCleanupPass(hostCleanup));
+    return List.of(leaseImages, new HostCleanupPass(hostCleanup));
   }
 
   /**
@@ -1527,7 +1603,15 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       }
     }
     List<ExecutorService> pools =
-        List.of(timer, pullWork, warmWork, reconvergeWork, dockerWork, signInWork, mirrorWork);
+        List.of(
+            timer,
+            pullWork,
+            warmWork,
+            reconvergeWork,
+            sweepWork,
+            dockerWork,
+            signInWork,
+            mirrorWork);
     pools.forEach(ExecutorService::shutdown);
     long deadline = System.nanoTime() + docker.deadline().toNanos();
     try {
@@ -1602,7 +1686,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     for (String image : warmImages(e)) {
       try {
-        launcher.warm(image, session);
+        launcher.warm(image, session, pullRoom::admits);
       } catch (RuntimeException ex) {
         LOG.warnf("system-runner could not warm %s: %s", image, ex.getMessage());
       }

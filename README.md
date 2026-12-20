@@ -67,6 +67,18 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
   warm pull never holds the convergence and never fails a lease; one that fails is logged once and
   tried again when a later estate (or a reconnect's `Ack`, from the kept estate) names the image.
   The housekeeping that removes old lease images keeps every warm image of the latest estate.
+- **A speculative pull keeps the disk's reserve** (qits-4266, `PullRoom`): a warm pull and the
+  pre-pull at the `Ack` are not started when the free disk under the state directory (docker's
+  data root, the figure the `usage` frame reports) less the image's estimated size would fall
+  below the reserve — the larger of `20GiB` and `15%` of the disk unless
+  `QITS_SYSTEM_RUNNER_PULL_RESERVE` says otherwise. The size is the largest image of the same
+  repository already on the node (`docker image inspect --format {{.Size}}`), else 5 GiB. A
+  refused image is logged once, WARN, with the figures (`system-runner does not pull <image> ahead
+  of need: 25.0 GiB free of 150.0 GiB, less about 4.1 GiB for the image, leaves 20.9 GiB, below the
+  pull reserve of 22.5 GiB (20.0 GiB or 15%)`), and once, INFO, when it fits again; each estate
+  asks again. A disk that cannot be read refuses nothing. A lease's own pull is never refused: the
+  lease needs it. On 2026-12-20 the platform host's image store took its last free gigabytes and
+  every Postgres there refused writes.
 - **Old platform images are removed** by a housekeeping pass (`LeaseImagesPass`), once an estate
   has been taken. It looks at the repositories of the current images, at every repository under the
   `Ack`'s slot image prefixes — also for slot types this node runs no lease of, so a node whose
@@ -76,7 +88,11 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
   running image, and that no container, running or stopped, was created from; `<none>` rows (an
   image only its digest names, which `docker image prune` leaves on the containerd store) by their
   id. `docker image rm` without `-f`, never a prune. Images outside the platform registry are
-  never looked at (qits-3545).
+  never looked at (qits-3545). It runs at every housekeeping (6 h) and, on a `NODE` target (the
+  platform host), **right after every pull that succeeded** — a lease's, a warm one, the pre-pull
+  or the login probe's (qits-4266): a slot image's new version is gigabytes, and the one it
+  superseded goes as soon as no container uses it, not hours later. Pulls that settle together
+  share one pass, on a thread of its own. A person's own machine (`OWN`) keeps the 6-hour rhythm.
 - **Host cleanup** (qits-4261) — see "Host cleanup: the only node-wide removals" below.
 
 ### Host cleanup: the only node-wide removals
@@ -1019,6 +1035,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 | `QITS_SYSTEM_RUNNER_BUILDKIT_REGISTRY_MIRRORS` | Comma list of `from=to` (`to` may carry a path); the `Ack`'s `registryMirrors` win per host. | none |
 | `QITS_SYSTEM_RUNNER_HOST_CGROUP` | The node's cgroup v2 tree, bound read-only into the runner's container; the memory facts in the `inventory` are read from it. Not there: every cgroup-derived fact is null. | `/qits/host-cgroup` |
 | `QITS_SYSTEM_RUNNER_VMSTAT` | The kernel's counters, for the host-wide `oom_kill`. | `/proc/vmstat` |
+| `QITS_SYSTEM_RUNNER_PULL_RESERVE` | The free disk a warm pull or a pre-pull must leave (qits-4266): a byte figure, a share of the disk or both, the larger winning — `20GiB,15%`, `30GiB`, `10%`; `0` switches the guard off. Unreadable: the default, with one WARN, never a refusal to start. | `20GiB,15%` |
 | `QITS_SYSTEM_RUNNER_KMSG` | The kernel log the OOM-kill and fault lines are read from (see "Docker events and kernel lines"). Empty switches the reader off; a device that is not there is one INFO line, never a refusal to start. | `/dev/kmsg` |
 
 ### Exit codes

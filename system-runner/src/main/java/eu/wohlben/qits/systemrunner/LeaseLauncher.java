@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.jboss.logging.Logger;
 
@@ -458,21 +459,28 @@ final class LeaseLauncher {
   }
 
   /**
-   * Start pulling a lease's image ahead of its convergence, when it is not on the node: the
-   * pre-pull at the {@code Ack}. Never waits.
+   * Start pulling a lease's image ahead of its convergence, when it is not on the node and {@code
+   * room} admits it (qits-4266: the disk keeps its reserve): the pre-pull at the {@code Ack}. Never
+   * waits.
    */
-  void prefetch(String image, RunnerSession session) {
-    if (image != null && !image.isBlank() && !NodeImages.present(docker, image)) {
+  void prefetch(String image, RunnerSession session, Predicate<String> room) {
+    if (image != null
+        && !image.isBlank()
+        && !NodeImages.present(docker, image)
+        && (pulls.pullingSince(image).isPresent() || room.test(image))) {
       pulls.prefetch(image, () -> session.registry().pull(image));
     }
   }
 
   /**
-   * Keep {@code image} warm: pull it in the background when it is not on the node, nobody waiting
-   * on it ({@link ImagePulls#warm}). Never waits and never fails a lease.
+   * Keep {@code image} warm: pull it in the background when it is not on the node and {@code room}
+   * admits it (qits-4266: the disk keeps its reserve), nobody waiting on it ({@link
+   * ImagePulls#warm}). A pull of it already running is never asked again. Never waits and never
+   * fails a lease.
    */
-  void warm(String image, RunnerSession session) {
-    if (!NodeImages.present(docker, image)) {
+  void warm(String image, RunnerSession session, Predicate<String> room) {
+    if (!NodeImages.present(docker, image)
+        && (pulls.pullingSince(image).isPresent() || room.test(image))) {
       pulls.warm(image, () -> session.registry().pull(image));
     }
   }

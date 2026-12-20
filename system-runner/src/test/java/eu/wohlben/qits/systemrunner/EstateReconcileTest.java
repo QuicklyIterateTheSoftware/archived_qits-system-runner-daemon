@@ -190,6 +190,9 @@ class EstateReconcileTest {
   /** The node mirror's helper image: the runner's own (none here) unless a test names one. */
   private Supplier<Optional<String>> mirrorHelper;
 
+  /** Whether a speculative pull fits on the disk: the domain's own (reserve off) unless set. */
+  private PullRoom pullRoom;
+
   @BeforeEach
   void setUp() throws Exception {
     host = new FakeRunnerHost(vertx, IDENTITY, CODEC);
@@ -3101,6 +3104,43 @@ class EstateReconcileTest {
     assertEquals(1, pullsOf(WARM), "one pull on one connection: " + docker.calls());
   }
 
+  /**
+   * qits-4266: a warm pull that would leave the disk less than its reserve is not started, and is
+   * started from the first estate after the disk has room again.
+   */
+  @Test
+  void aWarmPullThatWouldCutIntoTheDiskReserveIsNotStartedUntilTheDiskHasRoom() throws Exception {
+    java.util.concurrent.atomic.AtomicLong free =
+        new java.util.concurrent.atomic.AtomicLong(21 * PullRoom.GIB);
+    pullRoom =
+        new PullRoom(
+            new PullRoom.Disk() {
+              @Override
+              public java.util.OptionalLong free() {
+                return java.util.OptionalLong.of(free.get());
+              }
+
+              @Override
+              public java.util.OptionalLong total() {
+                return java.util.OptionalLong.of(100 * PullRoom.GIB);
+              }
+            },
+            image -> java.util.OptionalLong.of(4 * PullRoom.GIB),
+            PullRoom.DEFAULT_RESERVE);
+    missing(WARM);
+    docker.answerFor("pull", WARM, 0, "", "");
+    estateThenAck(List.of(WARM));
+    start();
+
+    awaitTrue(() -> docker.calls("image").stream().anyMatch(c -> c.contains(WARM)));
+    Thread.sleep(300);
+    assertEquals(0, pullsOf(WARM), "21 - 4 GiB is below the 20 GiB reserve: " + docker.calls());
+
+    free.set(30 * PullRoom.GIB);
+    host.send(new Estate(List.of(), List.of(), List.of(WARM)));
+    awaitTrue(() -> pullsOf(WARM) == 1);
+  }
+
   @Test
   void aWarmImageAlreadyOnTheNodeStartsNoPull() throws Exception {
     docker.answerFor("image-inspect", WARM, 0, "sha256:warm\n", "");
@@ -3556,6 +3596,9 @@ class EstateReconcileTest {
             tunnelProbe);
     domain.beforeAck(beforeAck);
     domain.kvmProbe(kvm);
+    if (pullRoom != null) {
+      domain.pullRoom(pullRoom);
+    }
     if (mirrorHelper != null) {
       domain.mirrorHelperImage(mirrorHelper);
     }

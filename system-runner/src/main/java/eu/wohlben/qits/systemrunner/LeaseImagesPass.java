@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
+import org.jboss.logging.Logger;
 
 /**
  * Platform images this node no longer needs. An image is in scope when its repository is one of
@@ -159,9 +160,20 @@ final class LeaseImagesPass implements HousekeepingPass {
 
   @Override
   public void run(HousekeepingContext context) {
+    sweep(context.log());
+  }
+
+  /**
+   * The pass itself, logging to {@code log}: the housekeeping's, every 6 hours, and on the
+   * platform host also right after a pull succeeded (qits-4266, {@code
+   * SystemRunnerDomain#afterPull}), so the image a new version superseded goes at once.
+   *
+   * @return how many images it removed
+   */
+  int sweep(Logger log) {
     Scope now = scope.get();
     if (now.keep().isEmpty()) {
-      return;
+      return 0;
     }
     Set<String> keepIds = new HashSet<>();
     for (String image : now.keep()) {
@@ -169,7 +181,7 @@ final class LeaseImagesPass implements HousekeepingPass {
       try {
         id = docker.run(DockerArgv.imageInspectFormat(docker.binary(), image, "{{.Id}}"));
       } catch (IllegalArgumentException notAnImage) {
-        context.log().warnf("system-runner ignored an image reference: %s", notAnImage.getMessage());
+        log.warnf("system-runner ignored an image reference: %s", notAnImage.getMessage());
         continue;
       }
       if (id.ok() && !id.stdout().isBlank()) {
@@ -179,8 +191,8 @@ final class LeaseImagesPass implements HousekeepingPass {
     RunnerDocker.Result listed =
         docker.run(DockerArgv.imageLs(docker.binary(), "{{.Repository}}:{{.Tag}}|{{.ID}}"));
     if (!listed.ok() || listed.stdoutTruncated()) {
-      context.log().warnf("system-runner could not list the node's images: %s", listed.detail());
-      return;
+      log.warnf("system-runner could not list the node's images: %s", listed.detail());
+      return 0;
     }
     List<String[]> rows = new ArrayList<>();
     Set<String> taggedIds = new HashSet<>();
@@ -214,21 +226,22 @@ final class LeaseImagesPass implements HousekeepingPass {
       if (untagged && taggedIds.stream().anyMatch(tagged -> sameImage(id, tagged))) {
         continue;
       }
-      if (remove(context, ref, id, untagged)) {
+      if (remove(log, ref, id, untagged)) {
         removed++;
       }
     }
     if (removed > 0) {
-      context.log().infof("system-runner removed %d old platform image(s)", removed);
+      log.infof("system-runner removed %d old platform image(s)", removed);
     }
+    return removed;
   }
 
   /** Remove {@code ref}, or for an untagged row the image {@code id}, if no container uses it. */
-  private boolean remove(HousekeepingContext context, String ref, String id, boolean untagged) {
+  private boolean remove(Logger log, String ref, String id, boolean untagged) {
     try {
       RunnerDocker.Result users = docker.run(DockerArgv.psAncestor(docker.binary(), id));
       if (!users.ok()) {
-        context.log().warnf("system-runner left %s: could not ask which containers use it", ref);
+        log.warnf("system-runner left %s: could not ask which containers use it", ref);
         return false;
       }
       if (!users.stdout().isBlank()) {
@@ -240,13 +253,13 @@ final class LeaseImagesPass implements HousekeepingPass {
                   ? DockerArgv.imageRm(docker.binary(), id)
                   : DockerArgv.imageRmRefs(docker.binary(), List.of(ref)));
       if (!gone.ok()) {
-        context.log().warnf("system-runner could not remove %s: %s", ref, gone.detail());
+        log.warnf("system-runner could not remove %s: %s", ref, gone.detail());
         return false;
       }
-      context.log().infof("system-runner removed %s %s (an old platform image)", ref, id);
+      log.infof("system-runner removed %s %s (an old platform image)", ref, id);
       return true;
     } catch (IllegalArgumentException notAnImage) {
-      context.log().warnf("system-runner ignored an image reference: %s", notAnImage.getMessage());
+      log.warnf("system-runner ignored an image reference: %s", notAnImage.getMessage());
       return false;
     }
   }

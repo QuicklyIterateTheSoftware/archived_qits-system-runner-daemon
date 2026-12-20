@@ -314,6 +314,52 @@ class LeaseImagesPassTest {
     awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.OWN);
   }
 
+  /**
+   * qits-4266: on the platform host ({@code hostCleanup} NODE) the image a pull superseded goes
+   * right after the pull, not at the next housekeeping six hours on; on a person's own machine
+   * (OWN) a pull removes nothing.
+   */
+  @Test
+  void onNodeAPullRemovesTheSupersededImageAtOnceAndOnOwnItRemovesNothing() throws Exception {
+    docker.answerFor("image-inspect", WS_IMAGE, 0, "sha256:aaaa\n", "");
+    docker.answer("image-ls", 0, WS_IMAGE + "|sha256:aaaa\n", "");
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+          }
+        };
+    start();
+    awaitTrue(() -> host.all(Inventory.class).size() >= 1);
+
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> domain.currentImages().contains(WS_IMAGE));
+    assertEquals(HostCleanup.Scope.OWN, domain.hostCleanupScope());
+    // Let the runtime's own first housekeeping pass go by before the superseded tag shows up.
+    Thread.sleep(500);
+    docker.answer(
+        "image-ls", 0, WS_IMAGE + "|sha256:aaaa\n" + OLD_TAG + "|sha256:cccc\n", "");
+    domain.afterPull(WS_IMAGE);
+    Thread.sleep(500);
+    assertTrue(
+        docker.calls().stream().noneMatch(this::isRemoval),
+        () -> "OWN: a pull removes nothing: " + docker.calls());
+
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of(), "NODE"));
+    awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.NODE);
+    domain.afterPull(WS_IMAGE);
+    awaitTrue(
+        () ->
+            docker.calls().stream()
+                .map(FakeDocker::withoutConfig)
+                .anyMatch(c -> c.equals(List.of("image", "rm", OLD_TAG))));
+    assertTrue(
+        docker.calls().stream()
+            .map(FakeDocker::withoutConfig)
+            .noneMatch(c -> c.equals(List.of("image", "rm", WS_IMAGE))),
+        "the current image stays");
+  }
+
   private static String id(char c) {
     return "sha256:" + String.valueOf(c).repeat(64);
   }
