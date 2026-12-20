@@ -82,7 +82,8 @@ import org.jboss.logging.Logger;
  * answers the labelled volumes and these, each row saying why in {@code ownedBy} ({@code label}
  * or {@code mount}), and {@code INSPECT_VOLUME} admits either. Any other volume stays {@code
  * NOT_FOUND}, and one outside the runner's prefix is not handed to docker by name until an owned
- * container is seen mounting it. Nothing else widens: there is no op that removes a volume.
+ * container is seen mounting it. Nothing else widens; the one op that removes a volume is {@code
+ * GC_VOLUMES}, and only an anonymous one no container mounts, on a {@code NODE} target.
  *
  * <p><b>Limits are the runner's.</b> {@code logs --tail} is {@value #DEFAULT_TAIL} lines unless
  * asked, never more than {@value #MAX_TAIL}; an exec runs {@value #DEFAULT_EXEC_SECONDS}s unless

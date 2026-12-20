@@ -254,6 +254,20 @@ A `LeaseSpec` arrives over a socket and becomes an argv to a root-equivalent dae
   answers no name.
   `VOLUME_SIZES` (`docker system df -v`) reads node-wide too, and drops every row that is not in
   `LIST_VOLUMES`'s answer before it is answered.
+- **The host cleanups are the only node-wide removals** (qits-4261, `HostCleanup`), beside the
+  toolkit's dangling-image prune: `GC_IMAGES` (on demand only; on `NODE` unused, unprotected,
+  unpinned images older than `minAge`, by qits-containers-driver's `ImageKeepRules`; on `OWN`
+  dangling ones only), `GC_VOLUMES` (on `NODE` only: anonymous volumes no container mounts, older
+  than `minAge`; a named volume never) and `GC_BUILD_CACHE` (every target: docker's builder cache and
+  the runner's own buildkitd's down to a keep-storage; on `NODE` also the `buildx_buildkit_*`
+  builders'). The scope is the latest `estate.hostCleanup`; anything but `NODE` is `OWN`, so a
+  person's machine is never pruned node-wide. Never `-f`, never `system prune`, `image prune -a` or
+  `volume prune`: each removal is one image or one volume, decided here. Housekeeping
+  (`HostCleanupPass`) runs the build-cache prune and, on `NODE`, the volume prune — **never** the
+  unpinned-image removal, which needs the caller's pins. A missing value is never the destructive
+  one: no body is a dry run, no `minAge` a default (PT6H images, PT1H volumes), no keep-storage
+  10 GiB. A change to what one of them may remove is a change to the README's table and to
+  `HostCleanupTest`, reviewed as one.
 - **A spec's environment is never logged**: it carries the lease's token.
 
 ## The toolkit's calls are pacted here (qits-1163)

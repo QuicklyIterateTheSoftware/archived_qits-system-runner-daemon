@@ -77,6 +77,42 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
   image only its digest names, which `docker image prune` leaves on the containerd store) by their
   id. `docker image rm` without `-f`, never a prune. Images outside the platform registry are
   never looked at (qits-3545).
+- **Host cleanup** (qits-4261) — see "Host cleanup: the only node-wide removals" below.
+
+### Host cleanup: the only node-wide removals
+
+Everything above selects by the runner's own label or a name it derived. Exactly four things the
+runner does decide over the whole node, and nothing else does:
+
+| What | When | May remove | Never removes |
+|---|---|---|---|
+| the toolkit's `DanglingImagesPass` (`docker image prune -f`) | every housekeeping (6 h) | dangling images | anything tagged; never `-a` |
+| `GC_IMAGES` | on demand only (`docker` frame) | on **NODE**: every image no container (running or stopped) names, not `PROTECTED`, not pinned, older than `minAge` — dangling by id, tagged by every tag; on **OWN**: dangling ones only | an image in use, one the runner uses itself (its estate's images and warm images, the probe, mirror, builder and its own image), a pinned one, a young one; never forced, so docker's own in-use refusal still stands |
+| `GC_VOLUMES` | on demand; and in housekeeping on **NODE** (`minAge` PT1H) | on **NODE** only: anonymous volumes (64-hex name or docker's `com.docker.volume.anonymous` label) no container mounts (`dangling=true`), older than `minAge` | any named volume; anything on **OWN** |
+| `GC_BUILD_CACHE` | on demand; and in every housekeeping | docker's builder cache down to `keepStorageBytes` (`docker builder prune --all --force --keep-storage`), the runner's own buildkitd's down to the same (`buildctl prune --keep-storage` inside it); on **NODE** also each `buildx_buildkit_*` builder's down to `builderKeepStorageBytes` | the cache below the keep-storage: no prune ever empties a cache |
+
+**The scope is per target and a safety rule.** `estate.hostCleanup` is `OWN` (the default: null,
+absent or any unknown value) or `NODE`; the runner applies the latest estate's to the on-demand ops
+and to housekeeping. A person's own machine (a laptop, a workstation) stays `OWN`: a node-wide prune
+there would delete their images and volumes. The platform host (`localhost`) is `NODE`.
+
+**Housekeeping never removes unpinned tagged images**: it has no pins. That is `GC_IMAGES`, on
+demand, with the caller's `keep` and `keepPrefixes`. The scheduled subset is `HostCleanupPass`, a
+domain pass after `LeaseImagesPass`: the build-cache prune with the default keep-storage (10 GiB)
+and, on `NODE`, the anonymous-volume prune. Its report is logged as one line of counts (the whole
+report at DEBUG).
+
+**Missing is never destructive.** A missing `gc` body or `dryRun` is a dry run; a missing `minAge`
+is PT6H for images and PT1H for volumes (`PT0S` protects nothing by age); a missing
+`keepStorageBytes` is 10 GiB and a missing `builderKeepStorageBytes` is the `keepStorageBytes`. A
+dry run decides and reports what a real run would remove and removes nothing. Each answer is
+qits-containers-service's report shape (`ImageGcResponse`, `VolumeGcResponse`,
+`BuildCacheGcResponse`) plus `scope` and `targetId`; reasons are `IN_USE`, `PROTECTED`, `PINNED`,
+`TOO_YOUNG`, `OUT_OF_SCOPE` kept and `DANGLING`, `UNPINNED` removed for images, and `IN_USE`,
+`NAMED`, `TOO_YOUNG`, `OUT_OF_SCOPE` kept and `ANONYMOUS_UNUSED` removed for volumes. Every
+listing and prune runs under 600 s; a listing docker did not answer whole is `FAILED` before
+anything is removed, a single refused removal is that item's `failed` row. qits-system records each
+on-demand run in the target's docker audit trail like the other `docker` ops.
 
 It reports an `inventory` at the greeting, around every convergence and whenever the periodic look
 sees a change; probes the agent logins on the credential volume (`loginState`) after every
@@ -1101,6 +1137,13 @@ where docker did not measure them (never 0), and for an owned volume `df -v` did
 120 s of its own (`ContainersTimeouts.VOLUME_USAGE`); a `df -v` that failed, timed out or passed the
 runner's stdout cap is `FAILED`, never a short list. `LIST_VOLUMES` itself is unchanged and never
 sizes anything. A runner before it refuses a `docker` frame that asks `VOLUME_SIZES`.
+
+qits-4261 adds, with no capability bump: the `docker` ops `GC_IMAGES`, `GC_VOLUMES` and
+`GC_BUILD_CACHE` (unnamed), whose request is the `docker` frame's new last key `gc` — a JSON object
+as a string, left out while null — and the `estate`'s new last key `hostCleanup` (`OWN` | `NODE`),
+left out while null. See "Host cleanup: the only node-wide removals". A runner before it refuses a
+`docker` frame with an op it does not know (qits-system answers 409: the runner is too old for host
+cleanup) and ignores `hostCleanup`.
 
 qits-3545 adds, with no capability bump: a lease entry's `repository` (`{projectId, name}`), left out
 while null and read as none when this version cannot read it (an estate never fails on it). A runner
