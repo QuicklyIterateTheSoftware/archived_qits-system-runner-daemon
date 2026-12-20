@@ -249,6 +249,8 @@ public final class SystemRunnerProtocol {
     public static final String WARM_IMAGES = "warmImages";
     // estate, qits-3371/qits-3372: the work keys of the volumes the target holds
     public static final String WORK_VOLUMES = "workVolumes";
+    // estate, qits-4261: the target's host-cleanup scope, OWN or NODE; left out while null
+    public static final String HOST_CLEANUP = "hostCleanup";
     // a lease entry
     public static final String LEASE_ID = "leaseId";
     public static final String SLOT_TYPE = "slotType";
@@ -356,6 +358,8 @@ public final class SystemRunnerProtocol {
     public static final String SINCE = "since";
     public static final String ARGV = "argv";
     public static final String TIMEOUT_SECONDS = "timeoutSeconds";
+    // docker, qits-4261: the GC_* ops' request, a JSON object as a string; left out while null
+    public static final String GC = "gc";
     // docker-result (REQUEST_ID and EXIT_CODE above)
     public static final String STATUS = "status";
     public static final String BODY = "body";

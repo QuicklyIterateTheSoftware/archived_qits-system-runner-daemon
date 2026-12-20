@@ -2,13 +2,21 @@ package eu.wohlben.qits.systemrunner.protocol;
 
 /**
  * What one {@link Docker} frame asks of the target's docker, spelled on the wire as the constant's
- * name. Every op is about the runner's own resources only — a container or volume carrying {@code
- * qits.system.runner=<targetId>}, a volume such a container mounts, or the runner's node mirror
- * (its container and volumes, under their derived names and the mirror's stamp label {@code
- * qits.system.runner.mirror}; qits-3677) — and one docker command each, except {@link
+ * name. Every op but the three host cleanups is about the runner's own resources only — a container
+ * or volume carrying {@code qits.system.runner=<targetId>}, a volume such a container mounts, or the
+ * runner's node mirror (its container and volumes, under their derived names and the mirror's stamp
+ * label {@code qits.system.runner.mirror}; qits-3677) — and one docker command each, except {@link
  * #DISK_USAGE}, which reads the node's totals, and {@link #VOLUME_SIZES}, which reads every volume's
- * size and answers only this target's; an op this version does not know is a refused frame,
- * never a guess.
+ * size and answers only this target's.
+ *
+ * <p><b>The host cleanups are the exception, and the only node-wide docker actions</b> beside the
+ * toolkit's dangling-image prune (qits-4261): {@link #GC_IMAGES}, {@link #GC_VOLUMES} and {@link
+ * #GC_BUILD_CACHE} decide over everything on the node, bounded by the target's host-cleanup scope
+ * ({@link Estate#hostCleanup()}): on {@code OWN} — the default — only dangling images and the build
+ * cache; on {@code NODE} also unused unpinned tagged images and anonymous unused volumes. Each
+ * takes its request as {@link Docker#gc()} and answers a JSON report.
+ *
+ * <p>An op this version does not know is a refused frame, never a guess.
  */
 public enum DockerOp {
   /**
@@ -61,13 +69,49 @@ public enum DockerOp {
    * and an answer docker did not give in full is {@code FAILED}, never a short list. {@code name} is
    * ignored.
    */
-  VOLUME_SIZES;
+  VOLUME_SIZES,
+  /**
+   * The image cleanup (qits-4261): every image on the node ({@code docker image ls --all}) against
+   * every image a container, running or stopped, names, decided by qits-containers-driver's {@code
+   * ImageKeepRules} — kept {@code IN_USE}, {@code PROTECTED} (what the runner's own estate, mirror,
+   * builder and process use), {@code PINNED} (the request's {@code keep} and {@code keepPrefixes})
+   * or {@code TOO_YOUNG} ({@code minAge}); removed {@code DANGLING} or {@code UNPINNED}, never
+   * forced. On an {@code OWN} target an {@code UNPINNED} image is kept {@code OUT_OF_SCOPE}.
+   * Answered in qits-containers' {@code ImageGcResponse} shape plus {@code scope} and {@code
+   * targetId}. {@code name} is ignored.
+   */
+  GC_IMAGES,
+  /**
+   * The volume cleanup (qits-4261): anonymous volumes — docker's 64-hex name or its {@code
+   * com.docker.volume.anonymous} label — no container mounts, older than {@code minAge}, removed
+   * {@code ANONYMOUS_UNUSED}; every other volume kept {@code IN_USE}, {@code NAMED} or {@code
+   * TOO_YOUNG}. On an {@code OWN} target nothing is removed: every volume is kept {@code
+   * OUT_OF_SCOPE}. Answered in qits-containers' {@code VolumeGcResponse} shape plus {@code scope}
+   * and {@code targetId}. {@code name} is ignored.
+   */
+  GC_VOLUMES,
+  /**
+   * The build-cache prune (qits-4261), on every target: docker's builder cache ({@code docker
+   * builder prune --all --force --keep-storage}) and the runner's own buildkitd's ({@code buildctl
+   * prune --keep-storage} inside it); on a {@code NODE} target also each {@code buildx_buildkit_*}
+   * builder's. Neither ever empties a cache. Answered in qits-containers' {@code
+   * BuildCacheGcResponse} shape plus {@code scope} and {@code targetId}. {@code name} is ignored.
+   */
+  GC_BUILD_CACHE;
+
+  /** Whether the op is one of the three host cleanups, which take {@link Docker#gc()}. */
+  public boolean cleanup() {
+    return this == GC_IMAGES || this == GC_VOLUMES || this == GC_BUILD_CACHE;
+  }
 
   /** Whether the op names one container or volume, so {@link Docker#name()} is required. */
   public boolean named() {
     return this != LIST_CONTAINERS
         && this != LIST_VOLUMES
         && this != DISK_USAGE
-        && this != VOLUME_SIZES;
+        && this != VOLUME_SIZES
+        && this != GC_IMAGES
+        && this != GC_VOLUMES
+        && this != GC_BUILD_CACHE;
   }
 }

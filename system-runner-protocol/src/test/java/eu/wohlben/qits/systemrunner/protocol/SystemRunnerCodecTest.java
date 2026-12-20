@@ -209,6 +209,10 @@ class SystemRunnerCodecTest {
         new Docker(
             R1, DockerOp.LOG_PAGE, LEASE_CONTAINER, null, "2026-12-07T16:00:00.1Z", null, null),
         new Docker(R1, DockerOp.EXEC, LEASE_CONTAINER, null, null, List.of("ls", "-la", "/"), 60),
+        new Docker(R1, DockerOp.GC_IMAGES, null, null, null, null, null, GC_IMAGES_BODY),
+        new Docker(R1, DockerOp.GC_VOLUMES, null, null, null, null, null, null),
+        new Docker(R1, DockerOp.GC_BUILD_CACHE, null, null, null, null, null, "{\"dryRun\":true}"),
+        new Estate(List.of(), List.of(), List.of(), List.of(), "NODE"),
         new DockerResult(R1, DockerStatus.OK, "[]", false, null, null),
         new DockerResult(R1, DockerStatus.OK, "total 0\n", true, 2, "ls: oops"),
         DockerResult.of(R1, DockerStatus.NOT_FOUND, "no container x of this target"),
@@ -1209,6 +1213,52 @@ class SystemRunnerCodecTest {
       wire.put("secretFiles", unreadable);
       assertMalformed(wire);
     }
+  }
+
+  private static final String GC_IMAGES_BODY =
+      "{\"dryRun\":false,\"minAge\":\"PT2H\",\"keep\":[\"a:1\"],\"keepPrefixes\":[\"qits/\"]}";
+
+  @Test
+  void theHostCleanupOpsAreUnnamedDockerOpsWhoseBodyIsSpelledLastAsAString() {
+    assertJson(
+        "{\"type\":\"docker\",\"requestId\":\""
+            + R1
+            + "\",\"op\":\"GC_IMAGES\",\"name\":null,\"tail\":null,\"since\":null,"
+            + "\"argv\":null,\"timeoutSeconds\":null,\"gc\":"
+            + "\"{\\\"dryRun\\\":false,\\\"minAge\\\":\\\"PT2H\\\",\\\"keep\\\":[\\\"a:1\\\"],"
+            + "\\\"keepPrefixes\\\":[\\\"qits/\\\"]}\"}",
+        new Docker(R1, DockerOp.GC_IMAGES, null, null, null, null, null, GC_IMAGES_BODY));
+    for (DockerOp op : List.of(DockerOp.GC_IMAGES, DockerOp.GC_VOLUMES, DockerOp.GC_BUILD_CACHE)) {
+      assertFalse(op.named(), op::name);
+    }
+    Docker decoded =
+        (Docker)
+            CODEC.decode(
+                CODEC.encode(
+                    new Docker(R1, DockerOp.GC_IMAGES, null, null, null, null, null, GC_IMAGES_BODY)));
+    assertEquals(GC_IMAGES_BODY, decoded.gc());
+  }
+
+  @Test
+  void aDockerFrameWithoutABodyLeavesTheKeyOutAndReadsAsNone() {
+    Map<String, Object> wire =
+        CODEC.encode(new Docker(R1, DockerOp.GC_VOLUMES, null, null, null, null, null));
+    assertFalse(wire.containsKey("gc"));
+    assertNull(((Docker) CODEC.decode(wire)).gc());
+  }
+
+  @Test
+  void anEstatesHostCleanupIsSpelledLastRoundTripsAndIsLeftOutWhileNull() {
+    assertJson(
+        "{\"type\":\"estate\",\"leases\":[],\"purges\":[],\"warmImages\":[],"
+            + "\"workVolumes\":[],\"hostCleanup\":\"NODE\"}",
+        new Estate(List.of(), List.of(), List.of(), List.of(), "NODE"));
+    Estate decoded =
+        (Estate) CODEC.decode(CODEC.encode(new Estate(List.of(), List.of(), List.of(), List.of(), "OWN")));
+    assertEquals("OWN", decoded.hostCleanup());
+    Map<String, Object> old = CODEC.encode(new Estate(List.of(), List.of()));
+    assertFalse(old.containsKey("hostCleanup"));
+    assertNull(((Estate) CODEC.decode(old)).hostCleanup());
   }
 
   @Test

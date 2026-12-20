@@ -89,6 +89,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.PURGES, new ArrayList<>(m.purges()));
         map.put(Field.WARM_IMAGES, new ArrayList<>(m.warmImages()));
         map.put(Field.WORK_VOLUMES, new ArrayList<>(m.workVolumes()));
+        putPresent(map, Field.HOST_CLEANUP, m.hostCleanup());
       }
       case ProbeLogin _ -> map.put(Field.TYPE, Type.PROBE_LOGIN);
       case HealthCheck m -> map.putAll(HealthWire.encodeCheck(m.requestId()));
@@ -115,6 +116,7 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
         map.put(Field.SINCE, m.since());
         map.put(Field.ARGV, m.argv() == null ? null : new ArrayList<>(m.argv()));
         map.put(Field.TIMEOUT_SECONDS, m.timeoutSeconds());
+        putPresent(map, Field.GC, m.gc());
       }
       case Exec m -> {
         map.put(Field.TYPE, Type.EXEC);
@@ -255,7 +257,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               entries(map),
               WireMaps.stringList(map, Field.PURGES),
               WireMaps.stringList(map, Field.WARM_IMAGES),
-              WireMaps.stringList(map, Field.WORK_VOLUMES));
+              WireMaps.stringList(map, Field.WORK_VOLUMES),
+              WireMaps.str(map, Field.HOST_CLEANUP));
       case Type.PROBE_LOGIN -> new ProbeLogin();
       case Type.HEALTH_CHECK -> new HealthCheck(HealthWire.decodeCheck(map));
       case Type.SIGN_IN ->
@@ -271,7 +274,8 @@ public final class SystemRunnerCodec implements DomainCodec<SystemRunnerMessage>
               integer(map, Field.TAIL),
               WireMaps.str(map, Field.SINCE),
               map.get(Field.ARGV) == null ? null : WireMaps.stringList(map, Field.ARGV),
-              integer(map, Field.TIMEOUT_SECONDS));
+              integer(map, Field.TIMEOUT_SECONDS),
+              WireMaps.str(map, Field.GC));
       case Type.EXEC ->
           new Exec(
               uuid(map, Field.REQUEST_ID),

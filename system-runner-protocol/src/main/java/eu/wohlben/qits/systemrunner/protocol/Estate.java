@@ -27,9 +27,17 @@ import java.util.List;
  *     the runner makes each one that is missing, so a volume held with no lease — a release
  *     request's — exists before its first lease. Absent reads as empty, which makes nothing; a
  *     volume still goes only on a {@code purges} entry
+ * @param hostCleanup the target's host-cleanup scope (qits-4261): {@code NODE} lets the runner's
+ *     cleanups remove unused tagged images (on demand only) and anonymous unused volumes node-wide;
+ *     {@code OWN} — and null, absent or any other value — keeps them to dangling images and the
+ *     build cache. The runner keeps the latest estate's. Left out of the frame while null
  */
 public record Estate(
-    List<LeaseEntry> leases, List<String> purges, List<String> warmImages, List<String> workVolumes)
+    List<LeaseEntry> leases,
+    List<String> purges,
+    List<String> warmImages,
+    List<String> workVolumes,
+    String hostCleanup)
     implements SystemRunnerMessage {
 
   public Estate {
@@ -39,13 +47,22 @@ public record Estate(
     workVolumes = workVolumes == null ? List.of() : List.copyOf(workVolumes);
   }
 
+  /** An estate that names no host-cleanup scope: what every server before qits-4261 sends. */
+  public Estate(
+      List<LeaseEntry> leases,
+      List<String> purges,
+      List<String> warmImages,
+      List<String> workVolumes) {
+    this(leases, purges, warmImages, workVolumes, null);
+  }
+
   /** An estate that names no work volume to hold: what every server before qits-3371 sends. */
   public Estate(List<LeaseEntry> leases, List<String> purges, List<String> warmImages) {
-    this(leases, purges, warmImages, List.of());
+    this(leases, purges, warmImages, List.of(), null);
   }
 
   /** An estate that names no image to keep warm: what every server before qits-1692 sends. */
   public Estate(List<LeaseEntry> leases, List<String> purges) {
-    this(leases, purges, List.of(), List.of());
+    this(leases, purges, List.of(), List.of(), null);
   }
 }
