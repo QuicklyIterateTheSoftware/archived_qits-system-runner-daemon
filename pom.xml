@@ -53,7 +53,7 @@
              brings transitively. Pinned here, overriding the kit's, and added as an explicit test
              dependency in system-runner so this version wins resolution; moved by the maintenance
              bump like any other released pin. -->
-        <qits.observability-golden-masters.version>2026.1220.152522</qits.observability-golden-masters.version>
+        <qits.observability-golden-masters.version>2026.1220.160711</qits.observability-golden-masters.version>
 
         <!-- qits-system-service, the register host: its recordings of the register door's states
              "an unregistered runner" and "a registered runner", which ToolkitPactTest pacts the
