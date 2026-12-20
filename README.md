@@ -704,7 +704,7 @@ the running leases by their label.
 | the runner | `qits-system-runner-<id8>-<version>` | `qits.system.runner.process=<id>`, `qits.system.runner.version=<version>` |
 | its state | volume `qits-system-runner-state-<id8>` | — |
 | a lease | container `qits-system-runner-lease-<leaseId>-<id8>` | `qits.system.runner=<id>`, `qits.system.runner.lease=<leaseId>`, `qits.system.runner.slot-type=<type>`, `qits.system.runner.spec-hash=<hash>`, `qits.system.runner.mounts=<hash of its volumes>` |
-| a work volume | `qits-system-runner-work-<workKey>-<id8>` (`ws-<rowId>` / `desk-<deskId>` / `agent-<agentId>` / `rel-<request>`), made for a lease or from `estate.workVolumes` | `qits.system.runner=<id>`, `qits.system.runner.work-key=<workKey>` |
+| a work volume | `qits-system-runner-work-<workKey>-<id8>` (`ws-<rowId>` / `desk-<deskId>` / `rel-<request>`), made for a lease or from `estate.workVolumes` | `qits.system.runner=<id>`, `qits.system.runner.work-key=<workKey>` |
 | the credential volume | `QITS_SYSTEM_RUNNER_CREDENTIAL_VOLUME` (external: must exist, never created or removed), else `qits-system-runner-dot-claude-<id8>`, created at the `Ack` | `qits.system.runner=<id>` (external: none) |
 | the agent caches | `…_M2_VOLUME` / `…_PNPM_VOLUME`, else `qits-system-runner-m2-<id8>` / `qits-system-runner-pnpm-<id8>` | as the credential volume |
 | the login probe | container `qits-system-runner-login-probe-<id8>` (`--rm`) | `qits.system.runner=<id>` |
@@ -999,7 +999,7 @@ frames are this repository's (`SystemRunnerCodec`).
 
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
              slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
-    ack{capabilityVersion, slots, slotImages{workspace, desk, agent?, release?}, probeImage, registryMirrors,
+    ack{capabilityVersion, slots, slotImages{workspace, desk, release?}, probeImage, registryMirrors,
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
                     eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?,
                     goModulePrefix?},
