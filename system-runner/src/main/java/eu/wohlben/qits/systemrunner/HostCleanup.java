@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
 
 /**
  * The host cleanups (qits-4261): the {@code GC_IMAGES}, {@code GC_VOLUMES} and {@code
- * GC_BUILD_CACHE} docker ops and the scheduled {@link HostCleanupPass}. What qits-containers-service
+ * GC_BUILD_CACHE} docker ops and the scheduled {@link HostCleanupPass}. What the retired qits-containers-service
  * did for the platform host alone ({@code POST /containers/api/gc/{images,volumes,build-cache}}),
  * on every target's own node, with its decisions and its report shapes.
  *

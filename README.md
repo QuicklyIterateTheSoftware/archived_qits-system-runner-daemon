@@ -122,7 +122,7 @@ report at DEBUG).
 is PT6H for images and PT1H for volumes (`PT0S` protects nothing by age); a missing
 `keepStorageBytes` is 10 GiB and a missing `builderKeepStorageBytes` is the `keepStorageBytes`. A
 dry run decides and reports what a real run would remove and removes nothing. Each answer is
-qits-containers-service's report shape (`ImageGcResponse`, `VolumeGcResponse`,
+the report shape the retired qits-containers-service used (`ImageGcResponse`, `VolumeGcResponse`,
 `BuildCacheGcResponse`) plus `scope` and `targetId`; reasons are `IN_USE`, `PROTECTED`, `PINNED`,
 `TOO_YOUNG`, `OUT_OF_SCOPE` kept and `DANGLING`, `UNPINNED` removed for images, and `IN_USE`,
 `NAMED`, `TOO_YOUNG`, `OUT_OF_SCOPE` kept and `ANONYMOUS_UNUSED` removed for volumes. Every
