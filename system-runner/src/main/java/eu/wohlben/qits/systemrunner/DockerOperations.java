@@ -70,6 +70,10 @@ import org.jboss.logging.Logger;
  * {@code FAILED}: a short list would read as volumes that hold nothing. A separate op, so the plain
  * listing stays as fast as it was.
  *
+ * <p><b>The host cleanups</b> ({@code GC_IMAGES}, {@code GC_VOLUMES}, {@code GC_BUILD_CACHE},
+ * qits-4261) are the one exception to "this target's own": node-wide, decided and bounded by
+ * {@link HostCleanup} under the target's host-cleanup scope, each answered as its JSON report.
+ *
  * <p><b>A volume is also owned by being mounted.</b> A lease adopted from the retired
  * qits-workspaces-runner mounts volumes under that runner's names ({@code
  * qits-workspaces-runner-ws-5053-8d45fd1d}) and without the owner label. Such a volume counts as
@@ -128,6 +132,9 @@ final class DockerOperations {
   private final String targetId;
   private final DockerCommand docker;
 
+  /** The three node-wide cleanups (qits-4261), under the target's host-cleanup scope. */
+  private final HostCleanup cleanup;
+
   /** {@code qits.system.runner.mirror}: the node mirror's stamp label, never the owner label. */
   private final String mirrorLabel;
 
@@ -138,6 +145,12 @@ final class DockerOperations {
   private final Set<String> mirrorVolumes;
 
   DockerOperations(RunnerIdentity identity, String targetId, DockerCommand docker) {
+    this(identity, targetId, docker, HostCleanup.ownOnly(targetId, docker));
+  }
+
+  DockerOperations(
+      RunnerIdentity identity, String targetId, DockerCommand docker, HostCleanup cleanup) {
+    this.cleanup = cleanup;
     this.identity = identity;
     this.targetId = targetId;
     this.docker = docker;
@@ -165,6 +178,9 @@ final class DockerOperations {
         case LOG_PAGE -> logPage(request);
         case DISK_USAGE -> diskUsage(request.requestId());
         case VOLUME_SIZES -> volumeSizes(request.requestId());
+        case GC_IMAGES -> cleanup(request, cleanup.images(request.gc()));
+        case GC_VOLUMES -> cleanup(request, cleanup.volumes(request.gc()));
+        case GC_BUILD_CACHE -> cleanup(request, cleanup.buildCache(request.gc()));
       };
     } catch (RuntimeException e) {
       LOG.warnf("system-runner's docker %s of %s failed: %s", request.op(), request.name(), e);
@@ -406,6 +422,25 @@ final class DockerOperations {
   /** Docker's measure, or null for {@link VolumeUsage#UNKNOWN}: unmeasured is never 0. */
   private static Long measuredOrNull(long value) {
     return value == VolumeUsage.UNKNOWN ? null : value;
+  }
+
+  /**
+   * A host cleanup's answer (qits-4261): its report as the body, a malformed request {@code
+   * REFUSED}, a listing docker did not answer whole {@code FAILED}. Logged with its counts either
+   * way: these are the runner's node-wide removals.
+   */
+  private DockerResult cleanup(Docker request, HostCleanup.Report report) {
+    if (report.refused()) {
+      return refused(request.requestId(), report.failure());
+    }
+    if (!report.isOk()) {
+      LOG.warnf("system-runner's docker %s failed: %s", request.op(), report.failure());
+      return failed(request.requestId(), "docker " + request.op() + " failed: " + report.failure());
+    }
+    LOG.infof(
+        "system-runner's docker %s, asked by its host: %s",
+        request.op(), HostCleanupPass.summary(report.body()));
+    return ok(request.requestId(), report.body().encode());
   }
 
   // --- one container -----------------------------------------------------------------------------

@@ -287,6 +287,33 @@ class LeaseImagesPassTest {
     assertTrue(scope.keep().contains(WS_IMAGE), scope::toString);
   }
 
+  @Test
+  void theHostCleanupScopeIsTheLatestEstatesAndOwnBeforeOneOrForAnUnknownValue() throws Exception {
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+          }
+        };
+    start();
+    awaitTrue(() -> host.all(Inventory.class).size() >= 1);
+    assertEquals(HostCleanup.Scope.OWN, domain.hostCleanupScope());
+
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of(), "NODE"));
+    awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.NODE);
+    assertTrue(domain.protectedImages().contains(WS_IMAGE), domain.protectedImages()::toString);
+    assertTrue(
+        domain.housekeeping().stream().anyMatch(p -> p instanceof HostCleanupPass),
+        "the host cleanup runs as a domain pass");
+
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of(), "SOMETHING-NEW"));
+    awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.OWN);
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of(), "NODE"));
+    awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.NODE);
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> domain.hostCleanupScope() == HostCleanup.Scope.OWN);
+  }
+
   private static String id(char c) {
     return "sha256:" + String.valueOf(c).repeat(64);
   }

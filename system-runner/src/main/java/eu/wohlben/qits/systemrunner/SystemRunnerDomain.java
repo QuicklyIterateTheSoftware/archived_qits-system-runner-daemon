@@ -218,6 +218,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final ThreadPoolExecutor dockerWork;
 
   private final DockerOperations dockerOps;
+
+  /** The host cleanups (qits-4261): the GC docker ops and {@link HostCleanupPass}. */
+  private final HostCleanup hostCleanup;
   private final ReleaseWork releaseWork;
   private final LeaseExecs execs;
 
@@ -727,7 +730,20 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             ImagePulls.FIRST_PULL_RETRY,
             ImagePulls.MAX_PULL_RETRY);
     this.dockerWork = daemonPool("system-runner-docker", DOCKER_THREADS);
-    this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker);
+    this.hostCleanup =
+        new HostCleanup(
+            settings.runnerId(),
+            docker,
+            this::hostCleanupScope,
+            this::protectedImages,
+            () -> {
+              BuildPlane plane = buildPlane;
+              return plane == null
+                  ? Optional.empty()
+                  : plane.builderId().map(id -> plane.names().builder());
+            },
+            clock);
+    this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker, hostCleanup);
     this.releaseWork =
         new ReleaseWork(
             identity, settings.runnerId(), docker, volumes, selfImage);
@@ -1367,10 +1383,34 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     return buildPlane;
   }
 
-  /** The old lease images, after the toolkit's own passes. */
+  /** The old lease images, then the host cleanup's scheduled subset, after the toolkit's passes. */
   @Override
   public List<HousekeepingPass> housekeeping() {
-    return List.of(new LeaseImagesPass(this::imageScope, docker));
+    return List.of(
+        new LeaseImagesPass(this::imageScope, docker), new HostCleanupPass(hostCleanup));
+  }
+
+  /**
+   * The target's host-cleanup scope (qits-4261): the latest estate's {@code hostCleanup}; {@code
+   * OWN} before one has arrived, and for a value this version does not know.
+   */
+  HostCleanup.Scope hostCleanupScope() {
+    Estate e = estate;
+    return HostCleanup.Scope.of(e == null ? null : e.hostCleanup());
+  }
+
+  /**
+   * What the host image cleanup keeps {@code PROTECTED}: what {@link LeaseImagesPass} keeps — the
+   * current images, the mirror's and the runner's own — and the builder's image.
+   */
+  Set<String> protectedImages() {
+    Set<String> images = new LinkedHashSet<>(imageScope().keep());
+    selfImage.get().ifPresent(images::add);
+    BuildPlane plane = buildPlane;
+    if (plane != null && plane.image() != null) {
+      images.add(plane.image());
+    }
+    return images;
   }
 
   /**
