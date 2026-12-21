@@ -186,6 +186,21 @@ final class LeaseLauncher {
    */
   private final Map<String, AppliedMemory> appliedMemory = new ConcurrentHashMap<>();
 
+  /** Whether a container's memory limit may go down now ({@link LeaseExecs#shrinkWaits}). */
+  @FunctionalInterface
+  interface ShrinkCheck {
+    /** Why {@code container} may not be limited to {@code wanted} bytes now; empty: it may. */
+    Optional<String> waits(String container, long wanted);
+  }
+
+  private final ShrinkCheck shrinkCheck;
+
+  /** The attempt at a held shrink that is warned of: at the look's 15 s, most of a minute. */
+  static final int SHRINK_WARN_ATTEMPT = 4;
+
+  /** Per lease whose smaller limit waits (qits-4348), how often it was tried. */
+  private final Map<String, Integer> heldShrinks = new ConcurrentHashMap<>();
+
   /** The node's kvm device (qits-4172), asked at the create of a lease that requires it. */
   private final KvmProbe kvm;
 
@@ -206,7 +221,9 @@ final class LeaseLauncher {
       ReleaseWork releaseWork,
       NodeGitObjectsView nodeGit,
       UserNamespaceProfile userNamespaces,
-      KvmProbe kvm) {
+      KvmProbe kvm,
+      ShrinkCheck shrinkCheck) {
+    this.shrinkCheck = shrinkCheck;
     this.kvm = kvm;
     this.userNamespaces = userNamespaces;
     this.releaseWork = releaseWork;
@@ -269,11 +286,37 @@ final class LeaseLauncher {
   /** Forgets the applied memory of every lease not in {@code leaseIds} (qits-3983). */
   void retainAppliedMemory(Set<String> leaseIds) {
     appliedMemory.keySet().retainAll(leaseIds);
+    heldShrinks.keySet().retainAll(leaseIds);
   }
 
   /** Records that docker holds the entry's container at the entry's memory (qits-3983). */
   private void applied(LeaseEntry entry, long bytes) {
     appliedMemory.put(entry.leaseId(), new AppliedMemory(entry.memoryGeneration(), bytes));
+    heldShrinks.remove(entry.leaseId());
+  }
+
+  /** The leases whose smaller memory limit waits (qits-4348). */
+  Set<String> heldShrinks() {
+    return Set.copyOf(heldShrinks.keySet());
+  }
+
+  /**
+   * Tries the entry's memory again on its running container (qits-4348), and nothing else of the
+   * entry: another spec is the estate's convergence's. Never throws.
+   */
+  void retryShrink(LeaseEntry entry) {
+    try {
+      String name = names.container(entry.leaseId());
+      Optional<LeaseContainers.Seen> seen = containers.inspect(name);
+      if (seen.isPresent() && seen.get().running()) {
+        resize(entry, seen.get(), name);
+      } else {
+        heldShrinks.remove(entry.leaseId());
+      }
+    } catch (RuntimeException e) {
+      LOG.debugf(
+          "system-runner could not retry lease %s's memory: %s", entry.leaseId(), e.getMessage());
+    }
   }
 
   /** Bring the node to the entry's desired state. Never throws: a failure is the outcome's. */
@@ -335,6 +378,7 @@ final class LeaseLauncher {
         return failed(leaseId, gone.get());
       }
       appliedMemory.remove(leaseId);
+      heldShrinks.remove(leaseId);
       LOG.infof("system-runner recreates lease %s: %s", leaseId, why(entry, seen.get(), mounts));
     } else if (entry.adopt() != null) {
       Optional<String> adopted = takeOver(leaseId, entry.adopt(), driver, deadline);
@@ -356,6 +400,12 @@ final class LeaseLauncher {
    * memory — the update came back ok, or the limit already was it — and only then (qits-3983); a
    * failed update records nothing, so the inventory keeps the generation it had, and only while
    * the container's limit is still that generation's.
+   *
+   * <p><b>A smaller limit waits</b> while {@link ShrinkCheck} names a reason (qits-4348): the
+   * kernel kills processes inside the {@code docker update} itself when the new limit is below
+   * what it can reclaim. The container keeps the limit it has, the inventory reports that limit
+   * and its older generation, and the shrink is tried again at every look and convergence. A
+   * larger limit never waits.
    */
   private void resize(LeaseEntry entry, LeaseContainers.Seen seen, String name) {
     Long wanted = bytes(entry.memory());
@@ -365,6 +415,15 @@ final class LeaseLauncher {
     if (wanted.equals(seen.memoryBytes())) {
       applied(entry, wanted);
       return;
+    }
+    if (seen.memoryBytes() == null || wanted < seen.memoryBytes()) {
+      Optional<String> waits = shrinkCheck.waits(name, wanted);
+      if (waits.isPresent()) {
+        holdShrink(entry, seen, waits.get());
+        return;
+      }
+    } else {
+      heldShrinks.remove(entry.leaseId());
     }
     RunnerDocker.Result updated =
         docker.run(DockerArgv.updateMemory(docker.binary(), name, wanted, wanted * 2));
@@ -378,6 +437,21 @@ final class LeaseLauncher {
           "system-runner could not set lease %s's memory to %s: %s",
           entry.leaseId(), entry.memory(), brief(updated.detail()));
     }
+  }
+
+  /** Logs a shrink that waits: at its first attempt, and once as a warning when it goes on. */
+  private void holdShrink(LeaseEntry entry, LeaseContainers.Seen seen, String why) {
+    int attempt = heldShrinks.merge(entry.leaseId(), 1, Integer::sum);
+    if (attempt != 1 && attempt != SHRINK_WARN_ATTEMPT) {
+      return;
+    }
+    LOG.logf(
+        attempt == 1 ? Logger.Level.INFO : Logger.Level.WARN,
+        "system-runner keeps lease %s's memory at %s bytes and does not set %s yet: %s",
+        entry.leaseId(),
+        seen.memoryBytes(),
+        entry.memory(),
+        why);
   }
 
   /**
@@ -508,6 +582,7 @@ final class LeaseLauncher {
     try {
       if (containers.inspect(name).isEmpty()) {
         appliedMemory.remove(leaseId);
+      heldShrinks.remove(leaseId);
         return Outcome.of(LeaseState.ENDED);
       }
     } catch (RuntimeException e) {

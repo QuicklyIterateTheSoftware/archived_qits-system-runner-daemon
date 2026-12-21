@@ -106,6 +106,12 @@ final class LeaseExecs {
   /** How long a cancel waits after TERM before it sends KILL. */
   static final int CANCEL_GRACE_SECONDS = 10;
 
+  /** How long a cancel waits after KILL for the processes to be gone (qits-4348). */
+  static final int CANCEL_SETTLE_SECONDS = 5;
+
+  /** The container's own cgroup v2 directory, as a process in it sees it. */
+  static final String CGROUP = "/sys/fs/cgroup";
+
   /** An exec id: a word that can be a directory name. */
   static final Pattern EXEC_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
 
@@ -273,26 +279,141 @@ final class LeaseExecs {
       """;
 
   /**
-   * {@code sh -c CANCEL qits-exec <dir> <grace> <secrets dir>}, as the command's user: mark it
-   * cancelled, TERM its process group, wait up to {@code grace} seconds, then KILL. Nothing when it
-   * already ended. Its secret files (qits-3510) are removed whatever it found: a KILL leaves {@link
-   * #INNER} no chance to. Exit 3 when there is no such command.
+   * The shell function both {@link #CANCEL} and {@link #SHRINK} find a command's processes with
+   * (qits-4348). {@code scan} reads {@code /proc} once: {@code known} — {@code " <pid>:<start
+   * time> "}… — becomes the live processes that were in it, are in the process group or session
+   * {@code lead}, or descend from one of those, and {@code out} those of them outside the group.
+   * So a child that made a session of its own (a browser a test runner starts) is found while its
+   * parent lives, and kept once found. One that left the group, and whose parent ended before any
+   * scan, is not: the memory {@link #SHRINK} reads still counts it. A zombie holds no memory and
+   * is not counted, unless other threads of it live. Shell builtins only, as the image may have
+   * no more.
+   */
+  private static final String SCAN =
+      """
+      scan() {
+        rp=') '; all=
+        for f in /proc/[0-9]*/stat; do
+          { read -r l < "$f"; } 2>/dev/null || continue
+          f=${f#/proc/}
+          set -- ${l##*"$rp"}
+          case $1 in Z|X) [ "${18:-0}" -gt 1 ] || continue ;; esac
+          all="$all ${f%/stat}:$2:$3:$4:${20}"
+        done
+        was=$known; known=' '; more=1
+        while [ -n "$more" ]; do
+          more=
+          for e in $all; do
+            q=${e%%:*}; t=${e##*:}; r=${e#*:}
+            pp=${r%%:*}; r=${r#*:}; pg=${r%%:*}; r=${r#*:}; ss=${r%%:*}
+            case $known in *" $q:$t "*) continue ;; esac
+            if [ "$pg" != "$lead" ] && [ "$ss" != "$lead" ]; then
+              case $was in
+                *" $q:$t "*) ;;
+                *) case $known in *" $pp:"*) ;; *) continue ;; esac ;;
+              esac
+            fi
+            known="$known$q:$t "; more=1
+          done
+        done
+        out=
+        for e in $all; do
+          q=${e%%:*}; r=${e#*:}; r=${r#*:}
+          case $known in *" $q:${e##*:} "*) [ "${r%%:*}" = "$lead" ] || out="$out $q" ;; esac
+        done
+      }
+      """;
+
+  /**
+   * {@code sh -c CANCEL qits-exec <dir> <grace> <secrets dir> <settle>}, as the command's user:
+   * mark it cancelled, TERM its process group and every descendant outside it ({@link #SCAN}),
+   * wait up to {@code grace} seconds, then KILL what is left and wait up to {@code settle} seconds
+   * for it to be gone (qits-4348): a killed process frees its memory only as it exits. The
+   * processes are noted in {@code procs} before the first signal, so that {@link #SHRINK} still
+   * knows them once their parent is dead; {@code gone} is made when none is left, else {@code left
+   * <count>} is printed. Nothing when it already ended. Its secret files (qits-3510) are removed
+   * whatever it found: a KILL leaves {@link #INNER} no chance to. Exit 3 when there is no such
+   * command.
    */
   static final String CANCEL =
-      """
-      d=$1; s=$3
+      SCAN
+          + """
+      d=$1; grace=$2; s=$3; settle=$4
       [ -d "$d" ] || exit 3
       trap 'rm -rf -- "$s"' EXIT
       [ -f "$d/exit" ] && exit 0
       [ -f "$d/pid" ] || exit 0
-      pid=$(cat "$d/pid")
+      lead=$(cat "$d/pid")
       : > "$d/cancelled"
-      kill -s TERM -- "-$pid" 2>/dev/null
+      known=' '
+      [ -f "$d/procs" ] && read -r known < "$d/procs" && known=" $known "
+      note() { scan; echo "$known" > "$d/procs.tmp" && mv "$d/procs.tmp" "$d/procs"; }
+      send() {
+        kill -s "$1" -- "-$lead" 2>/dev/null
+        for q in $out; do kill -s "$1" "$q" 2>/dev/null; done
+      }
+      note
+      send TERM
       i=0
-      while kill -0 -- "-$pid" 2>/dev/null && [ "$i" -lt "$2" ]; do sleep 1; i=$((i+1)); done
-      kill -s KILL -- "-$pid" 2>/dev/null
-      kill -s KILL "$pid" 2>/dev/null
+      while note; [ "$known" != ' ' ] && [ "$i" -lt "$grace" ]; do sleep 1; i=$((i+1)); done
+      if [ "$known" != ' ' ]; then
+        send KILL
+        sleep 0.1 2>/dev/null || sleep 1
+        i=0
+        while note; [ "$known" != ' ' ] && [ "$i" -lt "$settle" ]; do
+          send KILL; sleep 1; i=$((i+1))
+        done
+      fi
+      if [ "$known" = ' ' ]; then
+        : > "$d/gone"
+      else
+        set -- $known
+        echo "left $#"
+      fi
       exit 0
+      """;
+
+  /**
+   * {@code sh -c SHRINK qits-exec <prefix> <cgroup>} (qits-4348): what a smaller memory limit
+   * waits for. One {@code left <id> <count>} line per cancelled command with live processes — read
+   * from the files, so a runner that restarted since the cancel still knows — then {@code need
+   * <bytes>}, the container's memory the kernel cannot simply drop: all of {@code memory.current}
+   * but the clean page cache and the reclaimable slab, so a tmpfs file and a page not yet written
+   * back count. No {@code need} line without cgroup v2's files. {@code done} last: without it the
+   * look failed.
+   */
+  static final String SHRINK =
+      SCAN
+          + """
+      p=$1; cg=$2
+      for m in "$p"*/cancelled; do
+        d=${m%/cancelled}
+        [ -f "$m" ] && [ ! -f "$d/gone" ] && [ -f "$d/pid" ] || continue
+        read -r lead _ < "$d/pid"
+        known=' '
+        [ -f "$d/procs" ] && read -r known < "$d/procs" && known=" $known "
+        scan
+        if [ "$known" = ' ' ]; then : > "$d/gone"; continue; fi
+        set -- $known
+        echo "left ${d#"$p"} $#"
+      done
+      if [ -r "$cg/memory.current" ] && [ -r "$cg/memory.stat" ]; then
+        read -r cur < "$cg/memory.current"
+        file=0; unwritten=0; slab=0
+        while read -r k v; do
+          case $k in
+            active_file|inactive_file) file=$((file + v)) ;;
+            file_dirty|file_writeback) unwritten=$((unwritten + v)) ;;
+            slab_reclaimable) slab=$v ;;
+          esac
+        done < "$cg/memory.stat"
+        clean=$((file - unwritten))
+        [ "$clean" -gt 0 ] || clean=0
+        need=$((cur - clean - slab))
+        [ "$need" -gt 0 ] || need=0
+        echo "need $need"
+      fi
+      echo done
       """;
 
   /**
@@ -366,6 +487,9 @@ final class LeaseExecs {
 
   /** The prefix of the commands' secret directories (qits-3510); {@link #SHM} but in a suite. */
   private volatile String shm = SHM;
+
+  /** Where {@link #SHRINK} reads the container's memory; {@link #CGROUP} but in a suite. */
+  private volatile String cgroup = CGROUP;
 
   /** Why a release command waits for the node mirror now; empty: it may start (qits-3986). */
   private volatile Supplier<Optional<String>> mirrorWaits = Optional::empty;
@@ -460,6 +584,12 @@ final class LeaseExecs {
   /** These commands with their secret directories under {@code prefix}: a suite's. */
   LeaseExecs shm(String prefix) {
     this.shm = prefix;
+    return this;
+  }
+
+  /** These commands reading the container's memory under {@code dir}: a suite's. */
+  LeaseExecs cgroup(String dir) {
+    this.cgroup = dir;
     return this;
   }
 
@@ -957,8 +1087,9 @@ final class LeaseExecs {
                     "qits-exec",
                     dir(request.execId()),
                     Integer.toString(CANCEL_GRACE_SECONDS),
-                    secretsDir(request.execId()))),
-            docker.deadline().plusSeconds(CANCEL_GRACE_SECONDS));
+                    secretsDir(request.execId()),
+                    Integer.toString(CANCEL_SETTLE_SECONDS))),
+            docker.deadline().plusSeconds(CANCEL_GRACE_SECONDS + CANCEL_SETTLE_SECONDS));
     if (ran.exitCode() == 3) {
       return noSuchExec(request);
     }
@@ -966,9 +1097,47 @@ final class LeaseExecs {
       return failed(request, "the command was not cancelled: " + ran.detail());
     }
     LOG.infof("system-runner cancelled exec %s in lease %s", request.execId(), request.leaseId());
+    String said = ran.stdout() == null ? "" : ran.stdout().strip();
+    if (said.startsWith("left ")) {
+      LOG.warnf(
+          "system-runner cancelled exec %s in lease %s, but %s of its processes outlived the kill:"
+              + " the lease keeps its memory until they are gone",
+          request.execId(), request.leaseId(), said.substring("left ".length()));
+    }
     ExecResult states = states(request, container, List.of(request.execId()));
     return new ExecResult(
         request.requestId(), states.status(), states.detail(), "", null, false, states.execs());
+  }
+
+  /**
+   * Why {@code container}'s memory limit may not go down to {@code wanted} bytes now, or empty when
+   * it may (qits-4348): a cancelled command still has processes, or the memory in use that the
+   * kernel cannot drop is more than that — whoever holds it. The kernel kills processes at once
+   * when a limit is set below what it can reclaim. A look that fails is a reason too. Without
+   * cgroup v2's files only the processes decide.
+   */
+  Optional<String> shrinkWaits(String container, long wanted) {
+    RunnerDocker.Result ran =
+        docker.run(
+            execArgv(
+                container, false, List.of("sh", "-c", SHRINK, "qits-exec", base, cgroup)),
+            docker.deadline());
+    List<String> lines =
+        ran.stdout() == null ? List.of() : ran.stdout().lines().map(String::strip).toList();
+    if (!ran.ok() || !lines.contains("done")) {
+      return Optional.of("what runs in it could not be read: " + LeaseLauncher.brief(ran.detail()));
+    }
+    for (String line : lines) {
+      String[] f = line.split(" ");
+      if (f[0].equals("left") && f.length == 3) {
+        return Optional.of("cancelled exec " + f[1] + " still has " + f[2] + " process(es)");
+      }
+      Long need = f[0].equals("need") && f.length == 2 ? longNumber(f[1]) : null;
+      if (need != null && need > wanted) {
+        return Optional.of(need + " bytes in use cannot be reclaimed");
+      }
+    }
+    return Optional.empty();
   }
 
   /**

@@ -28,6 +28,7 @@ import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.Estate;
 import eu.wohlben.qits.systemrunner.protocol.Exec;
 import eu.wohlben.qits.systemrunner.protocol.ExecExited;
+import eu.wohlben.qits.systemrunner.protocol.ExecOp;
 import eu.wohlben.qits.systemrunner.protocol.ExecReport;
 import eu.wohlben.qits.systemrunner.protocol.ExecResult;
 import eu.wohlben.qits.systemrunner.protocol.HealthCheck;
@@ -837,7 +838,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             releaseWork,
             new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()),
             new UserNamespaceProfile(settings.stateDir()),
-            () -> kvmProbe.probe());
+            () -> kvmProbe.probe(),
+            execs::shrinkWaits);
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -2070,13 +2072,17 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     try {
       dockerWork.execute(
-          () ->
-              sendExec(
-                  session,
-                  closing
-                      ? ExecResult.of(
-                          request.requestId(), DockerStatus.FAILED, "the runner is stopping")
-                      : execs.answer(request)));
+          () -> {
+            sendExec(
+                session,
+                closing
+                    ? ExecResult.of(
+                        request.requestId(), DockerStatus.FAILED, "the runner is stopping")
+                    : execs.answer(request));
+            if (request.op() == ExecOp.CANCEL && !closing) {
+              retryShrinksSoon();
+            }
+          });
     } catch (RejectedExecutionException stopping) {
       sendExec(
           session,
@@ -2274,11 +2280,52 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     try {
+      retryShrinks();
       look(s, false);
     } catch (RuntimeException e) {
       LOG.debugf("system-runner's look failed: %s", e.getMessage());
     } finally {
       converging.unlock();
+    }
+  }
+
+  /**
+   * Under {@link #converging}: every smaller memory limit that waited (qits-4348) tried again, as
+   * the latest estate has it.
+   */
+  private void retryShrinks() {
+    for (String leaseId : launcher.heldShrinks()) {
+      entryOf(leaseId)
+          .filter(entry -> entry.desired() == DesiredState.RUNNING)
+          .ifPresent(launcher::retryShrink);
+    }
+  }
+
+  /**
+   * After a cancel ended: a shrink that came while the command was being stopped is applied now
+   * rather than at the next look (qits-4348). On the re-convergence thread, as it waits for the
+   * converge lock.
+   */
+  private void retryShrinksSoon() {
+    if (launcher.heldShrinks().isEmpty()) {
+      return;
+    }
+    try {
+      reconvergeWork.execute(
+          () -> {
+            converging.lock();
+            try {
+              RunnerSession s = session;
+              if (s != null && live && !decommissioning && !closing) {
+                retryShrinks();
+                look(s, false);
+              }
+            } finally {
+              converging.unlock();
+            }
+          });
+    } catch (RejectedExecutionException stopping) {
+      LOG.debugf("system-runner stops: no shrink is tried again");
     }
   }
 

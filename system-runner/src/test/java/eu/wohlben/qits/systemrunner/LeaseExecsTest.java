@@ -98,13 +98,19 @@ class LeaseExecsTest {
             done
             shift
             printf '%%s %%s\n' "$u" "$*" >> "%3$s"
+            # a node whose processes no signal ends: the scripts' kill is one that does nothing
+            if [ -f "%5$s" ]; then
+              script=$3; shift 3
+              set -- sh -c "kill() { :; }
+            $script" "$@"
+            fi
             case "$*" in *"for id in"*) [ -f "%4$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
             exec env -i PATH="$PATH" "$@" ;;
           inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
         exit 0
         """
-            .formatted(fail, inspect, calls, failStates));
+            .formatted(fail, inspect, calls, failStates, dir.resolve("immortal")));
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwx------"));
     running(L1);
     RunnerDocker runner = new RunnerDocker(IDENTITY, docker.toString(), Duration.ofSeconds(20));
@@ -119,6 +125,7 @@ class LeaseExecsTest {
             base);
     shmRoot = Files.createTempDirectory(Path.of("/dev/shm"), "qits-exec-test-");
     execs.shm(shmRoot.resolve("x.").toString());
+    execs.cgroup(dir.resolve("no-cgroup").toString());
   }
 
   @AfterEach
@@ -689,6 +696,118 @@ class LeaseExecsTest {
 
     ExecResult again = ask(ExecOp.CANCEL, "e3", null, null, null, null);
     assertEquals(ExecState.CANCELLED, again.execs().getFirst().state(), "idempotent");
+  }
+
+  // ---- what a smaller memory limit waits for (qits-4348) ----------------------------------------
+
+  private static final long IDLE = 128L << 20;
+
+  private Optional<String> waits() {
+    return execs.shrinkWaits("c1", IDLE);
+  }
+
+  private long pidIn(Path file) throws Exception {
+    awaitTrue(() -> file.toFile().length() > 0);
+    return Long.parseLong(Files.readString(file).strip());
+  }
+
+  private static boolean alive(long pid) {
+    return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+  }
+
+  @Test
+  void aShrinkWaitsForACancelledCommandsChildrenThatEndLate() throws Exception {
+    Path group = dir.resolve("group-pid");
+    Path own = dir.resolve("own-pid");
+    // one child ends two seconds after its TERM; one has a session of its own and ends likewise
+    String late = "trap 'sleep 2; exit 0' TERM; echo $$ > %s; while :; do sleep 0.1; done";
+    start(
+        "late", Map.of(), "sh", "-c",
+        "sh -c \"$1\" & setsid sh -c \"$2\" & wait", "x", late.formatted(group), late.formatted(own));
+    long groupPid = pidIn(group);
+    long ownPid = pidIn(own);
+    assertEquals(Optional.empty(), waits(), "a running command that was not cancelled is no reason");
+
+    var cancel =
+        java.util.concurrent.CompletableFuture.supplyAsync(
+            () -> ask(ExecOp.CANCEL, "late", null, null, null, null));
+    awaitTrue(() -> Files.exists(ed("late").resolve("cancelled")));
+    assertEquals(ExecState.CANCELLED, state("late").state(), "qits-system hears of it at once");
+    Optional<String> during = waits();
+    assertTrue(during.orElse("").contains("cancelled exec late still has"), during::toString);
+
+    assertEquals(DockerStatus.OK, cancel.get(30, java.util.concurrent.TimeUnit.SECONDS).status());
+    assertFalse(alive(groupPid), "the cancel answers once they are gone");
+    assertFalse(alive(ownPid), "the one in a session of its own too");
+    assertEquals(Optional.empty(), waits());
+  }
+
+  @Test
+  void aCancelKillsAChildInItsOwnSessionThatIgnoresTheTerm() throws Exception {
+    Path own = dir.resolve("deaf-pid");
+    start(
+        "deaf", Map.of(), "sh", "-c",
+        "setsid sh -c \"$1\" & wait", "x",
+        "trap '' TERM; echo $$ > " + own + "; while :; do sleep 0.1; done");
+    long pid = pidIn(own);
+
+    ask(ExecOp.CANCEL, "deaf", null, null, null, null);
+    assertFalse(alive(pid));
+    assertEquals(Optional.empty(), waits());
+  }
+
+  @Test
+  void aCancelledCommandThatNeverEndsKeepsTheMemoryWithAWarningUntilItIsGone() throws Exception {
+    start("never", Map.of(), "sleep", "300");
+    awaitTrue(() -> ed("never").resolve("pid").toFile().length() > 0);
+    long pid = pidIn(ed("never").resolve("pid"));
+    Path immortal = Files.createFile(dir.resolve("immortal"));
+    try (LogCapture log = LogCapture.start(LeaseExecs.class)) {
+      ExecResult cancelled = ask(ExecOp.CANCEL, "never", null, null, null, null);
+      assertEquals(DockerStatus.OK, cancelled.status(), cancelled::toString);
+      assertTrue(
+          log.lines().stream()
+              .anyMatch(l -> l.startsWith("WARN") && l.contains("never") && l.contains("outlived")),
+          () -> log.lines().toString());
+    }
+    assertTrue(waits().orElse("").contains("cancelled exec never still has 2 process"), waits()::toString);
+    assertTrue(waits().isPresent(), "for as long as it lives");
+
+    Files.delete(immortal);
+    ask(ExecOp.CANCEL, "never", null, null, null, null);
+    assertFalse(alive(pid));
+    assertEquals(Optional.empty(), waits());
+  }
+
+  @Test
+  void aShrinkNeverGoesBelowTheMemoryTheKernelCannotReclaim() throws Exception {
+    Path cgroup = Files.createDirectories(dir.resolve("cgroup"));
+    execs.cgroup(cgroup.toString());
+    // 900 MiB in use: 800 of clean page cache, 20 of reclaimable slab, 80 that must stay
+    Files.writeString(cgroup.resolve("memory.current"), (900L << 20) + "\n");
+    memoryStat(cgroup, 800, 0);
+    assertEquals(Optional.empty(), waits(), "page cache is no reason: a normal end shrinks");
+
+    // the same page cache, 100 MiB of it not written back yet
+    memoryStat(cgroup, 800, 100);
+    assertEquals((180L << 20) + " bytes in use cannot be reclaimed", waits().orElse(null));
+
+    // a file in a tmpfs is in memory.current and in no file counter
+    memoryStat(cgroup, 300, 0);
+    assertTrue(waits().isPresent());
+  }
+
+  private static void memoryStat(Path cgroup, long fileMiB, long dirtyMiB) throws Exception {
+    Files.writeString(
+        cgroup.resolve("memory.stat"),
+        "anon 1\ninactive_file %d\nactive_file %d\nfile_dirty %d\nfile_writeback 0\nslab_reclaimable %d\n"
+            .formatted((fileMiB - 100) << 20, 100L << 20, dirtyMiB << 20, 20L << 20));
+  }
+
+  @Test
+  void aLookThatFailsIsAReasonNotToShrink() throws Exception {
+    Files.createFile(fail);
+    assertTrue(waits().orElse("").contains("could not be read"), waits()::toString);
   }
 
   @Test

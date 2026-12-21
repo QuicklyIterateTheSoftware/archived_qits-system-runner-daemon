@@ -1131,6 +1131,15 @@ request it works for as `workVolume` and, on `LOG_PAGE`, `secretEnv`). A runner 
 drops an `exec` frame unanswered and ignores the new fields: a resize is not applied, and a RELEASE
 lease without a step script — the preparer too — is FAILED. So release the runner first.
 
+A lease's memory limit goes down only when nothing in it would be killed for it (qits-4348). Before
+a `docker update` to a smaller limit the runner looks into the container: a cancelled command with
+live processes, or more memory in use than the new limit that the kernel cannot reclaim, keeps the
+limit as it is. The inventory then reports the larger `memoryLimitBytes` with the generation it was
+applied for, and the shrink is tried again after a cancel, at every look (15 s) and with every
+estate. One that still waits at the fourth try is a WARN. A larger limit is set at once. `CANCEL`
+ends a command's descendants outside its process group too, and answers once they are gone, or
+warns that some outlived the kill.
+
 qits-3677 adds, with no capability bump: the `docker` op `DISK_USAGE` — `docker system df`, the
 node's four totals answered as `{"types": [{Type, TotalCount, Active, Size, Reclaimable}…]}`, no
 name in it, under a deadline of its own (120 s: docker sizes every volume to say it, qits-1621) —

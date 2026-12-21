@@ -200,6 +200,7 @@ class EstateReconcileTest {
     docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
     docker.answerFor("run", LoginProbe.KIMI_CHECK, 0, "", "");
     docker.answer("info", 0, "ENGINE-ID-1|node-1\n", "");
+    shrinkLook("need 1048576\ndone\n");
     cgroups = new CgroupSettings(dockerDir.resolve("no-cgroup"), dockerDir.resolve("no-vmstat"));
     resolvConf = dockerDir.resolve("resolv.conf");
   }
@@ -1833,6 +1834,73 @@ class EstateReconcileTest {
         i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
             && Long.valueOf(7).equals(r.memoryLimitGeneration())));
     assertEquals(updates, docker.calls("update").size());
+  }
+
+  /** What the look before a smaller memory limit ({@link LeaseExecs#SHRINK}) answers from now on. */
+  private void shrinkLook(String output) throws Exception {
+    docker.answerFor("exec", LeaseExecs.CGROUP, 0, output, "");
+  }
+
+  @Test
+  void aSmallerMemoryWaitsForACancelledCommandsProcessesAndIsTriedAgainWithoutAnEstate()
+      throws Exception {
+    long oneG = 1073741824L;
+    long twoG = 2147483648L;
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, twoG);
+    estateThenAck(granted(L1, "2g", 5));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(5).equals(r.memoryLimitGeneration())));
+
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      shrinkLook("left e1 2\nneed 1048576\ndone\n");
+      host.send(new Estate(List.of(granted(L1, "1g", 6)), List.of()));
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.startsWith("WARN")));
+      assertTrue(docker.calls("update").isEmpty(), "the limit stays");
+      List<String> kept =
+          log.lines().stream().filter(l -> l.contains("cancelled exec e1 still has 2")).toList();
+      assertEquals(2, kept.size(), () -> "one INFO, one WARN: " + log.lines());
+      LeaseReport held = report(host.all(Inventory.class).getLast(), L1);
+      assertEquals(twoG, held.memoryLimitBytes(), "reported at the size it has");
+      assertEquals(5L, held.memoryLimitGeneration());
+    }
+
+    // memory in use that cannot be reclaimed holds it as well
+    shrinkLook("need " + (oneG + 1) + "\ndone\n");
+    long looks = docker.calls("exec").size();
+    awaitTrue(() -> docker.calls("exec").size() > looks + 2);
+    assertTrue(docker.calls("update").isEmpty());
+
+    // gone: applied at the next look, with no estate sent
+    shrinkLook("need " + oneG + "\ndone\n");
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", String.valueOf(oneG), "--memory-swap", String.valueOf(twoG),
+        lease(L1))));
+    inspectedAt(L1, oneG);
+    awaitInventory(
+        i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
+            && Long.valueOf(6).equals(r.memoryLimitGeneration())));
+  }
+
+  @Test
+  void aNewCommandsLargerMemoryIsSetWhileAShrinkWaited() throws Exception {
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    shrinkLook("left e1 2\ndone\n");
+    estateThenAck(granted(L1, "1g", 6));
+    start();
+    awaitTrue(() -> !docker.calls("exec").isEmpty());
+
+    host.send(new Estate(List.of(granted(L1, "3g", 7)), List.of()));
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", "3221225472", "--memory-swap", "6442450944", lease(L1))));
+    inspectedAt(L1, 3221225472L);
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(7).equals(r.memoryLimitGeneration())));
+    assertTrue(
+        docker.calls("update").stream().noneMatch(c -> c.contains("1073741824")),
+        "the shrink is not applied after it");
   }
 
   @Test
