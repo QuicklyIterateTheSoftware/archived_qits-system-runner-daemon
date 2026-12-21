@@ -28,6 +28,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -111,7 +113,38 @@ final class LeaseExecs {
   static final int CANCEL_GRACE_SECONDS = 10;
 
   /** How long a cancel waits after KILL for the processes to be gone (qits-4348). */
-  static final int CANCEL_SETTLE_SECONDS = 5;
+  static final int CANCEL_SETTLE_SECONDS = 2;
+
+  /**
+   * How long docker may take over one look before a smaller limit, or one step that clears the way
+   * for it (qits-4348): a container that hangs holds nothing up for longer.
+   */
+  static final Duration LOOK_DEADLINE = Duration.ofSeconds(8);
+
+  /** How long a lease whose look timed out is left alone, doubled each time up to {@link #BACKOFF_MAX}. */
+  static final Duration BACKOFF = Duration.ofSeconds(30);
+
+  static final Duration BACKOFF_MAX = Duration.ofMinutes(5);
+
+  /** A look older than this no longer allows a smaller limit. */
+  static final Duration LOOK_VALID = Duration.ofSeconds(5);
+
+  /** How long a START waits for a smaller limit being set in its lease. */
+  static final Duration START_WAIT = Duration.ofSeconds(10);
+
+  /**
+   * What must stay free below a smaller limit (qits-4348), as the kernel cannot always drop at once
+   * what it counts as reclaimable. An idle release container needs about 4 MiB (a fresh one peaks at
+   * that), so it passes the 128 MiB floor with some 90 to spare.
+   */
+  static final long SHRINK_MARGIN = 32L << 20;
+
+  /**
+   * The variable START marks a command's processes with (qits-4348): its directory, which ends in
+   * its id. A process keeps it in {@code /proc/<pid>/environ} whatever its parent, group and
+   * session become.
+   */
+  static final String MARKER = "QITS_EXEC_DIR";
 
   /** The container's own cgroup v2 directory, as a process in it sees it. */
   static final String CGROUP = "/sys/fs/cgroup";
@@ -162,6 +195,32 @@ final class LeaseExecs {
       """;
 
   /**
+   * The shell function that reads process {@code $1}'s {@link #MARKER} into {@code mark}, empty when
+   * it has none or it may not be read. The environment is split at its NULs, so another variable's
+   * value never reads as the marker; by {@code tr} and {@code sed}, as dash takes seconds to match
+   * a pattern in a long value.
+   */
+  private static final String MARK =
+      """
+      mark() {
+        mark=$(exec 2>/dev/null; tr '\\012\\000' '\\040\\012' < "/proc/$1/environ" \\
+          | sed -n '/^QITS_EXEC_DIR=/{s///p;q;}')
+      }
+      """;
+
+  /**
+   * The shell functions that bound a wait by the clock, as a scan of a busy node's processes takes
+   * time too: {@code within <seconds>} is whether less than that passed since {@code from}, a
+   * reading of {@code clock} in hundredths, and {@code nap} sleeps a fifth of a second.
+   */
+  private static final String NAP =
+      """
+      clock() { read -r up _ < /proc/uptime; up=${up%.*}${up#*.}; }
+      within() { clock; [ "$((up - from))" -lt "$(($1 * 100))" ]; }
+      nap() { sleep 0.2 2>/dev/null || sleep 1; }
+      """;
+
+  /**
    * {@code sh -c START qits-exec <inner> <dir> <secrets dir> <cgroup>}, with all else on stdin (see {@link
    * #stdinOf}): the workdir, the command and its environment. No byte of them is on a command line, so neither a
    * secret nor the runner's locale can touch them. Export the environment, make the command's
@@ -169,7 +228,8 @@ final class LeaseExecs {
    * of every command and only its own user the log), note the OOM kill count and the memory limit it starts under ({@code limit}, qits-4348), and start {@link #INNER} in the background as its
    * own process group: {@code setsid} where the image has it, else the shell's job control ({@code
    * set -m}), which busybox refuses without a terminal. Exit 71 when the id is taken, 72 when a
-   * value is not base64. An {@code @s KEY=<value>} line (qits-3510) is a secret written to a file
+   * value is not base64. {@link #MARKER} is exported last, so the frame's environment cannot name
+   * another. An {@code @s KEY=<value>} line (qits-3510) is a secret written to a file
    * in {@code secrets dir} instead of exported: the first one makes that directory (0700), once the
    * filesystem holding it is found to be a tmpfs by the longest mount point in {@code
    * /proc/mounts} above it — else exit 73, before any value is written. Each file is 0400; {@code
@@ -228,6 +288,7 @@ final class LeaseExecs {
         echo "$v" > "$d/limit" && chmod 0644 "$d/limit"
       fi
       : > "$d/log"
+      export "QITS_EXEC_DIR=$d"
       if command -v setsid >/dev/null 2>&1; then
         setsid sh -c "$inner" qits-exec-run "$d" "$wd" "$sd" "$@" </dev/null >/dev/null 2>&1 &
       else
@@ -290,15 +351,17 @@ final class LeaseExecs {
    * The shell function both {@link #CANCEL} and {@link #SHRINK} find a command's processes with
    * (qits-4348). {@code scan} reads {@code /proc} once: {@code known} — {@code " <pid>:<start
    * time> "}… — becomes the live processes that were in it, are in the process group or session
-   * {@code lead}, or descend from one of those, and {@code out} those of them outside the group.
-   * So a child that made a session of its own (a browser a test runner starts) is found while its
-   * parent lives, and kept once found. One that left the group, and whose parent ended before any
-   * scan, is not: the memory {@link #SHRINK} reads still counts it. A zombie holds no memory and
-   * is not counted, unless other threads of it live. Shell builtins only, as the image may have
-   * no more.
+   * {@code lead}, descend from one of those, or carry the {@link #MARKER} of the command's
+   * directory {@code d}, and {@code out} those of them outside the group. So a child that made a
+   * session of its own is found, by its marker even when its parent ended long before. A command
+   * an older runner started has no marker: its children are found while their parent lives, and
+   * kept once found. {@code plain} are the processes already seen to carry no such marker, each
+   * read once; the caller empties it for another {@code d}. A zombie holds no memory and is not
+   * counted, unless other threads of it live.
    */
   private static final String SCAN =
-      """
+      MARK
+          + """
       scan() {
         rp=') '; all=
         for f in /proc/[0-9]*/stat; do
@@ -323,6 +386,17 @@ final class LeaseExecs {
             fi
             known="$known$q:$t "; more=1
           done
+          [ -z "$more" ] || continue
+          for e in $all; do
+            q=${e%%:*}; t=${e##*:}
+            case "$known$plain" in *" $q:$t "*) continue ;; esac
+            mark "$q"
+            if [ "$mark" = "$d" ] && [ "$q" != 1 ]; then
+              known="$known$q:$t "; more=1
+            else
+              plain="$plain$q:$t "
+            fi
+          done
         done
         out=
         for e in $all; do
@@ -334,7 +408,7 @@ final class LeaseExecs {
 
   /**
    * {@code sh -c CANCEL qits-exec <dir> <grace> <secrets dir> <settle>}, as the command's user:
-   * mark it cancelled, TERM its process group and every descendant outside it ({@link #SCAN}),
+   * mark it cancelled, TERM its process group and every other process of it ({@link #SCAN}),
    * wait up to {@code grace} seconds, then KILL what is left and wait up to {@code settle} seconds
    * for it to be gone (qits-4348): a killed process frees its memory only as it exits. The
    * processes are noted in {@code procs} before the first signal, so that {@link #SHRINK} still
@@ -345,6 +419,7 @@ final class LeaseExecs {
    */
   static final String CANCEL =
       SCAN
+          + NAP
           + """
       d=$1; grace=$2; s=$3; settle=$4
       [ -d "$d" ] || exit 3
@@ -353,24 +428,22 @@ final class LeaseExecs {
       [ -f "$d/pid" ] || exit 0
       lead=$(cat "$d/pid")
       : > "$d/cancelled"
-      known=' '
+      known=' '; plain=' '
       [ -f "$d/procs" ] && read -r known < "$d/procs" && known=" $known "
       note() { scan; echo "$known" > "$d/procs.tmp" && mv "$d/procs.tmp" "$d/procs"; }
       send() {
         kill -s "$1" -- "-$lead" 2>/dev/null
         for q in $out; do kill -s "$1" "$q" 2>/dev/null; done
       }
+      clock; from=$up
       note
       send TERM
-      i=0
-      while note; [ "$known" != ' ' ] && [ "$i" -lt "$grace" ]; do sleep 1; i=$((i+1)); done
+      while note; [ "$known" != ' ' ] && within "$grace"; do nap; done
       if [ "$known" != ' ' ]; then
+        clock; from=$up
         send KILL
-        sleep 0.1 2>/dev/null || sleep 1
-        i=0
-        while note; [ "$known" != ' ' ] && [ "$i" -lt "$settle" ]; do
-          send KILL; sleep 1; i=$((i+1))
-        done
+        nap
+        while note; [ "$known" != ' ' ] && within "$settle"; do send KILL; nap; done
       fi
       if [ "$known" = ' ' ]; then
         : > "$d/gone"
@@ -389,7 +462,7 @@ final class LeaseExecs {
    * when START noted none) — then {@code need
    * <bytes>}, the container's memory the kernel cannot simply drop: all of {@code memory.current}
    * but the clean page cache and the reclaimable slab, so a tmpfs file and a page not yet written
-   * back count. No {@code need} line without cgroup v2's files. {@code done} last: without it the
+   * back count — and {@code unwritten <bytes>}, how much of it are such pages. Neither line without cgroup v2's files. {@code done} last: without it the
    * look failed.
    */
   static final String SHRINK =
@@ -400,7 +473,7 @@ final class LeaseExecs {
         d=${m%/cancelled}
         [ -f "$m" ] && [ ! -f "$d/gone" ] && [ -f "$d/pid" ] || continue
         read -r lead _ < "$d/pid"
-        known=' '
+        known=' '; plain=' '
         [ -f "$d/procs" ] && read -r known < "$d/procs" && known=" $known "
         scan
         if [ "$known" = ' ' ]; then : > "$d/gone"; continue; fi
@@ -427,12 +500,115 @@ final class LeaseExecs {
             slab_reclaimable) slab=$v ;;
           esac
         done < "$cg/memory.stat"
-        clean=$((file - unwritten))
-        [ "$clean" -gt 0 ] || clean=0
-        need=$((cur - clean - slab))
+        [ "$unwritten" -le "$file" ] || unwritten=$file
+        need=$((cur - (file - unwritten) - slab))
         [ "$need" -gt 0 ] || need=0
         echo "need $need"
+        echo "unwritten $unwritten"
       fi
+      echo done
+      """;
+
+  /**
+   * {@code sh -c LEFTOVERS qits-exec <prefix> <term> <kill>} (qits-4348): end what commands that
+   * ended left running. Only a process whose {@link #MARKER} is the directory of a command of this
+   * container that has ended, so never one without a marker, and none at all while a command runs
+   * or starts, which is looked at before every signal. TERM, up to {@code term} seconds, then
+   * KILL and up to {@code kill} seconds. A process is signalled only while its start time is
+   * the one noted. One {@code ended <id>} line per process found, then {@code stay <count>} when
+   * some outlive the KILL, or {@code busy}.
+   */
+  static final String LEFTOVERS =
+      MARK
+          + NAP
+          + """
+      p=$1; term=$2; settle=$3; rp=') '
+      over() {
+        if [ -f "$1/exit" ] || [ -f "$1/cancelled" ]; then return 0; fi
+        [ -f "$1/pid" ] || return 1
+        read -r lead _ < "$1/pid"
+        case $lead in ''|*[!0-9]*) return 1 ;; esac
+        [ ! -d "/proc/$lead" ]
+      }
+      left=' '; plain=' '
+      find_left() {
+        old=$left; left=' '
+        for c in "$p"*; do
+          [ -d "$c" ] && [ ! -L "$c" ] || continue
+          over "$c" || return 1
+        done
+        for f in /proc/[0-9]*/stat; do
+          { read -r l < "$f"; } 2>/dev/null || continue
+          q=${f#/proc/}; q=${q%/stat}
+          [ "$q" != 1 ] && [ "$q" != "$$" ] || continue
+          set -- ${l##*"$rp"}
+          case $1 in Z|X) [ "${18:-0}" -gt 1 ] || continue ;; esac
+          t=${20}
+          case $plain in *" $q:$t "*) continue ;; esac
+          case $old in
+            *" $q:$t:"*) id=${old#*" $q:$t:"}; left="$left$q:$t:${id%% *} "; continue ;;
+          esac
+          plain="$plain$q:$t "
+          mark "$q"
+          case $mark in "$p"*) id=${mark#"$p"} ;; *) continue ;; esac
+          case $id in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+          [ -d "$mark" ] && [ ! -L "$mark" ] && over "$mark" || continue
+          left="$left$q:$t:$id "
+          plain=${plain%"$q:$t "}
+        done
+      }
+      send() {
+        sig=$1
+        for e in $left; do
+          q=${e%%:*}; t=${e#*:}; t=${t%%:*}
+          { read -r l < "/proc/$q/stat"; } 2>/dev/null || continue
+          set -- ${l##*"$rp"}
+          [ "${20}" != "$t" ] || kill -s "$sig" "$q" 2>/dev/null
+        done
+      }
+      if ! find_left; then echo busy; echo done; exit 0; fi
+      for e in $left; do echo "ended ${e##*:}"; done
+      send TERM
+      clock; from=$up
+      while find_left && [ "$left" != ' ' ] && within "$term"; do nap; done
+      clock; from=$up
+      while [ "$left" != ' ' ] && within "$settle"; do
+        send KILL; nap; find_left || break
+      done
+      set -- $left
+      [ "$#" = 0 ] || echo "stay $#"
+      echo done
+      """;
+
+  /**
+   * {@code sh -c WRITE qits-exec <prefix> <dir> <wait>} (qits-4348): have the filesystem of {@code
+   * dir} write its unwritten pages, and wait up to {@code wait} seconds for it. The
+   * {@code sync} goes on by itself after that; while one does, another call waits for it rather
+   * than start a second.
+   */
+  static final String WRITE =
+      NAP
+          + """
+      s=$1.sync; dir=$2; wait=$3; rp=') '
+      since() {
+        t=
+        { read -r l < "/proc/$1/stat"; } 2>/dev/null || return 0
+        set -- ${l##*"$rp"}
+        case $1 in Z|X) ;; *) t=${20} ;; esac
+      }
+      was=
+      [ -f "$s" ] && read -r was < "$s"
+      q=${was%%:*}
+      since "${q:-0}"
+      if [ -z "$t" ] || [ "$q:$t" != "$was" ]; then
+        sync -f "$dir" </dev/null >/dev/null 2>&1 &
+        q=$!
+        since "$q"
+        was=$q:$t
+        echo "$was" > "$s"
+      fi
+      clock; from=$up
+      while [ -n "$t" ] && [ "$q:$t" = "$was" ] && within "$wait"; do nap; since "$q"; done
       echo done
       """;
 
@@ -504,11 +680,37 @@ final class LeaseExecs {
   private final Map<String, Process> watchers = new ConcurrentHashMap<>();
 
   /**
-   * Per lease, what keeps a START and a held shrink apart (qits-4348): a START holds the read lock
-   * until its command runs, a held shrink the write lock from its look to its {@code docker
-   * update}. So no command reads the larger limit just before it goes.
+   * Per lease, what keeps a START and a held shrink apart (qits-4348): a START is counted, then
+   * holds the read lock until its command runs; a held shrink takes the write lock for its {@code
+   * docker update} alone, and only when no START was counted since its look. So no command reads
+   * the larger limit just before it goes, and none waits for a look. Also when the lease may be
+   * looked at again after a look that timed out.
    */
-  private final Map<String, ReadWriteLock> limits = new ConcurrentHashMap<>();
+  private static final class Limit {
+    final ReadWriteLock lock = new ReentrantReadWriteLock();
+    final AtomicLong starts = new AtomicLong();
+    private int timeouts;
+    private long notBefore;
+
+    synchronized boolean backedOff() {
+      return timeouts > 0 && System.nanoTime() - notBefore < 0;
+    }
+
+    synchronized void answered() {
+      timeouts = 0;
+    }
+
+    /** How long the lease is left alone now. */
+    synchronized Duration timedOut() {
+      Duration rest = BACKOFF.multipliedBy(1L << Math.min(timeouts, 10));
+      rest = rest.compareTo(BACKOFF_MAX) > 0 ? BACKOFF_MAX : rest;
+      timeouts++;
+      notBefore = System.nanoTime() + rest.toNanos();
+      return rest;
+    }
+  }
+
+  private final Map<String, Limit> limits = new ConcurrentHashMap<>();
 
   private volatile boolean closed;
 
@@ -517,6 +719,9 @@ final class LeaseExecs {
 
   /** Where {@link #START} and {@link #SHRINK} read the container's memory; {@link #CGROUP} but in a suite. */
   private volatile String cgroup = CGROUP;
+
+  /** What {@link #write} syncs instead of the lease's work directory: a suite's. */
+  private volatile String work;
 
   /** Why a release command waits for the node mirror now; empty: it may start (qits-3986). */
   private volatile Supplier<Optional<String>> mirrorWaits = Optional::empty;
@@ -617,6 +822,12 @@ final class LeaseExecs {
   /** These commands reading the container's memory under {@code dir}: a suite's. */
   LeaseExecs cgroup(String dir) {
     this.cgroup = dir;
+    return this;
+  }
+
+  /** These commands syncing {@code dir} as the lease's work directory: a suite's. */
+  LeaseExecs work(String dir) {
+    this.work = dir;
     return this;
   }
 
@@ -751,9 +962,22 @@ final class LeaseExecs {
             "sh", "-c", START, "qits-exec", INNER, dir(request.execId()),
             secretsDir(request.execId()), cgroup);
     ExecEnv execEnv = envOf(request, entry);
-    Lock limit = limitOf(request.leaseId()).readLock();
+    Limit limits = limitOf(request.leaseId());
+    limits.starts.incrementAndGet();
+    Lock limit = limits.lock.readLock();
     RunnerDocker.Result ran;
-    limit.lock();
+    boolean locked;
+    try {
+      locked = limit.tryLock(START_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException stopping) {
+      Thread.currentThread().interrupt();
+      return failed(request, "the runner is stopping");
+    }
+    if (!locked) {
+      LOG.warnf(
+          "system-runner starts exec %s in lease %s while its memory limit is still being set",
+          request.execId(), request.leaseId());
+    }
     try {
       ran =
           stdinRunner.run(
@@ -762,7 +986,9 @@ final class LeaseExecs {
                   execEnv.env(), execEnv.unset(), workdir, request.argv(), request.secretFiles()),
               docker.deadline());
     } finally {
-      limit.unlock();
+      if (locked) {
+        limit.unlock();
+      }
     }
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
@@ -1144,82 +1370,231 @@ final class LeaseExecs {
         request.requestId(), states.status(), states.detail(), "", null, false, states.execs());
   }
 
-  private ReadWriteLock limitOf(String leaseId) {
-    return limits.computeIfAbsent(leaseId, ignored -> new ReentrantReadWriteLock());
+  private Limit limitOf(String leaseId) {
+    return limits.computeIfAbsent(leaseId, ignored -> new Limit());
   }
 
   /**
-   * {@code set} run when {@code container}'s memory limit may go down to {@code wanted} bytes now
-   * ({@link #shrinkWaits}), else why not (qits-4348). When the container may have {@code kept} a
-   * larger limit, no command starts between the look and the {@code docker update}, and one that
-   * is starting is waited for by another attempt, never here.
+   * What a look before a smaller limit found (qits-4348): why the limit waits, or empty when it may
+   * go down; {@code starts} and {@code at} say what it is still good for ({@link #set}).
    */
-  Optional<ShrinkWait> shrink(
-      String leaseId, String container, long wanted, boolean kept, Runnable set) {
-    if (!kept) {
-      Optional<ShrinkWait> waits = shrinkWaits(container, wanted, false);
-      if (waits.isEmpty()) {
-        set.run();
-      }
-      return waits;
+  record Look(Optional<ShrinkWait> waits, boolean kept, long starts, long at) {}
+
+  /**
+   * Whether {@code container}'s memory limit may go down to {@code wanted} bytes now (qits-4348):
+   * not while a cancelled command still has processes, nor while the memory in use that the kernel
+   * cannot drop, and {@link #SHRINK_MARGIN} above it, is more than that — whoever holds it. The
+   * kernel kills processes at once when a limit is set below what it can reclaim. A look that fails
+   * is a reason too, and one that timed out keeps the next ones away for a while ({@link
+   * #BACKOFF}). Without cgroup v2's files only the processes decide. When the container may have
+   * {@code kept} a larger limit, a command that runs and started under more than {@code wanted}, or
+   * under a limit nobody noted, is a reason too, named only when there is no other.
+   *
+   * <p>With {@code clear}, a RELEASE lease held by memory alone is helped along and looked at
+   * again: unwritten pages that alone are too many are written ({@link #WRITE}), and with no
+   * command running, what ended commands left behind is ended ({@link #LEFTOVERS}). Each docker
+   * call has {@link #LOOK_DEADLINE}, so this is never for a caller that holds the node up.
+   */
+  Look look(String leaseId, String container, long wanted, boolean kept, boolean clear) {
+    Limit limit = limitOf(leaseId);
+    long starts = limit.starts.get();
+    if (limit.backedOff()) {
+      return new Look(
+          Optional.of(new ShrinkWait("the last look into it timed out", false)),
+          kept, starts, System.nanoTime());
     }
-    Lock limit = limitOf(leaseId).writeLock();
-    if (!limit.tryLock()) {
+    boolean mayClear =
+        clear
+            && estate.apply(leaseId).filter(e -> e.slotType() == SlotType.RELEASE).isPresent();
+    boolean wrote = false;
+    boolean ended = false;
+    while (true) {
+      long at = System.nanoTime();
+      Found found = read(limit, leaseId, container);
+      Optional<ShrinkWait> waits = found.waits(wanted, kept);
+      if (mayClear && waits.isPresent() && found.byMemory(wanted)) {
+        if (found.need() - found.unwritten() + SHRINK_MARGIN <= wanted) {
+          if (!wrote) {
+            wrote = true;
+            write(limit, leaseId, container);
+            continue;
+          }
+        } else if (!ended && found.runs().isEmpty()) {
+          ended = true;
+          if (endLeftovers(limit, starts, leaseId, container)) {
+            continue;
+          }
+        }
+      }
+      return new Look(waits, kept, starts, at);
+    }
+  }
+
+  /**
+   * {@code set} run when {@code look} still allows it, else why not (qits-4348). When the container
+   * may have kept a larger limit, no command may have started since the look, and none starts
+   * during the {@code docker update}; one that is starting is waited for by another attempt, never
+   * here.
+   */
+  Optional<ShrinkWait> set(String leaseId, Look look, Runnable set) {
+    if (look.waits().isPresent()) {
+      return look.waits();
+    }
+    if (System.nanoTime() - look.at() > LOOK_VALID.toNanos()) {
+      return Optional.of(new ShrinkWait("the look into it is too old", true));
+    }
+    if (!look.kept()) {
+      set.run();
+      return Optional.empty();
+    }
+    Limit limit = limitOf(leaseId);
+    Lock lock = limit.lock.writeLock();
+    if (!lock.tryLock()) {
       return Optional.of(new ShrinkWait("a command starts in it", true));
     }
     try {
-      Optional<ShrinkWait> waits = shrinkWaits(container, wanted, true);
-      if (waits.isEmpty()) {
-        set.run();
+      if (limit.starts.get() != look.starts()) {
+        return Optional.of(new ShrinkWait("a command started in it", true));
       }
-      return waits;
+      set.run();
+      return Optional.empty();
     } finally {
-      limit.unlock();
+      lock.unlock();
     }
   }
 
   /**
-   * Why {@code container}'s memory limit may not go down to {@code wanted} bytes now, or empty when
-   * it may (qits-4348): a cancelled command still has processes, or the memory in use that the
-   * kernel cannot drop is more than that — whoever holds it. The kernel kills processes at once
-   * when a limit is set below what it can reclaim. A look that fails is a reason too. Without
-   * cgroup v2's files only the processes decide. When the container may have {@code kept} a larger
-   * limit, a command that runs and started under more than {@code wanted}, or under a limit nobody
-   * noted, is a reason too, named only when there is no other.
+   * One {@link #SHRINK} answer.
+   *
+   * @param unread why it could not be read, else null
+   * @param left the first cancelled command with live processes, as {@code <id> <count>}, else null
+   * @param runs each command that runs and the limit it started under, null when nobody noted it
+   * @param need the bytes the kernel cannot drop, {@code unwritten} those of them that it can once
+   *     they are written; 0 without cgroup v2
    */
-  Optional<ShrinkWait> shrinkWaits(String container, long wanted, boolean kept) {
-    RunnerDocker.Result ran =
-        docker.run(
-            execArgv(
-                container, false, List.of("sh", "-c", SHRINK, "qits-exec", base, cgroup)),
-            docker.deadline());
-    List<String> lines =
-        ran.stdout() == null ? List.of() : ran.stdout().lines().map(String::strip).toList();
-    if (!ran.ok() || !lines.contains("done")) {
-      return Optional.of(
-          new ShrinkWait(
-              "what runs in it could not be read: " + LeaseLauncher.brief(ran.detail()), false));
+  private record Found(
+      String unread, String left, Map<String, Optional<Long>> runs, long need, long unwritten) {
+
+    boolean byMemory(long wanted) {
+      return unread == null && left == null && need > 0 && need + SHRINK_MARGIN > wanted;
     }
-    Optional<ShrinkWait> runs = Optional.empty();
-    for (String line : lines) {
-      String[] f = line.split(" ");
-      if (f[0].equals("left") && f.length == 3) {
+
+    Optional<ShrinkWait> waits(long wanted, boolean kept) {
+      if (unread != null) {
+        return Optional.of(new ShrinkWait("what runs in it could not be read: " + unread, false));
+      }
+      if (left != null) {
+        String[] f = left.split(" ");
         return Optional.of(
             new ShrinkWait(
-                "cancelled exec " + f[1] + " still has " + f[2] + " process(es)", false));
+                "cancelled exec " + f[0] + " still has " + f[1] + " process(es)", false));
       }
-      if (kept && runs.isEmpty() && f[0].equals("runs") && f.length == 3) {
-        Long under = longNumber(f[2]);
-        if (under == null || under > wanted) {
-          runs = Optional.of(new ShrinkWait("exec " + f[1] + " started under a larger limit", true));
-        }
-      }
-      Long need = f[0].equals("need") && f.length == 2 ? longNumber(f[1]) : null;
-      if (need != null && need > wanted) {
+      if (byMemory(wanted)) {
         return Optional.of(new ShrinkWait(need + " bytes in use cannot be reclaimed", false));
       }
+      return kept
+          ? runs.entrySet().stream()
+              .filter(run -> run.getValue().map(under -> under > wanted).orElse(true))
+              .findFirst()
+              .map(
+                  run ->
+                      new ShrinkWait(
+                          "exec " + run.getKey() + " started under a larger limit", true))
+          : Optional.empty();
     }
-    return runs;
+  }
+
+  private Found read(Limit limit, String leaseId, String container) {
+    RunnerDocker.Result ran = script(limit, leaseId, container, SHRINK, base, cgroup);
+    List<String> lines = linesOf(ran);
+    if (!ran.ok() || !lines.contains("done")) {
+      return new Found(LeaseLauncher.brief(ran.detail()), null, Map.of(), 0, 0);
+    }
+    String left = null;
+    Map<String, Optional<Long>> runs = new LinkedHashMap<>();
+    long need = 0;
+    long unwritten = 0;
+    for (String line : lines) {
+      String[] f = line.split(" ");
+      if (f[0].equals("left") && f.length == 3 && left == null) {
+        left = f[1] + " " + f[2];
+      } else if (f[0].equals("runs") && f.length == 3) {
+        runs.put(f[1], Optional.ofNullable(longNumber(f[2])));
+      } else if (f[0].equals("need") && f.length == 2 && longNumber(f[1]) != null) {
+        need = longNumber(f[1]);
+      } else if (f[0].equals("unwritten") && f.length == 2 && longNumber(f[1]) != null) {
+        unwritten = longNumber(f[1]);
+      }
+    }
+    return new Found(null, left, runs, need, unwritten);
+  }
+
+  /** The work directory's filesystem writes its pages, for up to 4 s ({@link #WRITE}). */
+  private void write(Limit limit, String leaseId, String container) {
+    String where =
+        work != null
+            ? work
+            : estate.apply(leaseId).filter(LeaseEntry::preparer).isPresent()
+                ? SystemRunnerProtocol.PREPARER_WORK_DIR
+                : SlotPolicy.WORKSPACE_TARGET;
+    script(limit, leaseId, container, WRITE, base, where, "4");
+  }
+
+  /**
+   * Ends what ended commands left behind ({@link #LEFTOVERS}: 2 s after TERM, 1 s after KILL), and
+   * says whether there was any. Not when a command starts or started since {@code starts}.
+   */
+  private boolean endLeftovers(Limit limit, long starts, String leaseId, String container) {
+    Lock lock = limit.lock.writeLock();
+    if (!lock.tryLock()) {
+      return false;
+    }
+    List<String> lines;
+    try {
+      if (limit.starts.get() != starts) {
+        return false;
+      }
+      lines = linesOf(script(limit, leaseId, container, LEFTOVERS, base, "2", "1"));
+    } finally {
+      lock.unlock();
+    }
+    Map<String, Integer> ended = new LinkedHashMap<>();
+    for (String line : lines) {
+      if (line.startsWith("ended ")) {
+        ended.merge(line.substring("ended ".length()), 1, Integer::sum);
+      } else if (line.startsWith("stay ")) {
+        LOG.warnf(
+            "system-runner could not end %s process(es) left behind in lease %s",
+            line.substring("stay ".length()), leaseId);
+      }
+    }
+    ended.forEach(
+        (exec, count) ->
+            LOG.infof(
+                "system-runner ended %d process(es) that exec %s left behind in lease %s: they kept"
+                    + " its memory from going down",
+                count, exec, leaseId));
+    return !ended.isEmpty();
+  }
+
+  /** One of the shrink's scripts, under {@link #LOOK_DEADLINE}; a timeout backs the lease off. */
+  private RunnerDocker.Result script(
+      Limit limit, String leaseId, String container, String script, String... args) {
+    List<String> command = new ArrayList<>(List.of("sh", "-c", script, "qits-exec"));
+    command.addAll(List.of(args));
+    RunnerDocker.Result ran = docker.run(execArgv(container, false, command), LOOK_DEADLINE);
+    if (ran.timedOut()) {
+      LOG.warnf(
+          "system-runner's look into lease %s did not answer within %ds; the next one is in %ds",
+          leaseId, LOOK_DEADLINE.toSeconds(), limit.timedOut().toSeconds());
+    } else {
+      limit.answered();
+    }
+    return ran;
+  }
+
+  private static List<String> linesOf(RunnerDocker.Result ran) {
+    return ran.stdout() == null ? List.of() : ran.stdout().lines().map(String::strip).toList();
   }
 
   /**

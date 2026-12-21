@@ -299,6 +299,18 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    */
   private boolean ciCachesGone;
 
+  /** One thread: another look at each smaller memory limit that waits (qits-4348). */
+  private final ThreadPoolExecutor shrinkWork;
+
+  /** A try of every shrink that waits is queued and has not started: a second ask joins it. */
+  private final AtomicBoolean shrinksQueued = new AtomicBoolean();
+
+  /** The next quick try ({@link #retryShrinksQuickly}) is scheduled. */
+  private final AtomicBoolean quickQueued = new AtomicBoolean();
+
+  /** How soon a shrink that was just held is tried again. */
+  static final Duration SHRINK_RETRY_QUICK = Duration.ofMillis(2_500);
+
   private final HealthChecks healthChecks;
   private final Timing timing;
   private final Clock clock;
@@ -792,6 +804,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                   return plane == null ? null : plane.registryToml();
                 });
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
+    this.shrinkWork = daemonPool("system-runner-shrink", 1);
     RunnerDocker probeDocker =
         new RunnerDocker(identity, settings.dockerBinary(), LoginProbe.DEADLINE);
     String egress =
@@ -839,7 +852,20 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()),
             new UserNamespaceProfile(settings.stateDir()),
             () -> kvmProbe.probe(),
-            execs::shrink);
+            new LeaseLauncher.ShrinkCheck() {
+              @Override
+              public LeaseExecs.Look look(
+                  String leaseId, String container, long wanted, boolean kept, boolean clear) {
+                return execs.look(leaseId, container, wanted, kept, clear);
+              }
+
+              @Override
+              public Optional<LeaseLauncher.ShrinkWait> set(
+                  String leaseId, LeaseExecs.Look look, Runnable set) {
+                return execs.set(leaseId, look, set);
+              }
+            },
+            clock);
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -1613,6 +1639,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             sweepWork,
             dockerWork,
             signInWork,
+            shrinkWork,
             mirrorWork);
     pools.forEach(ExecutorService::shutdown);
     long deadline = System.nanoTime() + docker.deadline().toNanos();
@@ -1745,6 +1772,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     boolean converged = false;
+    boolean shrinksWaited = false;
     inFlight.incrementAndGet();
     converging.lock();
     try {
@@ -1779,6 +1807,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       releaseWork.active(preparer);
       execs.retain(running);
       launcher.retainAppliedMemory(running);
+      shrinksWaited = !launcher.heldShrinks().isEmpty();
       if (stopOutside(listed, session)) {
         session.own().reconcile(listed);
       }
@@ -1798,6 +1827,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       converging.unlock();
       inFlight.decrementAndGet();
     }
+    if (shrinksWaited) {
+      retryShrinksSoon();
+    }
+    retryShrinksQuickly();
     if (converged && !closing) {
       look(session, true);
     }
@@ -2280,11 +2313,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
     nodeResolvers.choice();
     convergeMirror();
+    retryShrinksSoon();
     if (!converging.tryLock()) {
       return;
     }
     try {
-      retryShrinks();
       look(s, false);
     } catch (RuntimeException e) {
       LOG.debugf("system-runner's look failed: %s", e.getMessage());
@@ -2294,43 +2327,86 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * Under {@link #converging}: every smaller memory limit that waited (qits-4348) tried again, as
-   * the latest estate has it.
-   */
-  private void retryShrinks() {
-    for (String leaseId : launcher.heldShrinks()) {
-      entryOf(leaseId)
-          .filter(entry -> entry.desired() == DesiredState.RUNNING)
-          .ifPresent(launcher::retryShrink);
-    }
-  }
-
-  /**
-   * After a cancel or a command ended: a shrink that waited for it is applied now rather than at
-   * the next look (qits-4348). On the re-convergence thread, as it waits for the
-   * converge lock.
+   * Every smaller memory limit that waited (qits-4348) tried again on {@link #shrinkWork}: at every
+   * look, after an estate, and after a cancel or a command's end, which is what it often waited for.
    */
   private void retryShrinksSoon() {
-    if (launcher.heldShrinks().isEmpty()) {
+    if (launcher.heldShrinks().isEmpty() || !shrinksQueued.compareAndSet(false, true)) {
       return;
     }
     try {
-      reconvergeWork.execute(
+      shrinkWork.execute(
           () -> {
-            converging.lock();
-            try {
-              RunnerSession s = session;
-              if (s != null && live && !decommissioning && !closing) {
-                retryShrinks();
-                look(s, false);
-              }
-            } finally {
-              converging.unlock();
-            }
+            shrinksQueued.set(false);
+            retryShrinks(launcher.heldShrinks());
           });
     } catch (RejectedExecutionException stopping) {
       LOG.debugf("system-runner stops: no shrink is tried again");
     }
+  }
+
+  /**
+   * A shrink that was just held is tried again within seconds, a few times: a short reason must not
+   * keep the larger limit for the whole of the next command (qits-4348).
+   */
+  private void retryShrinksQuickly() {
+    if (launcher.quickShrinks().isEmpty() || !quickQueued.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      timer.schedule(
+          () -> {
+            quickQueued.set(false);
+            shrinkWork.execute(() -> retryShrinks(launcher.quickShrinks()));
+          },
+          SHRINK_RETRY_QUICK.toMillis(),
+          TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException stopping) {
+      LOG.debugf("system-runner stops: no shrink is tried again");
+    }
+  }
+
+  /**
+   * On {@link #shrinkWork}: a look into each lease outside {@link #converging}, so a container that
+   * hangs holds no estate up, then the limit set under it, when the latest estate still wants it.
+   */
+  private void retryShrinks(Set<String> leaseIds) {
+    boolean tried = false;
+    for (String leaseId : leaseIds) {
+      if (!shrinksMayGoOn()) {
+        return;
+      }
+      Optional<LeaseLauncher.ShrinkRetry> retry =
+          entryOf(leaseId)
+              .filter(entry -> entry.desired() == DesiredState.RUNNING)
+              .flatMap(launcher::lookAgain);
+      if (retry.isEmpty()) {
+        continue;
+      }
+      converging.lock();
+      try {
+        RunnerSession s = session;
+        if (s == null || !shrinksMayGoOn()) {
+          return;
+        }
+        entryOf(leaseId)
+            .filter(entry -> entry.desired() == DesiredState.RUNNING)
+            .ifPresent(entry -> launcher.settle(retry.get(), entry));
+        tried = true;
+        look(s, false);
+      } catch (RuntimeException e) {
+        LOG.debugf("system-runner could not try a shrink again: %s", e.getMessage());
+      } finally {
+        converging.unlock();
+      }
+    }
+    if (tried) {
+      retryShrinksQuickly();
+    }
+  }
+
+  private boolean shrinksMayGoOn() {
+    return session != null && live && !decommissioning && !closing;
   }
 
   /**

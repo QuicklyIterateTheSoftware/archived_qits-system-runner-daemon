@@ -184,6 +184,9 @@ class EstateReconcileTest {
   /** Run first in the domain's every {@code onAck}: nothing unless a test holds the Ack back. */
   private Runnable beforeAck = () -> {};
 
+  /** How often the domain looks at the node. */
+  private Duration lookEvery = Duration.ofMillis(200);
+
   /** The node's kvm device: none, whatever the machine running the suite has (qits-4172). */
   private KvmProbe kvm = KvmProbe.ABSENT;
 
@@ -1873,7 +1876,7 @@ class EstateReconcileTest {
     assertTrue(docker.calls("update").isEmpty());
 
     // gone: applied at the next look, with no estate sent
-    shrinkLook("need " + oneG + "\ndone\n");
+    shrinkLook("need " + (oneG - LeaseExecs.SHRINK_MARGIN) + "\ndone\n");
     awaitCall(calls -> has(calls, List.of(
         "update", "--memory", String.valueOf(oneG), "--memory-swap", String.valueOf(twoG),
         lease(L1))));
@@ -1923,6 +1926,75 @@ class EstateReconcileTest {
     awaitInventory(
         i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
             && Long.valueOf(7).equals(r.memoryLimitGeneration())));
+  }
+
+  /** A short reason is over before the next look, which here never comes. */
+  @Test
+  void aShrinkHeldForAMomentIsTriedAgainWithinSeconds() throws Exception {
+    lookEvery = Duration.ofMinutes(10);
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    estateThenAck(granted(L1, "2g", 5));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(5).equals(r.memoryLimitGeneration())));
+
+    shrinkLook("left e1 2\ndone\n");
+    host.send(new Estate(List.of(granted(L1, "1g", 6)), List.of()));
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(6).equals(r.memoryLimitGeneration())));
+    assertTrue(docker.calls("update").isEmpty());
+    shrinkLook("done\n");
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", "1073741824", "--memory-swap", "2147483648", lease(L1))));
+  }
+
+  @Test
+  void aShrinkThatRunningWorkHoldsForTenMinutesIsWarnedOfOnce() throws Exception {
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    shrinkLook("runs e2 2147483648\ndone\n");
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      estateThenAck(granted(L1, "1g", 6));
+      start();
+      awaitTrue(() -> docker.calls("exec").size() > LeaseLauncher.SHRINK_WARN_ATTEMPT + 1);
+      assertTrue(log.lines().stream().noneMatch(l -> l.startsWith("WARN")), () -> "" + log.lines());
+      clock.advance(LeaseLauncher.SHRINK_WARN_AFTER);
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.startsWith("WARN")));
+      long looks = docker.calls("exec").size();
+      awaitTrue(() -> docker.calls("exec").size() > looks + 2);
+      List<String> warned = log.lines().stream().filter(l -> l.startsWith("WARN")).toList();
+      assertEquals(1, warned.size(), warned::toString);
+      assertTrue(warned.getFirst().contains("exec e2 started under a larger limit"), warned::toString);
+    }
+  }
+
+  /**
+   * One container that hangs: while the look into it does not answer, another lease's estate is
+   * converged.
+   */
+  @Test
+  void aLookThatHangsHoldsNoEstateUp() throws Exception {
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    shrinkLook("left e1 2\ndone\n");
+    estateThenAck(granted(L1, "1g", 6));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(6).equals(r.memoryLimitGeneration())));
+
+    try (LogCapture log = LogCapture.start(LeaseExecs.class)) {
+      docker.hang("exec+" + safe(LeaseExecs.CGROUP), 12);
+      int looks = docker.calls("exec").size();
+      awaitTrue(() -> docker.calls("exec").size() > looks);
+      long before = System.nanoTime();
+      host.send(new Estate(List.of(granted(L1, "1g", 7), workspace(L2, H2)), List.of()));
+      awaitTrue(() -> !runsOf(lease(L2)).isEmpty());
+      long took = Duration.ofNanos(System.nanoTime() - before).toMillis();
+      assertTrue(took < 5_000, () -> "the estate took " + took + " ms");
+      assertTrue(log.lines().isEmpty(), () -> "the look still hung: " + log.lines());
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("did not answer within 8s")));
+    }
   }
 
   /** With nothing held, a shrink does not ask what runs. */
@@ -3730,7 +3802,7 @@ class EstateReconcileTest {
             BuildkitSettings.DEFAULTS,
             cgroups,
             new SystemRunnerDomain.Timing(
-                Duration.ofMillis(200), Duration.ofSeconds(60), Duration.ofSeconds(60)),
+                lookEvery, Duration.ofSeconds(60), Duration.ofSeconds(60)),
             clock,
             SignInProcesses.FORKED,
             resolvConf,

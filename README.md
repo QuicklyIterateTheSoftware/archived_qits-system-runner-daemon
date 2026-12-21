@@ -1133,16 +1133,31 @@ lease without a step script — the preparer too — is FAILED. So release the r
 
 A lease's memory limit goes down only when nothing in it would be killed for it (qits-4348). Before
 a `docker update` to a smaller limit the runner looks into the container: a cancelled command with
-live processes, or more memory in use than the new limit that the kernel cannot reclaim, keeps the
-limit as it is. The inventory then reports the larger `memoryLimitBytes` with the current entry's
-`memoryLimitGeneration`, so a command that needs no more than that may start, and the shrink is tried
-again after a cancel, when a command ends, at every look (15 s) and with every estate. A shrink that
-was held also waits for every running command that started under more than the new limit (`START`
-notes it in the command's `limit` file), because a JVM sizes its heap from the limit it starts under;
-so does the first shrink a restarted runner sees. One still held by anything but a running command at
-the fourth such try is a WARN. A larger limit is set at once. `CANCEL`
-ends a command's descendants outside its process group too, and answers once they are gone, or
-warns that some outlived the kill.
+live processes, or memory in use that the kernel cannot reclaim and that would leave less than 32 MiB
+free below the new limit, keeps the limit as it is. (An idle release container needs about 4 MiB, so
+it fits the 128 MiB floor.) The inventory then reports the larger `memoryLimitBytes` with the current
+entry's `memoryLimitGeneration`, so a command that needs no more than that may start. The shrink is
+tried again after 2.5 s for its first three tries, then at every look (15 s), and also after an
+estate, a cancel or a command's end. A shrink that was held also waits for every running command that
+started under more than the new limit (`START` notes it in the command's `limit` file), because a JVM
+sizes its heap from the limit it starts under; so does the first shrink a restarted runner sees. A
+larger limit is set at once.
+
+The further tries look into the container outside the converge lock, and help a RELEASE lease that
+only memory holds: pages not yet written are written first when they alone are too many (`sync -f` on
+the work directory), and with no command running, what ended commands left behind is ended (TERM, 2 s,
+KILL). `START` exports `QITS_EXEC_DIR=/tmp/qits-exec.<exec id>` into each command's environment, and
+only a process whose marker names an ended command of that container is ever signalled. One that holds
+no shrink back is left alone, as a later step may use it; one a runner before this started has no
+marker and is left alone too. Each docker call of a look has 8 s; one that times out leaves the lease
+alone for 30 s, doubled each time up to 5 min.
+
+The log says `keeps lease <id>'s memory at … does not set …` when a shrink is held, as a WARN at the
+seventh try held by anything but a running command, or after 10 minutes whatever holds it, `ended <n>
+process(es) that exec <id> left behind in lease <id>`, and `set lease <id>'s memory to …` when it is
+applied. `CANCEL` ends a command's descendants and marked processes outside its process group too, and
+answers once they are gone, or warns that some outlived the kill: 10 s after TERM and 2 s after KILL,
+as qits-system waits 15 s.
 
 qits-3677 adds, with no capability bump: the `docker` op `DISK_USAGE` — `docker system df`, the
 node's four totals answered as `{"types": [{Type, TotalCount, Active, Size, Reclaimable}…]}`, no

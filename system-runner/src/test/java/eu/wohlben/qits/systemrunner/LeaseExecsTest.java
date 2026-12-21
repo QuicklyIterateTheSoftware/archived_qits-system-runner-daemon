@@ -69,6 +69,11 @@ class LeaseExecsTest {
   /** A tmpfs directory of this test's own in /dev/shm: where secret files go (qits-3510). */
   private Path shmRoot;
 
+  /** The shell the scripts run in as {@code sh}. */
+  String shell() {
+    return "/bin/dash";
+  }
+
   @BeforeEach
   void setUp() throws Exception {
     base = dir.resolve("x.").toString();
@@ -78,6 +83,8 @@ class LeaseExecsTest {
     calls = dir.resolve("calls");
     failStates = dir.resolve("fail-states");
     Path docker = dir.resolve("docker");
+    Path bin = Files.createDirectories(dir.resolve("bin"));
+    Files.createSymbolicLink(bin.resolve("sh"), Path.of(shell()));
     // docker exec [-i] <container> <command…>, run here as this user with an empty environment, as
     // a container starts without the docker CLI's; every argv is logged, so a suite sees that no
     // value is on a command line.
@@ -106,12 +113,14 @@ class LeaseExecsTest {
             $script" "$@"
             fi
             case "$*" in *"for id in"*) [ -f "%4$s" ] && { echo "states broke" >&2; exit 1; } ;; esac
-            exec env -i PATH="$PATH" "$@" ;;
+            case "$*" in *"/memory.stat"*) [ -f "%6$s" ] && exec sleep 30 ;; esac
+            exec env -i PATH="%7$s:$PATH" "$@" ;;
           inspect) cat "%2$s" 2>/dev/null; exit 0 ;;
         esac
         exit 0
         """
-            .formatted(fail, inspect, calls, failStates, dir.resolve("immortal")));
+            .formatted(fail, inspect, calls, failStates, dir.resolve("immortal"),
+                dir.resolve("hang"), bin));
     Files.setPosixFilePermissions(docker, PosixFilePermissions.fromString("rwx------"));
     running(L1);
     RunnerDocker runner = new RunnerDocker(IDENTITY, docker.toString(), Duration.ofSeconds(20));
@@ -704,12 +713,246 @@ class LeaseExecsTest {
   private static final long IDLE = 128L << 20;
 
   private Optional<String> waits() {
-    return execs.shrinkWaits("c1", IDLE, false).map(LeaseLauncher.ShrinkWait::why);
+    return execs.look(L1, "c1", IDLE, false, false).waits().map(LeaseLauncher.ShrinkWait::why);
   }
 
   /** A shrink to {@link #IDLE} of a container that kept a larger limit; {@code set} counts it. */
   private Optional<LeaseLauncher.ShrinkWait> heldShrink(AtomicInteger set) {
-    return execs.shrink(L1, "c1", IDLE, true, set::incrementAndGet);
+    return heldShrink(execs, set);
+  }
+
+  private static Optional<LeaseLauncher.ShrinkWait> heldShrink(LeaseExecs execs, AtomicInteger set) {
+    return execs.set(L1, execs.look(L1, "c1", IDLE, true, false), set::incrementAndGet);
+  }
+
+  /** Another try of a held shrink: a look that may clear the way. */
+  private Optional<String> clearing() {
+    return execs.look(L1, "c1", IDLE, true, true).waits().map(LeaseLauncher.ShrinkWait::why);
+  }
+
+  /** Processes a test started that no command's end ends: killed by their pid alone. */
+  private final List<Long> mine = new java.util.ArrayList<>();
+
+  @AfterEach
+  void endMine() {
+    for (long pid : mine) {
+      ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+    }
+  }
+
+  /** The pid a process of a test wrote to {@code file}, ended after the test. */
+  private long mine(Path file) throws Exception {
+    long pid = pidIn(file);
+    mine.add(pid);
+    return pid;
+  }
+
+  /** A shell script that writes its pid to {@code file} and stays. */
+  private static String stays(Path file) {
+    return "echo $$ > " + file + "; exec sleep 300";
+  }
+
+  /**
+   * A command that ends at once and leaves a process with no parent and a session of its own
+   * behind; {@code how} goes before its shell.
+   */
+  private long leaveBehind(String execId, String how) throws Exception {
+    Path file = dir.resolve(execId + "-left");
+    start(execId, Map.of(), "sh", "-c", "(" + how + " setsid sh -c \"$1\" &)", "x", stays(file));
+    long pid = mine(file);
+    assertEquals(ExecState.EXITED, awaitEnd(execId).state());
+    return pid;
+  }
+
+  /** A container whose memory in use, {@code mib}, cannot be reclaimed. */
+  private Path using(long mib) throws Exception {
+    Path cgroup = Files.createDirectories(dir.resolve("cgroup"));
+    execs.cgroup(cgroup.toString());
+    Files.writeString(cgroup.resolve("memory.current"), (mib << 20) + "\n");
+    Files.writeString(cgroup.resolve("memory.stat"), "inactive_file 0\nactive_file 0\n");
+    return cgroup;
+  }
+
+  private long looks() throws Exception {
+    return Files.readString(calls).lines().filter(l -> l.contains("echo \"need $need\"")).count();
+  }
+
+  @Test
+  void aLookThatHangsIsGivenUpAndItsLeaseIsLeftAloneForAWhileButItsCommandsStart()
+      throws Exception {
+    Path hang = Files.createFile(dir.resolve("hang"));
+    long before = System.nanoTime();
+    var look = java.util.concurrent.CompletableFuture.supplyAsync(this::waits);
+    awaitTrue(() -> {
+      try {
+        return Files.exists(calls) && looks() == 1;
+      } catch (Exception e) {
+        return false;
+      }
+    });
+    assertEquals(DockerStatus.OK, start("meanwhile", Map.of(), "true").status());
+    assertFalse(look.isDone(), "a START does not wait for a look");
+
+    assertTrue(look.get().orElse("").contains("could not be read"));
+    long took = Duration.ofNanos(System.nanoTime() - before).toSeconds();
+    assertTrue(took <= 10, () -> "docker's own deadline is 20 s, the look took " + took);
+
+    Files.delete(hang);
+    assertEquals(Optional.of("the last look into it timed out"), waits());
+    assertEquals(1, looks(), "docker is not asked again yet");
+  }
+
+  @Test
+  void aLookAllowsNoLongerALimitOnceACommandStarted() throws Exception {
+    AtomicInteger set = new AtomicInteger();
+    LeaseExecs.Look look = execs.look(L1, "c1", IDLE, true, false);
+    assertEquals(Optional.empty(), look.waits());
+    start("since", Map.of(), "true");
+    assertEquals(
+        Optional.of(new LeaseLauncher.ShrinkWait("a command started in it", true)),
+        execs.set(L1, look, set::incrementAndGet));
+    LeaseExecs.Look old =
+        new LeaseExecs.Look(
+            Optional.empty(), true, look.starts() + 1,
+            System.nanoTime() - LeaseExecs.LOOK_VALID.toNanos() - 1);
+    assertTrue(execs.set(L1, old, set::incrementAndGet).isPresent());
+    assertEquals(0, set.get());
+  }
+
+  @Test
+  void whatAnEndedCommandLeftBehindIsEndedOnlyWhenItHoldsAShrink() throws Exception {
+    long left = leaveBehind("ended", "");
+    long unmarked = leaveBehind("unmarked", "env -u QITS_EXEC_DIR");
+    long unknown = leaveBehind("unknown", "env QITS_EXEC_DIR=" + base + "nobody");
+    long lookalike =
+        leaveBehind("lookalike", "env -u QITS_EXEC_DIR OTHER=\"a\nQITS_EXEC_DIR=" + ed("ended") + "\"");
+    using(20);
+    assertEquals(Optional.empty(), clearing());
+    assertTrue(alive(left), "a later step may use it, and it holds nothing back");
+
+    Path cgroup = using(500);
+    assertTrue(waits().isPresent());
+    assertTrue(alive(left), "an estate's look ends nothing");
+    long looks = looks();
+    try (LogCapture log = LogCapture.start(LeaseExecs.class)) {
+      assertTrue(clearing().orElse("").contains("cannot be reclaimed"));
+      assertTrue(
+          log.lines().stream()
+              .anyMatch(l -> l.contains("ended 1 process(es) that exec ended left behind in lease " + L1)),
+          () -> "" + log.lines());
+    }
+    assertEquals(looks + 2, looks(), "looked at again after it");
+    assertFalse(alive(left));
+    assertTrue(alive(unmarked), "one an older runner's command left has no marker");
+    assertTrue(alive(unknown), "the marker of no command here");
+    assertTrue(alive(lookalike), "a value that reads like the marker is none");
+    Files.writeString(cgroup.resolve("memory.current"), (4L << 20) + "\n");
+    assertEquals(Optional.empty(), clearing());
+  }
+
+  @Test
+  void nothingIsEndedWhileACommandRunsOrInALeaseThatIsNoReleaseLease() throws Exception {
+    long left = leaveBehind("ended", "");
+    using(500);
+    Path go = dir.resolve("go");
+    start("runs", Map.of(), "sh", "-c", "while [ ! -f \"$1\" ]; do sleep 0.05; done", "x", go.toString());
+    long running = pidIn(ed("runs").resolve("pid"));
+    assertTrue(clearing().isPresent());
+    assertTrue(alive(left), "the command that runs may use it");
+    assertTrue(alive(running));
+    Files.createFile(go);
+    awaitEnd("runs");
+
+    LeaseEntry release = estate.get(L1);
+    estate.put(
+        L1,
+        new LeaseEntry(
+            L1, SlotType.DESK, DesiredState.RUNNING, release.spec(), "h", "desk-1", null));
+    assertTrue(clearing().isPresent());
+    assertTrue(alive(left));
+
+    estate.put(L1, release);
+    assertTrue(clearing().isPresent());
+    assertFalse(alive(left));
+  }
+
+  /** The script by itself: it looks for a running command again before its signals. */
+  @Test
+  void theScriptThatEndsLeftoversRefusesWhileACommandRuns() throws Exception {
+    long left = leaveBehind("ended", "");
+    start("runs", Map.of(), "sleep", "300");
+    mine(ed("runs").resolve("pid"));
+    Process script =
+        new ProcessBuilder(shell(), "-c", LeaseExecs.LEFTOVERS, "qits-exec", base, "2", "1").start();
+    assertEquals("busy\ndone\n", new String(script.getInputStream().readAllBytes()));
+    assertTrue(alive(left));
+    ask(ExecOp.CANCEL, "runs", null, null, null, null);
+  }
+
+  @Test
+  void whatIgnoresTheTermIsKilled() throws Exception {
+    Path file = dir.resolve("deaf-left");
+    start(
+        "deafleft", Map.of(), "sh", "-c", "(setsid sh -c \"$1\" &)", "x",
+        "trap '' TERM; echo $$ > " + file + "; while :; do sleep 0.1; done");
+    long pid = mine(file);
+    awaitEnd("deafleft");
+    using(500);
+    clearing();
+    assertFalse(alive(pid));
+  }
+
+  @Test
+  void aCancelEndsAProcessThatDetachedBefore() throws Exception {
+    Path file = dir.resolve("detached");
+    start("parent", Map.of(), "sh", "-c", "(setsid sh -c \"$1\" &); sleep 300", "x", stays(file));
+    long pid = mine(file);
+    long lead = pidIn(ed("parent").resolve("pid"));
+    awaitTrue(
+        () -> ProcessHandle.of(pid).flatMap(ProcessHandle::parent)
+            .map(p -> p.pid() != lead && p.info().command().map(c -> !c.endsWith("sh")).orElse(true))
+            .orElse(true));
+    long bystander = leaveBehind("other", "");
+
+    ask(ExecOp.CANCEL, "parent", null, null, null, null);
+    assertFalse(alive(pid));
+    assertTrue(alive(bystander), "another command's process is not this cancel's");
+    assertTrue(Files.exists(ed("parent").resolve("gone")));
+  }
+
+  @Test
+  void pagesNotYetWrittenAreWrittenWhenTheyAloneHoldAShrink() throws Exception {
+    Path cgroup = using(900);
+    Path synced = dir.resolve("synced");
+    execs.work(work.toString());
+    // a sync that takes a moment and leaves the page cache clean
+    Path sync = dir.resolve("bin").resolve("sync");
+    Path clean = dir.resolve("clean");
+    memoryStat(cgroup, 860, 0);
+    Files.move(cgroup.resolve("memory.stat"), clean);
+    memoryStat(cgroup, 860, 400);
+    Files.writeString(
+        sync, "#!/bin/sh\necho \"$*\" >> " + synced + "\nsleep 1\ncat " + clean + " > "
+            + cgroup.resolve("memory.stat") + "\n");
+    Files.setPosixFilePermissions(sync, PosixFilePermissions.fromString("rwx------"));
+    long left = leaveBehind("ended", "");
+
+    assertTrue(waits().isPresent(), "an estate's look does not wait for a sync");
+    assertFalse(Files.exists(synced));
+    assertEquals(Optional.empty(), clearing());
+    assertEquals("-f " + work + "\n", Files.readString(synced));
+    assertTrue(alive(left), "nothing is ended for what a sync solves");
+  }
+
+  @Test
+  void aSmallerLimitLeavesAMarginAndAnIdleContainerStillFits() throws Exception {
+    // a fresh release container peaks at about 4 MiB
+    using(4);
+    assertEquals(Optional.empty(), waits());
+    using(96);
+    assertEquals(Optional.empty(), waits());
+    using(97);
+    assertTrue(waits().isPresent(), "31 MiB free is too little");
   }
 
   @Test
@@ -788,11 +1031,11 @@ class LeaseExecsTest {
     starting.await();
     assertEquals(
         Optional.of(new LeaseLauncher.ShrinkWait("a command starts in it", true)),
-        slow.shrink(L1, "c1", IDLE, true, set::incrementAndGet));
+        heldShrink(slow, set));
     started.countDown();
     assertEquals(
         DockerStatus.OK, start.get(20, java.util.concurrent.TimeUnit.SECONDS).status());
-    assertEquals(Optional.empty(), slow.shrink(L1, "c1", IDLE, true, set::incrementAndGet));
+    assertEquals(Optional.empty(), heldShrink(slow, set));
     assertEquals(1, set.get());
   }
 
@@ -853,7 +1096,10 @@ class LeaseExecsTest {
     long pid = pidIn(ed("never").resolve("pid"));
     Path immortal = Files.createFile(dir.resolve("immortal"));
     try (LogCapture log = LogCapture.start(LeaseExecs.class)) {
+      long before = System.nanoTime();
       ExecResult cancelled = ask(ExecOp.CANCEL, "never", null, null, null, null);
+      long took = Duration.ofNanos(System.nanoTime() - before).toMillis();
+      assertTrue(took < 14_000, () -> "qits-system waits 15 s, the cancel took " + took + " ms");
       assertEquals(DockerStatus.OK, cancelled.status(), cancelled::toString);
       assertTrue(
           log.lines().stream()

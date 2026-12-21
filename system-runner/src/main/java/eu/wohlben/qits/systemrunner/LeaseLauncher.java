@@ -19,12 +19,16 @@ import eu.wohlben.qits.systemrunner.protocol.Limits;
 import eu.wohlben.qits.systemrunner.protocol.MountPolicy;
 import eu.wohlben.qits.systemrunner.protocol.SlotImages;
 import eu.wohlben.qits.systemrunner.protocol.SystemRunnerProtocol;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -198,28 +202,48 @@ final class LeaseLauncher {
    */
   record ShrinkWait(String why, boolean byWork) {}
 
-  /** Sets a container's smaller memory limit once it may ({@link LeaseExecs#shrink}). */
-  @FunctionalInterface
+  /** Sets a container's smaller memory limit once it may ({@link LeaseExecs}). */
   interface ShrinkCheck {
     /**
-     * Runs {@code set} when {@code container} may be limited to {@code wanted} bytes now, else
-     * answers why not. {@code kept}: the container may have kept a larger limit than it was
-     * granted, so a command that started under more than {@code wanted} is a reason as well.
+     * Whether {@code container} may be limited to {@code wanted} bytes now. {@code kept}: the
+     * container may have kept a larger limit than it was granted, so a command that started under
+     * more than {@code wanted} is a reason as well. {@code clear}: also end or write out what holds
+     * the memory, which takes longer: never under the converge lock.
      */
-    Optional<ShrinkWait> shrink(
-        String leaseId, String container, long wanted, boolean kept, Runnable set);
+    LeaseExecs.Look look(
+        String leaseId, String container, long wanted, boolean kept, boolean clear);
+
+    /** Runs {@code set} when {@code look} still allows it, else answers why not. */
+    Optional<ShrinkWait> set(String leaseId, LeaseExecs.Look look, Runnable set);
   }
 
   private final ShrinkCheck shrinkCheck;
 
-  /** The attempt at a held shrink that is warned of: at the look's 15 s, most of a minute. */
-  static final int SHRINK_WARN_ATTEMPT = 4;
+  /**
+   * How many tries of a held shrink follow each other within seconds, so that a short reason does
+   * not keep the limit until the next command's end; later ones come at the look's 15 s.
+   */
+  static final int SHRINK_QUICK_TRIES = 3;
+
+  /** The attempt at a held shrink that is warned of: with the quick ones, most of a minute. */
+  static final int SHRINK_WARN_ATTEMPT = SHRINK_QUICK_TRIES + 4;
+
+  /** How long a shrink may wait for running commands alone before that is warned of too. */
+  static final Duration SHRINK_WARN_AFTER = Duration.ofMinutes(10);
 
   /**
-   * Per lease whose smaller limit waits (qits-4348), how often it was tried while something else
-   * than a running command kept it.
+   * A smaller limit that waits (qits-4348).
+   *
+   * @param since when it was first held
+   * @param tries how often it was held
+   * @param faults how often by something else than a running command
    */
-  private final Map<String, Integer> heldShrinks = new ConcurrentHashMap<>();
+  private record HeldShrink(Instant since, int tries, int faults, boolean warned) {}
+
+  /** Per lease, its smaller limit that waits. Changed under the converge lock alone. */
+  private final Map<String, HeldShrink> heldShrinks = new ConcurrentHashMap<>();
+
+  private final Clock clock;
 
   /** The node's kvm device (qits-4172), asked at the create of a lease that requires it. */
   private final KvmProbe kvm;
@@ -242,7 +266,9 @@ final class LeaseLauncher {
       NodeGitObjectsView nodeGit,
       UserNamespaceProfile userNamespaces,
       KvmProbe kvm,
-      ShrinkCheck shrinkCheck) {
+      ShrinkCheck shrinkCheck,
+      Clock clock) {
+    this.clock = clock;
     this.shrinkCheck = shrinkCheck;
     this.kvm = kvm;
     this.userNamespaces = userNamespaces;
@@ -312,7 +338,12 @@ final class LeaseLauncher {
   /** Records that docker holds the entry's container at the entry's memory (qits-3983). */
   private void applied(LeaseEntry entry, long bytes) {
     appliedMemory.put(entry.leaseId(), new AppliedMemory(entry.memoryGeneration(), bytes));
-    heldShrinks.remove(entry.leaseId());
+    HeldShrink held = heldShrinks.remove(entry.leaseId());
+    if (held != null) {
+      LOG.infof(
+          "system-runner's lease %s has its memory of %s after %d s of waiting",
+          entry.leaseId(), entry.memory(), Duration.between(held.since(), clock.instant()).toSeconds());
+    }
   }
 
   /** The leases whose smaller memory limit waits (qits-4348). */
@@ -320,22 +351,80 @@ final class LeaseLauncher {
     return Set.copyOf(heldShrinks.keySet());
   }
 
+  /** Those of {@link #heldShrinks()} that are still tried within seconds. */
+  Set<String> quickShrinks() {
+    Set<String> quick = new HashSet<>();
+    heldShrinks.forEach(
+        (leaseId, held) -> {
+          if (held.tries() <= SHRINK_QUICK_TRIES) {
+            quick.add(leaseId);
+          }
+        });
+    return quick;
+  }
+
   /**
-   * Tries the entry's memory again on its running container (qits-4348), and nothing else of the
-   * entry: another spec is the estate's convergence's. Never throws.
+   * What {@link #lookAgain} found in {@code containerId} for {@code entry}'s memory; both null when
+   * nothing ran to look into.
    */
-  void retryShrink(LeaseEntry entry) {
+  record ShrinkRetry(LeaseEntry entry, String containerId, LeaseExecs.Look look) {}
+
+  /**
+   * The slow half of another try of a held shrink (qits-4348): the look, with what clears the way
+   * for it. Outside the converge lock, so it changes nothing here; {@link #settle} does. No look
+   * when the container does not run; empty when docker did not say. Never throws.
+   */
+  Optional<ShrinkRetry> lookAgain(LeaseEntry entry) {
     try {
+      Long wanted = bytes(entry.memory());
       String name = names.container(entry.leaseId());
-      Optional<LeaseContainers.Seen> seen = containers.inspect(name);
-      if (seen.isPresent() && seen.get().running()) {
-        resize(entry, seen.get(), name);
-      } else {
-        heldShrinks.remove(entry.leaseId());
+      Optional<LeaseContainers.Seen> seen =
+          containers.inspect(name).filter(LeaseContainers.Seen::running);
+      if (wanted == null || seen.isEmpty()) {
+        return Optional.of(new ShrinkRetry(entry, null, null));
       }
+      return Optional.of(
+          new ShrinkRetry(
+              entry, seen.get().id(), shrinkCheck.look(entry.leaseId(), name, wanted, true, true)));
     } catch (RuntimeException e) {
-      LOG.debugf(
-          "system-runner could not retry lease %s's memory: %s", entry.leaseId(), e.getMessage());
+      LOG.debugf("system-runner could not look into lease %s: %s", entry.leaseId(), e.getMessage());
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * The other half, under the converge lock: the limit is set, or held on. {@code now} is the
+   * latest estate's entry; nothing is done when it asks for another memory than the look was for,
+   * when the shrink no longer waits, or when the container is another one. Never throws.
+   */
+  void settle(ShrinkRetry retry, LeaseEntry now) {
+    String leaseId = now.leaseId();
+    if (!heldShrinks.containsKey(leaseId)
+        || !Objects.equals(now.memory(), retry.entry().memory())
+        || now.memoryGeneration() != retry.entry().memoryGeneration()) {
+      return;
+    }
+    try {
+      String name = names.container(leaseId);
+      Optional<LeaseContainers.Seen> found = containers.inspect(name);
+      if (found.isEmpty() || !found.get().running() || bytes(now.memory()) == null) {
+        heldShrinks.remove(leaseId);
+        return;
+      }
+      if (!found.get().id().equals(retry.containerId())) {
+        return;
+      }
+      LeaseContainers.Seen seen = found.get();
+      long wanted = bytes(now.memory());
+      if (seen.memoryBytes() != null && wanted >= seen.memoryBytes()) {
+        resize(now, seen, name);
+        return;
+      }
+      shrinkCheck
+          .set(leaseId, retry.look(), () -> update(now, seen, name, wanted))
+          .ifPresent(waits -> holdShrink(now, seen, waits));
+    } catch (RuntimeException e) {
+      LOG.debugf("system-runner could not retry lease %s's memory: %s", leaseId, e.getMessage());
     }
   }
 
@@ -425,7 +514,9 @@ final class LeaseLauncher {
    * kernel kills processes inside the {@code docker update} itself when the new limit is below
    * what it can reclaim. The container keeps the limit it has, the inventory reports that limit as
    * this entry's generation, so the owner may start a command that needs no more, and the shrink
-   * is tried again at every look and convergence and when a command ends. A shrink that was held
+   * is tried again within seconds at first, then at every look, after every convergence and when a
+   * command ends ({@link #lookAgain}, {@link #settle}). Only the first look is made here: a
+   * convergence of a lease whose shrink waits already just notes the entry. A shrink that was held
    * also waits for each command that started under more than the new limit, as a JVM sizes its heap
    * from the limit it starts under. So does the first one of a lease this process has no record
    * of: a runner before a restart may have held it. A larger limit never waits.
@@ -440,10 +531,14 @@ final class LeaseLauncher {
       return;
     }
     if (seen.memoryBytes() == null || wanted < seen.memoryBytes()) {
-      boolean kept =
-          heldShrinks.containsKey(entry.leaseId()) || !appliedMemory.containsKey(entry.leaseId());
+      if (heldShrinks.containsKey(entry.leaseId())) {
+        keeps(entry, seen);
+        return;
+      }
+      boolean kept = !appliedMemory.containsKey(entry.leaseId());
+      LeaseExecs.Look look = shrinkCheck.look(entry.leaseId(), name, wanted, kept, false);
       shrinkCheck
-          .shrink(entry.leaseId(), name, wanted, kept, () -> update(entry, seen, name, wanted))
+          .set(entry.leaseId(), look, () -> update(entry, seen, name, wanted))
           .ifPresent(waits -> holdShrink(entry, seen, waits));
       return;
     }
@@ -467,29 +562,45 @@ final class LeaseLauncher {
     }
   }
 
-  /**
-   * Keeps a shrink that waits: the limit the container has is recorded as the entry's generation
-   * ({@link AppliedMemory}), and the shrink stays in {@link #heldShrinks} to be tried again. Logged
-   * at its first attempt, and once as a warning when it goes on; an attempt that waits only for a
-   * command that runs does not count towards the warning.
-   */
-  private void holdShrink(LeaseEntry entry, LeaseContainers.Seen seen, ShrinkWait wait) {
+  /** Records the larger limit a held shrink keeps as the entry's generation ({@link AppliedMemory}). */
+  private void keeps(LeaseEntry entry, LeaseContainers.Seen seen) {
     if (seen.memoryBytes() != null) {
       appliedMemory.put(
           entry.leaseId(), new AppliedMemory(entry.memoryGeneration(), seen.memoryBytes()));
     }
-    boolean first = !heldShrinks.containsKey(entry.leaseId());
-    int attempt = heldShrinks.merge(entry.leaseId(), wait.byWork() ? 0 : 1, Integer::sum);
-    boolean warn = !wait.byWork() && attempt == SHRINK_WARN_ATTEMPT;
-    if (!first && !warn) {
+  }
+
+  /**
+   * Keeps a shrink that waits: the limit the container has is recorded ({@link #keeps}), and the
+   * shrink stays in {@link #heldShrinks} to be tried again. Logged at its first attempt, and once
+   * as a warning when it goes on: at {@link #SHRINK_WARN_ATTEMPT}, not counting an attempt that
+   * waits only for a command that runs, or after {@link #SHRINK_WARN_AFTER} whatever it waits for.
+   */
+  private void holdShrink(LeaseEntry entry, LeaseContainers.Seen seen, ShrinkWait wait) {
+    keeps(entry, seen);
+    HeldShrink before = heldShrinks.get(entry.leaseId());
+    Instant now = clock.instant();
+    Instant since = before == null ? now : before.since();
+    int faults = (before == null ? 0 : before.faults()) + (wait.byWork() ? 0 : 1);
+    Duration held = Duration.between(since, now);
+    boolean warned = before != null && before.warned();
+    boolean warn =
+        !warned
+            && ((!wait.byWork() && faults >= SHRINK_WARN_ATTEMPT)
+                || held.compareTo(SHRINK_WARN_AFTER) >= 0);
+    heldShrinks.put(
+        entry.leaseId(),
+        new HeldShrink(since, (before == null ? 0 : before.tries()) + 1, faults, warned || warn));
+    if (before != null && !warn) {
       return;
     }
     LOG.logf(
         warn ? Logger.Level.WARN : Logger.Level.INFO,
-        "system-runner keeps lease %s's memory at %s bytes and does not set %s yet: %s",
+        "system-runner keeps lease %s's memory at %s bytes and does not set %s yet, for %d s now: %s",
         entry.leaseId(),
         seen.memoryBytes(),
         entry.memory(),
+        held.toSeconds(),
         wait.why());
   }
 
