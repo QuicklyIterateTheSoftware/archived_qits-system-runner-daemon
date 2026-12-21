@@ -39,9 +39,10 @@ import java.util.List;
  *     or null. Left out of the wire when null
  * @param memoryLimitGeneration the {@link LeaseEntry#memoryGeneration} of the last entry whose
  *     {@code memory} the runner applied to the container — its {@code docker update} succeeded, or
- *     the container already had it — when that memory is the {@code memoryLimitBytes} of this same
+ *     the container already had it, or the runner keeps the container's larger limit because the
+ *     smaller one cannot be set yet (qits-4348) — when that memory is the {@code memoryLimitBytes} of this same
  *     report (qits-3983); null otherwise, and whenever {@code memoryLimitBytes} is. It is what
- *     tells the owner a limit equal to its grant is that grant applied, not a value left over from
+ *     tells the owner a limit no smaller than its grant is its runner's answer to that grant, not a value left over from
  *     before a resize the runner has not reached yet. Left out of the wire when null
  */
 public record LeaseReport(

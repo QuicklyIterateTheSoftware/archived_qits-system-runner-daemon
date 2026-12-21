@@ -1863,7 +1863,7 @@ class EstateReconcileTest {
       assertEquals(2, kept.size(), () -> "one INFO, one WARN: " + log.lines());
       LeaseReport held = report(host.all(Inventory.class).getLast(), L1);
       assertEquals(twoG, held.memoryLimitBytes(), "reported at the size it has");
-      assertEquals(5L, held.memoryLimitGeneration());
+      assertEquals(6L, held.memoryLimitGeneration(), "as the answer to the current entry");
     }
 
     // memory in use that cannot be reclaimed holds it as well
@@ -1881,6 +1881,79 @@ class EstateReconcileTest {
     awaitInventory(
         i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
             && Long.valueOf(6).equals(r.memoryLimitGeneration())));
+  }
+
+  /**
+   * A command that needs less than the kept limit starts under it, so the shrink then waits for
+   * that command too, without a warning, and a new entry's generation is answered with the limit
+   * the container keeps.
+   */
+  @Test
+  void aHeldShrinkWaitsForTheCommandThatRunsAndIsThenApplied() throws Exception {
+    long oneG = 1073741824L;
+    long twoG = 2147483648L;
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, twoG);
+    estateThenAck(granted(L1, "2g", 5));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(5).equals(r.memoryLimitGeneration())));
+
+    shrinkLook("left e1 2\ndone\n");
+    host.send(new Estate(List.of(granted(L1, "128m", 6)), List.of()));
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(twoG).equals(r.memoryLimitBytes())
+        && Long.valueOf(6).equals(r.memoryLimitGeneration())));
+
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      shrinkLook("runs e2 " + twoG + "\nneed 1048576\ndone\n");
+      host.send(new Estate(List.of(granted(L1, "1g", 7)), List.of()));
+      awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(twoG).equals(r.memoryLimitBytes())
+          && Long.valueOf(7).equals(r.memoryLimitGeneration())));
+      long looks = docker.calls("exec").size();
+      awaitTrue(() -> docker.calls("exec").size() > looks + LeaseLauncher.SHRINK_WARN_ATTEMPT);
+      assertTrue(docker.calls("update").isEmpty(), "the limit stays while e2 runs");
+      assertTrue(log.lines().stream().noneMatch(l -> l.startsWith("WARN")), () -> "" + log.lines());
+    }
+
+    shrinkLook("need 1048576\ndone\n");
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", String.valueOf(oneG), "--memory-swap", String.valueOf(twoG),
+        lease(L1))));
+    inspectedAt(L1, oneG);
+    awaitInventory(
+        i -> leaseOf(i, L1, r -> Long.valueOf(oneG).equals(r.memoryLimitBytes())
+            && Long.valueOf(7).equals(r.memoryLimitGeneration())));
+  }
+
+  /** With nothing held, a shrink does not ask what runs. */
+  @Test
+  void anOrdinaryShrinkIsAppliedWhileACommandRuns() throws Exception {
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    estateThenAck(granted(L1, "2g", 5));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(5).equals(r.memoryLimitGeneration())));
+    shrinkLook("runs e2 2147483648\nneed 1048576\ndone\n");
+    host.send(new Estate(List.of(granted(L1, "1g", 6)), List.of()));
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", "1073741824", "--memory-swap", "2147483648", lease(L1))));
+  }
+
+  /** A restarted runner does not know whether the limit was kept, so it waits for what runs. */
+  @Test
+  void theFirstShrinkARestartedRunnerSeesWaitsForTheCommandThatRuns() throws Exception {
+    docker.container(
+        lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    inspectedAt(L1, 2147483648L);
+    shrinkLook("runs e2 2147483648\nneed 1048576\ndone\n");
+    estateThenAck(granted(L1, "1g", 6));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> Long.valueOf(6).equals(r.memoryLimitGeneration())));
+    assertTrue(docker.calls("update").isEmpty());
+    shrinkLook("done\n");
+    awaitCall(calls -> has(calls, List.of(
+        "update", "--memory", "1073741824", "--memory-swap", "2147483648", lease(L1))));
   }
 
   @Test

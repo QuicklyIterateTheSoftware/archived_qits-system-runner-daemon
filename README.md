@@ -1134,9 +1134,13 @@ lease without a step script — the preparer too — is FAILED. So release the r
 A lease's memory limit goes down only when nothing in it would be killed for it (qits-4348). Before
 a `docker update` to a smaller limit the runner looks into the container: a cancelled command with
 live processes, or more memory in use than the new limit that the kernel cannot reclaim, keeps the
-limit as it is. The inventory then reports the larger `memoryLimitBytes` with the generation it was
-applied for, and the shrink is tried again after a cancel, at every look (15 s) and with every
-estate. One that still waits at the fourth try is a WARN. A larger limit is set at once. `CANCEL`
+limit as it is. The inventory then reports the larger `memoryLimitBytes` with the current entry's
+`memoryLimitGeneration`, so a command that needs no more than that may start, and the shrink is tried
+again after a cancel, when a command ends, at every look (15 s) and with every estate. A shrink that
+was held also waits for every running command that started under more than the new limit (`START`
+notes it in the command's `limit` file), because a JVM sizes its heap from the limit it starts under;
+so does the first shrink a restarted runner sees. One still held by anything but a running command at
+the fourth such try is a WARN. A larger limit is set at once. `CANCEL`
 ends a command's descendants outside its process group too, and answers once they are gone, or
 warns that some outlived the kill.
 

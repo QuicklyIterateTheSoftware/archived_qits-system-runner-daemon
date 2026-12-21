@@ -3,6 +3,7 @@ package eu.wohlben.qits.systemrunner;
 import eu.wohlben.qits.containers.driver.docker.ContainerProcess;
 import eu.wohlben.qits.runner.toolkit.DockerCommand;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
+import eu.wohlben.qits.systemrunner.LeaseLauncher.ShrinkWait;
 import eu.wohlben.qits.systemrunner.protocol.DesiredState;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.Exec;
@@ -27,6 +28,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -65,7 +69,7 @@ import org.jboss.logging.Logger;
  * is no wall between requests, and a request's lease may take a secret too.
  *
  * <p><b>Files</b>: the command's directory is 0711, its log 0600, the state files ({@code oom0},
- * {@code pid}, {@code exit}) 0644; the command itself runs under umask 022.
+ * {@code limit}, {@code pid}, {@code exit}) 0644; the command itself runs under umask 022.
  *
  * <p><b>States</b> are read for the commands qits-system names, never by listing {@code /tmp}. They
  * come from the files: {@code exit} is EXITED; else a {@code cancelled} marker is
@@ -158,11 +162,11 @@ final class LeaseExecs {
       """;
 
   /**
-   * {@code sh -c START qits-exec <inner> <dir> <secrets dir>}, with all else on stdin (see {@link
+   * {@code sh -c START qits-exec <inner> <dir> <secrets dir> <cgroup>}, with all else on stdin (see {@link
    * #stdinOf}): the workdir, the command and its environment. No byte of them is on a command line, so neither a
    * secret nor the runner's locale can touch them. Export the environment, make the command's
    * directory (0711; its log 0600, the state files 0644, so the container's user reads the states
-   * of every command and only its own user the log), note the OOM kill count, and start {@link #INNER} in the background as its
+   * of every command and only its own user the log), note the OOM kill count and the memory limit it starts under ({@code limit}, qits-4348), and start {@link #INNER} in the background as its
    * own process group: {@code setsid} where the image has it, else the shell's job control ({@code
    * set -m}), which busybox refuses without a terminal. Exit 71 when the id is taken, 72 when a
    * value is not base64. An {@code @s KEY=<value>} line (qits-3510) is a secret written to a file
@@ -173,7 +177,7 @@ final class LeaseExecs {
    */
   static final String START =
       """
-      inner=$1; d=$2; s=$3; shift 3
+      inner=$1; d=$2; s=$3; cg=$4; shift 4
       umask 077
       dec() { printf '%s' "$1" | base64 -d && printf x; }
       sd=
@@ -219,6 +223,10 @@ final class LeaseExecs {
         while read -r k c; do [ "$k" = oom_kill ] && v=$c; done < /sys/fs/cgroup/memory.events
       fi
       echo "$v" > "$d/oom0" && chmod 0644 "$d/oom0"
+      if [ -r "$cg/memory.max" ]; then
+        read -r v < "$cg/memory.max"
+        echo "$v" > "$d/limit" && chmod 0644 "$d/limit"
+      fi
       : > "$d/log"
       if command -v setsid >/dev/null 2>&1; then
         setsid sh -c "$inner" qits-exec-run "$d" "$wd" "$sd" "$@" </dev/null >/dev/null 2>&1 &
@@ -376,7 +384,9 @@ final class LeaseExecs {
   /**
    * {@code sh -c SHRINK qits-exec <prefix> <cgroup>} (qits-4348): what a smaller memory limit
    * waits for. One {@code left <id> <count>} line per cancelled command with live processes — read
-   * from the files, so a runner that restarted since the cancel still knows — then {@code need
+   * from the files, so a runner that restarted since the cancel still knows — and one {@code runs
+   * <id> <limit>} line per command that runs, with the memory limit it started under ({@code -}
+   * when START noted none) — then {@code need
    * <bytes>}, the container's memory the kernel cannot simply drop: all of {@code memory.current}
    * but the clean page cache and the reclaimable slab, so a tmpfs file and a page not yet written
    * back count. No {@code need} line without cgroup v2's files. {@code done} last: without it the
@@ -396,6 +406,16 @@ final class LeaseExecs {
         if [ "$known" = ' ' ]; then : > "$d/gone"; continue; fi
         set -- $known
         echo "left ${d#"$p"} $#"
+      done
+      for m in "$p"*/pid; do
+        d=${m%/pid}
+        [ -f "$m" ] && [ ! -f "$d/exit" ] && [ ! -f "$d/cancelled" ] || continue
+        read -r lead _ < "$m"
+        case $lead in ''|*[!0-9]*) continue ;; esac
+        [ -d "/proc/$lead" ] || continue
+        lim=
+        [ -f "$d/limit" ] && read -r lim _ < "$d/limit"
+        echo "runs ${d#"$p"} ${lim:--}"
       done
       if [ -r "$cg/memory.current" ] && [ -r "$cg/memory.stat" ]; then
         read -r cur < "$cg/memory.current"
@@ -483,12 +503,19 @@ final class LeaseExecs {
   /** Active wait processes keyed by {@code leaseId/execId}, stopped on lease end or shutdown. */
   private final Map<String, Process> watchers = new ConcurrentHashMap<>();
 
+  /**
+   * Per lease, what keeps a START and a held shrink apart (qits-4348): a START holds the read lock
+   * until its command runs, a held shrink the write lock from its look to its {@code docker
+   * update}. So no command reads the larger limit just before it goes.
+   */
+  private final Map<String, ReadWriteLock> limits = new ConcurrentHashMap<>();
+
   private volatile boolean closed;
 
   /** The prefix of the commands' secret directories (qits-3510); {@link #SHM} but in a suite. */
   private volatile String shm = SHM;
 
-  /** Where {@link #SHRINK} reads the container's memory; {@link #CGROUP} but in a suite. */
+  /** Where {@link #START} and {@link #SHRINK} read the container's memory; {@link #CGROUP} but in a suite. */
   private volatile String cgroup = CGROUP;
 
   /** Why a release command waits for the node mirror now; empty: it may start (qits-3986). */
@@ -722,13 +749,21 @@ final class LeaseExecs {
     List<String> command =
         List.of(
             "sh", "-c", START, "qits-exec", INNER, dir(request.execId()),
-            secretsDir(request.execId()));
+            secretsDir(request.execId()), cgroup);
     ExecEnv execEnv = envOf(request, entry);
-    RunnerDocker.Result ran =
-        stdinRunner.run(
-            execArgv(container, true, command),
-            stdinOf(execEnv.env(), execEnv.unset(), workdir, request.argv(), request.secretFiles()),
-            docker.deadline());
+    Lock limit = limitOf(request.leaseId()).readLock();
+    RunnerDocker.Result ran;
+    limit.lock();
+    try {
+      ran =
+          stdinRunner.run(
+              execArgv(container, true, command),
+              stdinOf(
+                  execEnv.env(), execEnv.unset(), workdir, request.argv(), request.secretFiles()),
+              docker.deadline());
+    } finally {
+      limit.unlock();
+    }
     if (ran.exitCode() == 71) {
       return refused(request, "exec " + request.execId() + " exists already").orElseThrow();
     }
@@ -1109,14 +1144,50 @@ final class LeaseExecs {
         request.requestId(), states.status(), states.detail(), "", null, false, states.execs());
   }
 
+  private ReadWriteLock limitOf(String leaseId) {
+    return limits.computeIfAbsent(leaseId, ignored -> new ReentrantReadWriteLock());
+  }
+
+  /**
+   * {@code set} run when {@code container}'s memory limit may go down to {@code wanted} bytes now
+   * ({@link #shrinkWaits}), else why not (qits-4348). When the container may have {@code kept} a
+   * larger limit, no command starts between the look and the {@code docker update}, and one that
+   * is starting is waited for by another attempt, never here.
+   */
+  Optional<ShrinkWait> shrink(
+      String leaseId, String container, long wanted, boolean kept, Runnable set) {
+    if (!kept) {
+      Optional<ShrinkWait> waits = shrinkWaits(container, wanted, false);
+      if (waits.isEmpty()) {
+        set.run();
+      }
+      return waits;
+    }
+    Lock limit = limitOf(leaseId).writeLock();
+    if (!limit.tryLock()) {
+      return Optional.of(new ShrinkWait("a command starts in it", true));
+    }
+    try {
+      Optional<ShrinkWait> waits = shrinkWaits(container, wanted, true);
+      if (waits.isEmpty()) {
+        set.run();
+      }
+      return waits;
+    } finally {
+      limit.unlock();
+    }
+  }
+
   /**
    * Why {@code container}'s memory limit may not go down to {@code wanted} bytes now, or empty when
    * it may (qits-4348): a cancelled command still has processes, or the memory in use that the
    * kernel cannot drop is more than that — whoever holds it. The kernel kills processes at once
    * when a limit is set below what it can reclaim. A look that fails is a reason too. Without
-   * cgroup v2's files only the processes decide.
+   * cgroup v2's files only the processes decide. When the container may have {@code kept} a larger
+   * limit, a command that runs and started under more than {@code wanted}, or under a limit nobody
+   * noted, is a reason too, named only when there is no other.
    */
-  Optional<String> shrinkWaits(String container, long wanted) {
+  Optional<ShrinkWait> shrinkWaits(String container, long wanted, boolean kept) {
     RunnerDocker.Result ran =
         docker.run(
             execArgv(
@@ -1125,19 +1196,30 @@ final class LeaseExecs {
     List<String> lines =
         ran.stdout() == null ? List.of() : ran.stdout().lines().map(String::strip).toList();
     if (!ran.ok() || !lines.contains("done")) {
-      return Optional.of("what runs in it could not be read: " + LeaseLauncher.brief(ran.detail()));
+      return Optional.of(
+          new ShrinkWait(
+              "what runs in it could not be read: " + LeaseLauncher.brief(ran.detail()), false));
     }
+    Optional<ShrinkWait> runs = Optional.empty();
     for (String line : lines) {
       String[] f = line.split(" ");
       if (f[0].equals("left") && f.length == 3) {
-        return Optional.of("cancelled exec " + f[1] + " still has " + f[2] + " process(es)");
+        return Optional.of(
+            new ShrinkWait(
+                "cancelled exec " + f[1] + " still has " + f[2] + " process(es)", false));
+      }
+      if (kept && runs.isEmpty() && f[0].equals("runs") && f.length == 3) {
+        Long under = longNumber(f[2]);
+        if (under == null || under > wanted) {
+          runs = Optional.of(new ShrinkWait("exec " + f[1] + " started under a larger limit", true));
+        }
       }
       Long need = f[0].equals("need") && f.length == 2 ? longNumber(f[1]) : null;
       if (need != null && need > wanted) {
-        return Optional.of(need + " bytes in use cannot be reclaimed");
+        return Optional.of(new ShrinkWait(need + " bytes in use cannot be reclaimed", false));
       }
     }
-    return Optional.empty();
+    return runs;
   }
 
   /**
@@ -1285,6 +1367,7 @@ final class LeaseExecs {
    */
   void retain(Set<String> running) {
     secrets.keySet().removeIf(k -> !running.contains(k.substring(0, k.indexOf('/'))));
+    limits.keySet().retainAll(running);
     watchers
         .entrySet()
         .removeIf(

@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -703,7 +704,96 @@ class LeaseExecsTest {
   private static final long IDLE = 128L << 20;
 
   private Optional<String> waits() {
-    return execs.shrinkWaits("c1", IDLE);
+    return execs.shrinkWaits("c1", IDLE, false).map(LeaseLauncher.ShrinkWait::why);
+  }
+
+  /** A shrink to {@link #IDLE} of a container that kept a larger limit; {@code set} counts it. */
+  private Optional<LeaseLauncher.ShrinkWait> heldShrink(AtomicInteger set) {
+    return execs.shrink(L1, "c1", IDLE, true, set::incrementAndGet);
+  }
+
+  @Test
+  void aHeldShrinkWaitsForTheCommandThatStartedUnderTheLargerLimit() throws Exception {
+    Path cgroup = Files.createDirectories(dir.resolve("cgroup"));
+    execs.cgroup(cgroup.toString());
+    Path go = dir.resolve("go");
+    AtomicInteger set = new AtomicInteger();
+    Files.writeString(cgroup.resolve("memory.max"), (2048L << 20) + "\n");
+    start("big", Map.of(), "sh", "-c", "while [ ! -f \"$1\" ]; do sleep 0.05; done", "x", go.toString());
+    // the note is the limit it started under, whatever the container has later
+    Files.writeString(cgroup.resolve("memory.max"), IDLE + "\n");
+
+    LeaseLauncher.ShrinkWait waits = heldShrink(set).orElseThrow();
+    assertEquals("exec big started under a larger limit", waits.why());
+    assertTrue(waits.byWork());
+    assertEquals(0, set.get());
+    assertEquals(Optional.empty(), waits(), "an ordinary shrink does not wait for it");
+
+    Files.createFile(go);
+    awaitEnd("big");
+    assertEquals(Optional.empty(), heldShrink(set));
+    assertEquals(1, set.get(), "applied once it ended");
+  }
+
+  @Test
+  void aHeldShrinkDoesNotWaitForACommandThatStartedUnderNoMoreThanIt() throws Exception {
+    Path cgroup = Files.createDirectories(dir.resolve("cgroup"));
+    execs.cgroup(cgroup.toString());
+    AtomicInteger set = new AtomicInteger();
+    Files.writeString(cgroup.resolve("memory.max"), IDLE + "\n");
+    start("small", Map.of(), "sleep", "300");
+    assertEquals(Optional.empty(), heldShrink(set));
+    assertEquals(1, set.get());
+
+    // a command whose limit nobody noted, as one an older runner started, may have had more
+    Files.delete(ed("small").resolve("limit"));
+    assertTrue(heldShrink(set).orElseThrow().byWork());
+    assertEquals(1, set.get());
+    ask(ExecOp.CANCEL, "small", null, null, null, null);
+    assertEquals(Optional.empty(), heldShrink(set));
+  }
+
+  @Test
+  void aHeldShrinkIsNotSetWhileACommandStarts() throws Exception {
+    var starting = new java.util.concurrent.CountDownLatch(1);
+    var started = new java.util.concurrent.CountDownLatch(1);
+    RunnerDocker runner =
+        new RunnerDocker(IDENTITY, dir.resolve("docker").toString(), Duration.ofSeconds(20));
+    LeaseExecs slow =
+        new LeaseExecs(
+            runner,
+            new TargetNames(IDENTITY, TARGET),
+            new LeaseContainers(IDENTITY, TARGET, runner),
+            id -> Optional.ofNullable(estate.get(id)),
+            held::contains,
+            base,
+            (argv, stdin, deadline) -> {
+              starting.countDown();
+              try {
+                started.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              return new RunnerDocker.Result(0, "", "", false, false);
+            });
+    slow.cgroup(dir.resolve("no-cgroup").toString());
+    AtomicInteger set = new AtomicInteger();
+    var start =
+        java.util.concurrent.CompletableFuture.supplyAsync(
+            () ->
+                slow.answer(
+                    new Exec(
+                        UUID.randomUUID(), ExecOp.START, L1, "s1", List.of("true"), Map.of(), null,
+                        null, null, null)));
+    starting.await();
+    assertEquals(
+        Optional.of(new LeaseLauncher.ShrinkWait("a command starts in it", true)),
+        slow.shrink(L1, "c1", IDLE, true, set::incrementAndGet));
+    started.countDown();
+    assertEquals(
+        DockerStatus.OK, start.get(20, java.util.concurrent.TimeUnit.SECONDS).status());
+    assertEquals(Optional.empty(), slow.shrink(L1, "c1", IDLE, true, set::incrementAndGet));
+    assertEquals(1, set.get());
   }
 
   private long pidIn(Path file) throws Exception {

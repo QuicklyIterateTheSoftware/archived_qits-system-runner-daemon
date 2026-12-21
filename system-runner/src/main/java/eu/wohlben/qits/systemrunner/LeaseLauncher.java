@@ -176,6 +176,11 @@ final class LeaseLauncher {
    * container at that memory (qits-3983): written only after the {@code docker update} for that
    * same entry came back ok, or the container already had it, or a create made it with it — never
    * when a newer entry merely arrived, and a failed update leaves the record before it in place.
+   *
+   * <p>Also the larger limit a held shrink keeps, as the entry's generation (qits-4348): the owner
+   * then knows this limit as its answer to the current entry, not one from before it. Whether the
+   * shrink is done is never read from here: {@link #resize} compares docker's own limit, and
+   * {@link #heldShrinks} says what is tried again.
    */
   record AppliedMemory(long generation, long bytes) {}
 
@@ -186,11 +191,23 @@ final class LeaseLauncher {
    */
   private final Map<String, AppliedMemory> appliedMemory = new ConcurrentHashMap<>();
 
-  /** Whether a container's memory limit may go down now ({@link LeaseExecs#shrinkWaits}). */
+  /**
+   * Why a smaller memory limit waits (qits-4348).
+   *
+   * @param byWork whether it waits only for a command that runs or starts, which is no fault
+   */
+  record ShrinkWait(String why, boolean byWork) {}
+
+  /** Sets a container's smaller memory limit once it may ({@link LeaseExecs#shrink}). */
   @FunctionalInterface
   interface ShrinkCheck {
-    /** Why {@code container} may not be limited to {@code wanted} bytes now; empty: it may. */
-    Optional<String> waits(String container, long wanted);
+    /**
+     * Runs {@code set} when {@code container} may be limited to {@code wanted} bytes now, else
+     * answers why not. {@code kept}: the container may have kept a larger limit than it was
+     * granted, so a command that started under more than {@code wanted} is a reason as well.
+     */
+    Optional<ShrinkWait> shrink(
+        String leaseId, String container, long wanted, boolean kept, Runnable set);
   }
 
   private final ShrinkCheck shrinkCheck;
@@ -198,7 +215,10 @@ final class LeaseLauncher {
   /** The attempt at a held shrink that is warned of: at the look's 15 s, most of a minute. */
   static final int SHRINK_WARN_ATTEMPT = 4;
 
-  /** Per lease whose smaller limit waits (qits-4348), how often it was tried. */
+  /**
+   * Per lease whose smaller limit waits (qits-4348), how often it was tried while something else
+   * than a running command kept it.
+   */
   private final Map<String, Integer> heldShrinks = new ConcurrentHashMap<>();
 
   /** The node's kvm device (qits-4172), asked at the create of a lease that requires it. */
@@ -403,9 +423,12 @@ final class LeaseLauncher {
    *
    * <p><b>A smaller limit waits</b> while {@link ShrinkCheck} names a reason (qits-4348): the
    * kernel kills processes inside the {@code docker update} itself when the new limit is below
-   * what it can reclaim. The container keeps the limit it has, the inventory reports that limit
-   * and its older generation, and the shrink is tried again at every look and convergence. A
-   * larger limit never waits.
+   * what it can reclaim. The container keeps the limit it has, the inventory reports that limit as
+   * this entry's generation, so the owner may start a command that needs no more, and the shrink
+   * is tried again at every look and convergence and when a command ends. A shrink that was held
+   * also waits for each command that started under more than the new limit, as a JVM sizes its heap
+   * from the limit it starts under. So does the first one of a lease this process has no record
+   * of: a runner before a restart may have held it. A larger limit never waits.
    */
   private void resize(LeaseEntry entry, LeaseContainers.Seen seen, String name) {
     Long wanted = bytes(entry.memory());
@@ -417,14 +440,19 @@ final class LeaseLauncher {
       return;
     }
     if (seen.memoryBytes() == null || wanted < seen.memoryBytes()) {
-      Optional<String> waits = shrinkCheck.waits(name, wanted);
-      if (waits.isPresent()) {
-        holdShrink(entry, seen, waits.get());
-        return;
-      }
-    } else {
-      heldShrinks.remove(entry.leaseId());
+      boolean kept =
+          heldShrinks.containsKey(entry.leaseId()) || !appliedMemory.containsKey(entry.leaseId());
+      shrinkCheck
+          .shrink(entry.leaseId(), name, wanted, kept, () -> update(entry, seen, name, wanted))
+          .ifPresent(waits -> holdShrink(entry, seen, waits));
+      return;
     }
+    heldShrinks.remove(entry.leaseId());
+    update(entry, seen, name, wanted);
+  }
+
+  /** The {@code docker update} of {@link #resize}. */
+  private void update(LeaseEntry entry, LeaseContainers.Seen seen, String name, long wanted) {
     RunnerDocker.Result updated =
         docker.run(DockerArgv.updateMemory(docker.binary(), name, wanted, wanted * 2));
     if (updated.ok()) {
@@ -439,19 +467,30 @@ final class LeaseLauncher {
     }
   }
 
-  /** Logs a shrink that waits: at its first attempt, and once as a warning when it goes on. */
-  private void holdShrink(LeaseEntry entry, LeaseContainers.Seen seen, String why) {
-    int attempt = heldShrinks.merge(entry.leaseId(), 1, Integer::sum);
-    if (attempt != 1 && attempt != SHRINK_WARN_ATTEMPT) {
+  /**
+   * Keeps a shrink that waits: the limit the container has is recorded as the entry's generation
+   * ({@link AppliedMemory}), and the shrink stays in {@link #heldShrinks} to be tried again. Logged
+   * at its first attempt, and once as a warning when it goes on; an attempt that waits only for a
+   * command that runs does not count towards the warning.
+   */
+  private void holdShrink(LeaseEntry entry, LeaseContainers.Seen seen, ShrinkWait wait) {
+    if (seen.memoryBytes() != null) {
+      appliedMemory.put(
+          entry.leaseId(), new AppliedMemory(entry.memoryGeneration(), seen.memoryBytes()));
+    }
+    boolean first = !heldShrinks.containsKey(entry.leaseId());
+    int attempt = heldShrinks.merge(entry.leaseId(), wait.byWork() ? 0 : 1, Integer::sum);
+    boolean warn = !wait.byWork() && attempt == SHRINK_WARN_ATTEMPT;
+    if (!first && !warn) {
       return;
     }
     LOG.logf(
-        attempt == 1 ? Logger.Level.INFO : Logger.Level.WARN,
+        warn ? Logger.Level.WARN : Logger.Level.INFO,
         "system-runner keeps lease %s's memory at %s bytes and does not set %s yet: %s",
         entry.leaseId(),
         seen.memoryBytes(),
         entry.memory(),
-        why);
+        wait.why());
   }
 
   /**

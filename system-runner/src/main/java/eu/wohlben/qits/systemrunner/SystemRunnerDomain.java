@@ -839,7 +839,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             new NodeGitObjectsView(docker, mirror, () -> ack.nodeMirror()),
             new UserNamespaceProfile(settings.stateDir()),
             () -> kvmProbe.probe(),
-            execs::shrinkWaits);
+            execs::shrink);
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
     this.healthChecks = new HealthChecks(docker.deadline().multipliedBy(3));
     TargetHealthChecks.registerDefaults(
@@ -2099,7 +2099,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
   }
 
-  /** An unsolicited {@code exec-exited} push when a started command finishes; dropped if offline. */
+  /**
+   * An unsolicited {@code exec-exited} push when a started command finishes; dropped if offline. A
+   * memory shrink that waited for the command is tried again.
+   */
   private void sendExecExited(String leaseId, ExecReport report) {
     RunnerSession current = session;
     if (current == null || !live || closing) {
@@ -2110,6 +2113,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     } catch (RuntimeException e) {
       LOG.debugf("system-runner could not push exec-exited: %s", e.getMessage());
     }
+    retryShrinksSoon();
   }
 
   /** The latest estate's entry for {@code leaseId}, if it has one. */
@@ -2302,8 +2306,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * After a cancel ended: a shrink that came while the command was being stopped is applied now
-   * rather than at the next look (qits-4348). On the re-convergence thread, as it waits for the
+   * After a cancel or a command ended: a shrink that waited for it is applied now rather than at
+   * the next look (qits-4348). On the re-convergence thread, as it waits for the
    * converge lock.
    */
   private void retryShrinksSoon() {
