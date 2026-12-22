@@ -1217,12 +1217,11 @@ class LeaseExecsTest {
     Path dir = Files.createDirectories(work.resolve("race-e1"));
     Process gone = new ProcessBuilder("true").start();
     gone.waitFor();
-    Files.writeString(dir.resolve("pid"), between == null ? "" : gone.pid() + "\n");
+    Files.writeString(dir.resolve("pid"), gone.pid() + "\n");
     Files.writeString(dir.resolve("oom0"), "0\n");
     String read = "read -r pid _ < \"$d/pid\"";
     assertTrue(LeaseExecs.STATES.contains(read), "the place between the two looks");
-    String script =
-        between == null ? LeaseExecs.STATES : LeaseExecs.STATES.replace(read, read + "\n" + between);
+    String script = LeaseExecs.STATES.replace(read, read + "\n" + between);
     Process look =
         new ProcessBuilder("sh", "-c", script, "qits-exec", prefix.toString(), "e1").start();
     String out = new String(look.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
@@ -1244,8 +1243,24 @@ class LeaseExecsTest {
   }
 
   @Test
-  void aCommandWhosePidIsBeingWrittenRuns() throws Exception {
-    assertEquals(ExecState.RUNNING, LeaseExecs.parseStates(statesWhile(null)).getFirst().state());
+  void aCommandCancelledDuringTheLookIsCancelled() throws Exception {
+    assertEquals(
+        ExecState.CANCELLED,
+        LeaseExecs.parseStates(statesWhile(": > \"$d/cancelled\"")).getFirst().state());
+  }
+
+  /** An empty exit file, as a power loss leaves one, was read as exit code 0. */
+  @Test
+  void anExitFileWithoutANumberIsNoSuccess() throws Exception {
+    assertEquals(
+        ExecState.FAILED, LeaseExecs.parseStates(statesWhile(": > \"$d/exit\"")).getFirst().state());
+    Path dir = work.resolve("race-e1");
+    Files.writeString(dir.resolve("exit"), "");
+    Process wait =
+        new ProcessBuilder("sh", "-c", LeaseExecs.WAIT, "qits-exec", work.resolve("race-") + "", "e1")
+            .start();
+    String out = new String(wait.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(ExecState.FAILED, LeaseExecs.parseStates(out).getFirst().state());
   }
 
   @Test
