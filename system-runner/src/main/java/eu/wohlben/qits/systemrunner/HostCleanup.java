@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,7 +40,8 @@ import java.util.regex.Pattern;
  *
  * <ul>
  *   <li><b>images</b>: every image ({@code docker image ls --all}) no container, running or stopped,
- *       names ({@code docker ps -a}), the runner does not use itself ({@code PROTECTED}: its
+ *       names ({@code docker ps -a}) or runs on by id ({@code docker inspect} of every container,
+ *       qits-4367), the runner does not use itself ({@code PROTECTED}: its
  *       estate's images, the mirror's, the builder's, its own), the request did not pin and that is
  *       older than {@code minAge} — qits-containers-driver's {@link ImageKeepRules}, so every
  *       embedder decides the same way. A dangling image is removed by its id, a tagged one by every
@@ -63,6 +65,15 @@ import java.util.regex.Pattern;
  * missing {@code builderKeepStorageBytes} is the {@code keepStorageBytes} (qits-containers'
  * rule). A dry run decides, asks docker for nothing that removes, and reports what a real run
  * would remove.
+ *
+ * <p><b>Image removals are paced</b> (qits-4367): on 2026-12-22 a 13.4 GB removal on ws-proof held
+ * docker's image store for four minutes under a large image build, and docker answered nothing
+ * meanwhile. So an image above {@link HostCleanupSettings#busyImageBytes} is kept {@code BUSY}
+ * while an image build lease runs on the node (the next pass takes it); the removals run one at a
+ * time with {@link HostCleanupSettings#removalPause} between them; and before each a {@code docker
+ * version} under {@value #LIVENESS_SECONDS}s asks whether docker still answers. When it does not,
+ * the pass stops: the rest are kept {@code NOT_ATTEMPTED} and the report's {@code stopped} says
+ * why. A dry run decides {@code BUSY} the same way and neither pauses nor probes.
  *
  * <p>Every listing and prune runs under {@value #GC_SECONDS}s: docker walks the whole store to
  * answer. A deadline kills the CLI, never the daemon's work. Nothing here throws on docker's
@@ -123,6 +134,28 @@ final class HostCleanup {
   static final String NAMED = "NAMED";
   static final String ANONYMOUS_UNUSED = "ANONYMOUS_UNUSED";
 
+  /** qits-4367: a large image held back while an image build lease runs; the next pass takes it. */
+  static final String BUSY = "BUSY";
+
+  /** qits-4367: a candidate the pass never reached, because docker stopped answering. */
+  static final String NOT_ATTEMPTED = "NOT_ATTEMPTED";
+
+  /** qits-4367: the liveness probe's deadline before each image removal. */
+  static final int LIVENESS_SECONDS = 10;
+
+  /** qits-4367: how many container ids one {@code docker inspect} of the in-use ids names. */
+  static final int INSPECT_BATCH = 100;
+
+  /** The image id a container runs on, as its inspect prints it (qits-4367). */
+  static final String CONTAINER_IMAGE_FORMAT = "{{.Image}}";
+
+  private static final Pattern CONTAINER_ID = Pattern.compile("^[0-9a-f]{64}$");
+
+  /** How the pause between two removals is waited (qits-4367); a suite's records it instead. */
+  interface Sleeper {
+    void sleep(Duration duration) throws InterruptedException;
+  }
+
   /** The label docker 23+ gives a volume it made for a container that named none. */
   static final String ANONYMOUS_LABEL = "com.docker.volume.anonymous";
 
@@ -148,10 +181,20 @@ final class HostCleanup {
   private final Supplier<Optional<String>> ownBuilder;
   private final Clock clock;
 
+  /** qits-4367: whether an image build lease runs on the node now; asked in process, no docker. */
+  private final BooleanSupplier buildRunning;
+
+  private final Sleeper sleeper;
+
+  /** qits-4367: the size above which a build holds a removal back, and the pause; Main's. */
+  private volatile HostCleanupSettings settings = HostCleanupSettings.DEFAULTS;
+
   /**
    * @param scope the target's setting now — the latest estate's, {@link Scope#OWN} before one
    * @param protectedImages the image references the runner itself uses, kept {@code PROTECTED}
    * @param ownBuilder the runner's own buildkitd container's name while there is one
+   * @param buildRunning whether an image build lease runs on the node now (qits-4367)
+   * @param sleeper how the pause between two image removals is waited (qits-4367)
    */
   HostCleanup(
       String targetId,
@@ -159,19 +202,40 @@ final class HostCleanup {
       Supplier<Scope> scope,
       Supplier<Set<String>> protectedImages,
       Supplier<Optional<String>> ownBuilder,
-      Clock clock) {
+      Clock clock,
+      BooleanSupplier buildRunning,
+      Sleeper sleeper) {
     this.targetId = targetId;
     this.docker = docker;
     this.scope = scope;
     this.protectedImages = protectedImages;
     this.ownBuilder = ownBuilder;
     this.clock = clock;
+    this.buildRunning = buildRunning;
+    this.sleeper = sleeper;
   }
 
-  /** A cleanup that protects nothing of its own, has no builder and is always OWN. */
+  /** A cleanup that protects nothing of its own, has no builder or build and is always OWN. */
   static HostCleanup ownOnly(String targetId, DockerCommand docker) {
     return new HostCleanup(
-        targetId, docker, () -> Scope.OWN, Set::of, Optional::empty, Clock.systemUTC());
+        targetId,
+        docker,
+        () -> Scope.OWN,
+        Set::of,
+        Optional::empty,
+        Clock.systemUTC(),
+        () -> false,
+        duration -> Thread.sleep(duration.toMillis()));
+  }
+
+  /** qits-4367: {@link Main}'s reading of the environment; {@link HostCleanupSettings#DEFAULTS}. */
+  HostCleanup settings(HostCleanupSettings settings) {
+    this.settings = settings;
+    return this;
+  }
+
+  HostCleanupSettings settings() {
+    return settings;
   }
 
   Scope scope() {
@@ -225,6 +289,7 @@ final class HostCleanup {
 
   Report images(boolean dryRun, Duration minAge, List<String> keep, List<String> keepPrefixes) {
     Scope applied = scope();
+    HostCleanupSettings pacing = settings;
     // The protecting listing first: without it whole there is no safe candidate set.
     RunnerDocker.Result users = docker.run(DockerArgv.psImageReferences(docker.binary()), gcDeadline());
     String unread = unread(users, "docker ps -a");
@@ -232,6 +297,12 @@ final class HostCleanup {
       return Report.failed(unread);
     }
     Set<String> inUse = new LinkedHashSet<>(lines(users.stdout()));
+    // qits-4367: and the image id every container runs on. The reference above is what the
+    // container was created from, and once its tag has moved on the old image looks unused.
+    unread = containerImageIds(inUse);
+    if (unread != null) {
+      return Report.failed(unread);
+    }
     RunnerDocker.Result listed = docker.run(DockerArgv.imageLs(docker.binary()), gcDeadline());
     unread = unread(listed, "docker image ls");
     if (unread != null) {
@@ -250,17 +321,29 @@ final class HostCleanup {
     JsonArray kept = new JsonArray();
     JsonArray failed = new JsonArray();
     long bytes = 0;
+    String stopped = null;
+    int attempted = 0;
     for (ImageSummary image : images) {
       String reason = ImageKeepRules.whyKeep(image, inputs).map(Enum::name).orElse(null);
       if (reason == null) {
         ImageKeepRules.Removal removal = ImageKeepRules.removal(image);
         if (removal == ImageKeepRules.Removal.UNPINNED && applied == Scope.OWN) {
           reason = OUT_OF_SCOPE;
+        } else if (image.sizeBytes() > pacing.busyImageBytes() && buildRunning.getAsBoolean()) {
+          // qits-4367: asked per image, so a build that starts mid-pass holds the rest back too.
+          reason = BUSY;
         } else if (dryRun) {
           removed.add(imageOutcome(image, removal.name()));
           bytes += image.sizeBytes();
           continue;
+        } else if (stopped != null) {
+          reason = NOT_ATTEMPTED;
         } else {
+          stopped = beforeRemoval(attempted++, pacing.removalPause());
+          if (stopped != null) {
+            kept.add(imageOutcome(image, NOT_ATTEMPTED));
+            continue;
+          }
           String refused = removeImage(image);
           if (refused == null) {
             removed.add(imageOutcome(image, removal.name()));
@@ -284,8 +367,99 @@ final class HostCleanup {
             .put("bytesReclaimed", bytes)
             .put("removed", removed)
             .put("kept", kept)
-            .put("failed", failed);
+            .put("failed", failed)
+            .put("stopped", stopped);
     return Report.ok(report);
+  }
+
+  /**
+   * Adds the image id of every container, running or not, to {@code inUse} (qits-4367): {@code
+   * docker ps -a -q --no-trunc}, then {@code docker inspect --type container --format {{.Image}}}
+   * of {@value #INSPECT_BATCH} ids at a time. {@code .Image} of an inspect is the full {@code
+   * sha256:} id, which {@link ImageKeepRules} matches against an image's id. Null when every id
+   * was read; else why not, and the pass decides nothing. A container removed between the two
+   * reads is docker's {@code No such container}, and leaves nothing to protect.
+   */
+  private String containerImageIds(Set<String> inUse) {
+    RunnerDocker.Result ids =
+        docker.run(DockerArgv.psAllQuietSeparate(docker.binary(), true, List.of()), gcDeadline());
+    String unread = unread(ids, "docker ps -a -q");
+    if (unread != null) {
+      return unread;
+    }
+    List<String> containers = new ArrayList<>();
+    for (String id : lines(ids.stdout())) {
+      if (!CONTAINER_ID.matcher(id).matches()) {
+        return "docker ps -a -q answered " + brief(id) + ", which is no container id";
+      }
+      containers.add(id);
+    }
+    for (int from = 0; from < containers.size(); from += INSPECT_BATCH) {
+      List<String> batch =
+          containers.subList(from, Math.min(containers.size(), from + INSPECT_BATCH));
+      RunnerDocker.Result inspected =
+          docker.run(inspectImageIds(docker.binary(), batch), gcDeadline());
+      boolean gone = !inspected.ok() && !inspected.timedOut() && onlyGone(inspected);
+      String why =
+          gone && !inspected.stdoutTruncated()
+              ? null
+              : unread(inspected, "docker inspect of the containers' images");
+      if (why != null) {
+        return why;
+      }
+      inUse.addAll(lines(inspected.stdout()));
+    }
+    return null;
+  }
+
+  /**
+   * {@code docker inspect --type container --format {{.Image}} <id>...} — spelled here (qits-4367):
+   * the driver's {@code inspectTypeContainerFormat} takes one reference, and one inspect per
+   * container is a docker call per container on the node. Every id passed {@link #CONTAINER_ID}.
+   */
+  static List<String> inspectImageIds(String binary, List<String> containerIds) {
+    List<String> argv =
+        new ArrayList<>(
+            List.of(binary, "inspect", "--type", "container", "--format", CONTAINER_IMAGE_FORMAT));
+    for (String id : containerIds) {
+      if (!CONTAINER_ID.matcher(id).matches()) {
+        throw new IllegalArgumentException("not a container id: " + id);
+      }
+      argv.add(id);
+    }
+    return List.copyOf(argv);
+  }
+
+  /** Whether every line docker complained with is a container that went away meanwhile. */
+  private static boolean onlyGone(RunnerDocker.Result result) {
+    List<String> complaints = lines(result.stderr());
+    return !complaints.isEmpty() && complaints.stream().allMatch(TargetVolumes::absent);
+  }
+
+  /**
+   * qits-4367: before the {@code attempt}th removal of a pass — the pause after the one before,
+   * then whether docker still answers. Null to go on; else why the pass stops.
+   */
+  private String beforeRemoval(int attempt, Duration pause) {
+    if (attempt > 0 && !pause.isZero()) {
+      try {
+        sleeper.sleep(pause);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return "the pass was interrupted";
+      }
+    }
+    RunnerDocker.Result alive =
+        docker.run(
+            DockerArgv.version(docker.binary(), "{{.Server.Version}}"),
+            Duration.ofSeconds(LIVENESS_SECONDS));
+    if (alive.timedOut()) {
+      return "docker version did not answer within " + LIVENESS_SECONDS + "s";
+    }
+    if (!alive.ok()) {
+      return "docker version failed: " + brief(alive.detail());
+    }
+    return null;
   }
 
   /** Null when gone; docker's words when it refused. Dangling by id, tagged by every tag. */

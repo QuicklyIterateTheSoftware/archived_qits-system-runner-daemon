@@ -15,7 +15,11 @@ import eu.wohlben.qits.systemrunner.protocol.DockerResult;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -524,6 +528,70 @@ class DockerOperationsTest {
     DockerResult late = ask(DockerOp.DISK_USAGE, null);
     assertEquals(DockerStatus.FAILED, late.status());
     assertTrue(late.body().contains("120s"), late.body());
+  }
+
+  /** qits-4367: a clock the DISK_USAGE backoff is measured on, moved by the test. */
+  private Instant now = Instant.parse("2026-12-22T00:37:41Z");
+
+  @Test
+  void afterADiskUsageTimeoutItAnswersAtOnceWithoutDockerUntilTheBackoffHasPassed() {
+    DockerOperations paced =
+        new DockerOperations(
+                IDENTITY,
+                TARGET,
+                fakeDocker,
+                HostCleanup.ownOnly(TARGET, fakeDocker),
+                () -> clockNanos,
+                new Clock() {
+                  @Override
+                  public ZoneId getZone() {
+                    return ZoneOffset.UTC;
+                  }
+
+                  @Override
+                  public Clock withZone(ZoneId zone) {
+                    return this;
+                  }
+
+                  @Override
+                  public Instant instant() {
+                    return now;
+                  }
+                })
+            .diskUsageBackoff(Duration.ofHours(1));
+    answers.put(
+        "docker system df",
+        new RunnerDocker.Result(-1, "", "docker system df did not answer", true, false));
+    Docker request = new Docker(ID, DockerOp.DISK_USAGE, null, null, null, null, null, null);
+
+    assertEquals(DockerStatus.FAILED, paced.answer(request).status());
+    assertEquals(1, calls.size());
+
+    now = now.plus(Duration.ofMinutes(59));
+    DockerResult backing = paced.answer(request);
+    assertEquals(DockerStatus.FAILED, backing.status());
+    assertEquals(1, calls.size(), "docker is not asked within the backoff");
+    assertTrue(
+        backing.body().contains("backing off since 2026-12-22T00:37:41Z"), backing.body());
+
+    now = now.plus(Duration.ofMinutes(2));
+    answers.clear();
+    answer("docker system df", "{\"Type\":\"Images\",\"Size\":\"8.1GB\"}\n");
+    assertEquals(DockerStatus.OK, paced.answer(request).status());
+    assertEquals(2, calls.size(), "asked again once the backoff has passed");
+    assertEquals(DockerStatus.OK, paced.answer(request).status(), "an answer ends the backoff");
+    assertEquals(3, calls.size());
+  }
+
+  @Test
+  void aZeroDiskUsageBackoffAsksDockerEveryTime() {
+    ops.diskUsageBackoff(Duration.ZERO);
+    answers.put(
+        "docker system df",
+        new RunnerDocker.Result(-1, "", "docker system df did not answer", true, false));
+    ask(DockerOp.DISK_USAGE, null);
+    ask(DockerOp.DISK_USAGE, null);
+    assertEquals(2, calls.size());
   }
 
   /** This target's labelled volume and its mirror's state volume; another runner's mirror too. */

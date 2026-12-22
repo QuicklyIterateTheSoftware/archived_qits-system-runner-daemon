@@ -103,7 +103,7 @@ runner does decide over the whole node, and nothing else does:
 | What | When | May remove | Never removes |
 |---|---|---|---|
 | the toolkit's `DanglingImagesPass` (`docker image prune -f`) | every housekeeping (6 h) | dangling images | anything tagged; never `-a` |
-| `GC_IMAGES` | on demand only (`docker` frame) | on **NODE**: every image no container (running or stopped) names, not `PROTECTED`, not pinned, older than `minAge` — dangling by id, tagged by every tag; on **OWN**: dangling ones only | an image in use, one the runner uses itself (its estate's images and warm images, the probe, mirror, builder and its own image), a pinned one, a young one; never forced, so docker's own in-use refusal still stands |
+| `GC_IMAGES` | on demand only (`docker` frame) | on **NODE**: every image no container (running or stopped) names or runs on, not `PROTECTED`, not pinned, older than `minAge` — dangling by id, tagged by every tag; on **OWN**: dangling ones only. One at a time, paced (qits-4367) | an image in use (by reference or by id), one the runner uses itself (its estate's images and warm images, the probe, mirror, builder and its own image), a pinned one, a young one, a large one while an image build runs (`BUSY`); never forced, so docker's own in-use refusal still stands |
 | `GC_VOLUMES` | on demand; and in housekeeping on **NODE** (`minAge` PT1H) | on **NODE** only: anonymous volumes (64-hex name or docker's `com.docker.volume.anonymous` label) no container mounts (`dangling=true`), older than `minAge` | any named volume; anything on **OWN** |
 | `GC_BUILD_CACHE` | on demand; and in every housekeeping | docker's builder cache down to `keepStorageBytes` (`docker builder prune --all --force --keep-storage`), the runner's own buildkitd's down to the same (`buildctl prune --keep-storage` inside it); on **NODE** also each `buildx_buildkit_*` builder's down to `builderKeepStorageBytes` | the cache below the keep-storage: no prune ever empties a cache |
 
@@ -124,11 +124,35 @@ is PT6H for images and PT1H for volumes (`PT0S` protects nothing by age); a miss
 dry run decides and reports what a real run would remove and removes nothing. Each answer is
 the report shape the retired qits-containers-service used (`ImageGcResponse`, `VolumeGcResponse`,
 `BuildCacheGcResponse`) plus `scope` and `targetId`; reasons are `IN_USE`, `PROTECTED`, `PINNED`,
-`TOO_YOUNG`, `OUT_OF_SCOPE` kept and `DANGLING`, `UNPINNED` removed for images, and `IN_USE`,
+`TOO_YOUNG`, `OUT_OF_SCOPE`, `BUSY`, `NOT_ATTEMPTED` kept and `DANGLING`, `UNPINNED` removed for
+images (the image report also carries `stopped`, below), and `IN_USE`,
 `NAMED`, `TOO_YOUNG`, `OUT_OF_SCOPE` kept and `ANONYMOUS_UNUSED` removed for volumes. Every
 listing and prune runs under 600 s; a listing docker did not answer whole is `FAILED` before
 anything is removed, a single refused removal is that item's `failed` row. qits-system records each
 on-demand run in the target's docker audit trail like the other `docker` ops.
+
+**The image removals are paced** (qits-4367). On 2026-12-22 a 13.4 GB removal on ws-proof held
+docker's image store for four minutes under a large image build on the same disk, and docker
+answered nothing meanwhile. So `GC_IMAGES`:
+
+- keeps an image larger than `QITS_SYSTEM_RUNNER_GC_BUSY_IMAGE_SIZE` (1 GB) `BUSY` while an image
+  build lease runs on the node — an `IMAGE_BUILD` entry of the latest estate wanted running that the
+  last inventory did not report ended, the leases that build on the runner's buildkitd. Asked in
+  process, per image; the next pass takes it. A dry run decides it the same way;
+- removes one image at a time, `QITS_SYSTEM_RUNNER_GC_REMOVAL_PAUSE` (10 s) apart;
+- asks `docker version` (10 s) before each removal. When docker does not answer, the pass stops:
+  every candidate it did not reach is kept `NOT_ATTEMPTED` (never `failed`), and the report's
+  `stopped` says why; it is null when the pass ran through;
+- reads "in use" by image **id** as well as by reference: `docker ps -a -q --no-trunc`, then
+  `docker inspect --type container --format {{.Image}}` of 100 ids at a time. `docker ps
+  --format {{.Image}}` prints the reference a container was created from, so once its tag had moved
+  the old image looked unused and only docker's refusal kept it. A container gone between the two
+  reads protects nothing; any other failure of either read fails the run, as the reference listing
+  does.
+
+`DISK_USAGE` backs off after a timeout (qits-4367): the 120 s deadline kills the CLI, never dockerd's
+walk of every volume, so for `QITS_SYSTEM_RUNNER_DISK_USAGE_BACKOFF` (1 h) after a `docker system df`
+that timed out the op answers `FAILED` at once — "backing off since <time>" — without asking docker.
 
 It reports an `inventory` at the greeting, around every convergence and whenever the periodic look
 sees a change; probes the agent logins on the credential volume (`loginState`) after every
@@ -1036,6 +1060,9 @@ while the mirror is healthy and the last probe from the lease network failed.
 | `QITS_SYSTEM_RUNNER_HOST_CGROUP` | The node's cgroup v2 tree, bound read-only into the runner's container; the memory facts in the `inventory` are read from it. Not there: every cgroup-derived fact is null. | `/qits/host-cgroup` |
 | `QITS_SYSTEM_RUNNER_VMSTAT` | The kernel's counters, for the host-wide `oom_kill`. | `/proc/vmstat` |
 | `QITS_SYSTEM_RUNNER_PULL_RESERVE` | The free disk a warm pull or a pre-pull must leave (qits-4266): a byte figure, a share of the disk or both, the larger winning — `20GiB,15%`, `30GiB`, `10%`; `0` switches the guard off. Unreadable: the default, with one WARN, never a refusal to start. | `20GiB,15%` |
+| `QITS_SYSTEM_RUNNER_GC_BUSY_IMAGE_SIZE` | The size above which `GC_IMAGES` keeps an image `BUSY` while an image build lease runs (qits-4367): bytes, or with a unit (`1GB`, `512MiB`; decimal as docker prints sizes). `0` holds back every image while a build runs. Unreadable: the default, with one WARN. | `1GB` |
+| `QITS_SYSTEM_RUNNER_GC_REMOVAL_PAUSE` | The pause between two image removals of one `GC_IMAGES` run (qits-4367): ISO-8601 (`PT10S`) or whole seconds. Unreadable: the default, with one WARN. | `PT10S` |
+| `QITS_SYSTEM_RUNNER_DISK_USAGE_BACKOFF` | How long `DISK_USAGE` answers `FAILED` without asking docker after a `docker system df` that timed out (qits-4367): ISO-8601 or whole seconds; `PT0S` switches it off. Unreadable: the default, with one WARN. | `PT1H` |
 | `QITS_SYSTEM_RUNNER_KMSG` | The kernel log the OOM-kill and fault lines are read from (see "Docker events and kernel lines"). Empty switches the reader off; a device that is not there is one INFO line, never a refusal to start. | `/dev/kmsg` |
 
 ### Exit codes
@@ -1189,6 +1216,10 @@ as a string, left out while null — and the `estate`'s new last key `hostCleanu
 left out while null. See "Host cleanup: the only node-wide removals". A runner before it refuses a
 `docker` frame with an op it does not know (qits-system answers 409: the runner is too old for host
 cleanup) and ignores `hostCleanup`.
+
+qits-4367 adds, with no capability bump: the image keep reasons `BUSY` and `NOT_ATTEMPTED` and the
+image report's `stopped` (a string, null when the run went through). Reasons were always free
+strings in the report, which qits-system relays verbatim.
 
 qits-3545 adds, with no capability bump: a lease entry's `repository` (`{projectId, name}`), left out
 while null and read as none when this version cannot read it (an estate never fails on it). A runner

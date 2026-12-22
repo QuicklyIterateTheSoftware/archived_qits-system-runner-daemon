@@ -770,7 +770,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
             this::hostCleanupScope,
             this::protectedImages,
             this::runningBuilder,
-            clock);
+            clock,
+            this::imageBuildRunning,
+            duration -> Thread.sleep(duration.toMillis()));
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker, hostCleanup);
     this.releaseWork =
         new ReleaseWork(
@@ -1282,6 +1284,17 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     return this;
   }
 
+  /**
+   * How gently the host cleanup touches docker (qits-4367), {@link Main}'s reading of {@code
+   * …_GC_BUSY_IMAGE_SIZE}, {@code …_GC_REMOVAL_PAUSE} and {@code …_DISK_USAGE_BACKOFF}. A domain
+   * made without it has {@link HostCleanupSettings#DEFAULTS}.
+   */
+  SystemRunnerDomain withHostCleanup(HostCleanupSettings settings) {
+    hostCleanup.settings(settings);
+    dockerOps.diskUsageBackoff(settings.diskUsageBackoff());
+    return this;
+  }
+
   /** The suite's seam: what decides whether a speculative pull fits on the disk. */
   void pullRoom(PullRoom room) {
     pullRoom = room;
@@ -1497,6 +1510,41 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   HostCleanup.Scope hostCleanupScope() {
     Estate e = estate;
     return HostCleanup.Scope.of(e == null ? null : e.hostCleanup());
+  }
+
+  /**
+   * Whether an image build lease runs on this node now, for {@code GC_IMAGES}' {@code BUSY}
+   * (qits-4367): an {@code IMAGE_BUILD} entry of the latest estate the server wants running that
+   * the last inventory did not report done — exited, failed or ended. Image builds are the leases
+   * that run on the build plane ({@link BuildPlane}), whose buildkitd writes to the node's docker
+   * disk. Read in process from what the runner already holds, so it asks docker nothing; a lease
+   * not yet in an inventory counts as running, so a build that just started holds removals back.
+   */
+  boolean imageBuildRunning() {
+    return imageBuildRunning(estate, lastInventory);
+  }
+
+  /** {@link #imageBuildRunning()} on this estate and the last inventory sent, either null. */
+  static boolean imageBuildRunning(Estate e, Inventory seen) {
+    if (e == null) {
+      return false;
+    }
+    Map<String, LeaseState> states = new HashMap<>();
+    if (seen != null) {
+      for (LeaseReport report : seen.leases()) {
+        states.put(report.leaseId(), report.state());
+      }
+    }
+    for (LeaseEntry entry : e.leases()) {
+      if (entry.slotType() != SlotType.IMAGE_BUILD || entry.desired() != DesiredState.RUNNING) {
+        continue;
+      }
+      LeaseState state = states.get(entry.leaseId());
+      if (state == null || state == LeaseState.STARTING || state == LeaseState.RUNNING) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

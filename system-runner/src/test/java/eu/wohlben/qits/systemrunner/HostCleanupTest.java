@@ -2,6 +2,7 @@ package eu.wohlben.qits.systemrunner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -12,6 +13,14 @@ import eu.wohlben.qits.systemrunner.protocol.Docker;
 import eu.wohlben.qits.systemrunner.protocol.DockerOp;
 import eu.wohlben.qits.systemrunner.protocol.DockerResult;
 import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
+import eu.wohlben.qits.systemrunner.protocol.DesiredState;
+import eu.wohlben.qits.systemrunner.protocol.Estate;
+import eu.wohlben.qits.systemrunner.protocol.Inventory;
+import eu.wohlben.qits.systemrunner.protocol.LeaseEntry;
+import eu.wohlben.qits.systemrunner.protocol.LeaseReport;
+import eu.wohlben.qits.systemrunner.protocol.LeaseSpec;
+import eu.wohlben.qits.systemrunner.protocol.LeaseState;
+import eu.wohlben.qits.systemrunner.protocol.SlotType;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import java.nio.file.Path;
@@ -62,6 +71,11 @@ class HostCleanupTest {
   private HostCleanup.Scope scope = HostCleanup.Scope.NODE;
   private Optional<String> builder = Optional.of(BUILDER);
 
+  /** qits-4367: whether an image build lease runs, and every pause the pass waited. */
+  private boolean building;
+
+  private final List<Duration> pauses = new ArrayList<>();
+
   private final DockerCommand docker =
       DockerCommand.of(
           "docker",
@@ -88,7 +102,9 @@ class HostCleanupTest {
           () -> scope,
           () -> Set.of("registry.qits.example/qits/workspace:1"),
           () -> builder,
-          Clock.fixed(NOW, ZoneOffset.UTC));
+          Clock.fixed(NOW, ZoneOffset.UTC),
+          () -> building,
+          pauses::add);
 
   private void answer(String prefix, String stdout) {
     answer(prefix, 0, stdout, "");
@@ -240,6 +256,284 @@ class HostCleanupTest {
     assertEquals(List.of("a:1", "a:2"), images.getFirst().tags());
     assertEquals(1_500_000_000L, images.getFirst().sizeBytes());
     assertEquals(Instant.parse("2026-08-18T02:46:43Z"), images.getFirst().createdAt());
+  }
+
+  // --- pacing and the in-use ids (qits-4367) ---------------------------------------------------
+
+  private static final String BIG = "sha256:" + "8".repeat(64);
+  private static final String SMALL = "sha256:" + "9".repeat(64);
+  private static final String MOVED = "sha256:" + "d".repeat(64);
+  private static final String CONTAINER = "e".repeat(64);
+  private static final String STOPPED = "f".repeat(64);
+
+  private static final List<String> PINS = List.of("registry.qits.example/pinned:7");
+  private static final List<String> PIN_PREFIXES = List.of("qits/build-images/");
+
+  /** A 13.4 GB dangling image, a 5 MB one, and nothing in use. */
+  private void bigAndSmall() {
+    answer("docker image ls --all --no-trunc",
+        String.join(
+            "\n",
+            BIG + "|<none>|<none>|" + OLD + "|13.4GB",
+            SMALL + "|<none>|<none>|" + OLD + "|5MB"));
+  }
+
+  @Test
+  void anImageOverTheSizeIsKeptBusyWhileAnImageBuildRunsAndASmallOneStillGoes() {
+    bigAndSmall();
+    building = true;
+    JsonObject body = cleanup.images(false, Duration.ofHours(2), List.of(), List.of()).body();
+
+    assertEquals(Map.of(BIG, "BUSY"), reasons(body.getJsonArray("kept"), "id"));
+    assertEquals(Map.of(SMALL, "DANGLING"), reasons(body.getJsonArray("removed"), "id"));
+    assertEquals(List.of("docker image rm " + SMALL), callsStarting("docker image rm"));
+    assertEquals(new JsonArray(), body.getJsonArray("failed"));
+    assertNull(body.getString("stopped"));
+
+    // A dry run decides the same.
+    JsonObject dry = cleanup.images(true, Duration.ofHours(2), List.of(), List.of()).body();
+    assertEquals(Map.of(BIG, "BUSY"), reasons(dry.getJsonArray("kept"), "id"));
+  }
+
+  @Test
+  void aBusyImageIsRemovedByTheNextPassOnceNoImageBuildRuns() {
+    bigAndSmall();
+    building = true;
+    cleanup.images(false, Duration.ofHours(2), List.of(), List.of());
+    building = false;
+    JsonObject next = cleanup.images(false, Duration.ofHours(2), List.of(), List.of()).body();
+
+    assertEquals("DANGLING", reasons(next.getJsonArray("removed"), "id").get(BIG));
+    assertTrue(callsStarting("docker image rm").contains("docker image rm " + BIG));
+    assertEquals(13_405_000_000L, next.getLong("bytesReclaimed"));
+  }
+
+  @Test
+  void theSizeThresholdIsTheSettingsAndAnImageAtItGoesUnderABuild() {
+    bigAndSmall();
+    building = true;
+    cleanup.settings(new HostCleanupSettings(13_400_000_000L, Duration.ZERO, Duration.ZERO));
+    JsonObject body = cleanup.images(false, Duration.ofHours(2), List.of(), List.of()).body();
+    assertEquals(
+        Map.of(BIG, "DANGLING", SMALL, "DANGLING"), reasons(body.getJsonArray("removed"), "id"));
+  }
+
+  @Test
+  void imagesAreRemovedOneAtATimeWithTheProbeBeforeEachAndThePauseBetween() {
+    node();
+    cleanup.settings(new HostCleanupSettings(1_000_000_000L, Duration.ofSeconds(7), Duration.ZERO));
+    cleanup.images(false, Duration.ofHours(2), PINS, PIN_PREFIXES);
+
+    List<String> paced =
+        calls.stream()
+            .filter(c -> c.startsWith("docker version") || c.startsWith("docker image rm"))
+            .toList();
+    assertEquals(
+        List.of(
+            "docker version --format {{.Server.Version}}",
+            "docker image rm " + DANGLING,
+            "docker version --format {{.Server.Version}}",
+            "docker image rm old/thing:a old/thing:b"),
+        paced);
+    assertEquals(List.of(Duration.ofSeconds(7)), pauses, "a pause between two, none before one");
+    assertEquals(
+        Duration.ofSeconds(HostCleanup.LIVENESS_SECONDS),
+        deadlines.get(calls.indexOf("docker version --format {{.Server.Version}}")));
+  }
+
+  @Test
+  void theDefaultPauseIsTenSecondsAndADryRunNeitherPausesNorProbes() {
+    assertEquals(Duration.ofSeconds(10), cleanup.settings().removalPause());
+    assertEquals(1_000_000_000L, cleanup.settings().busyImageBytes());
+    node();
+    cleanup.images(true, Duration.ofHours(2), List.of(), List.of());
+    assertEquals(List.of(), pauses);
+    assertEquals(List.of(), callsStarting("docker version"));
+  }
+
+  @Test
+  void aProbeDockerDoesNotAnswerStopsThePassAndTheRestAreNotAttemptedRatherThanFailed() {
+    node();
+    answers.put(
+        "docker version", new RunnerDocker.Result(-1, "", "killed at its deadline", true, false));
+    JsonObject body = cleanup.images(false, Duration.ofHours(2), List.of(), List.of()).body();
+
+    assertEquals(List.of(), callsStarting("docker image rm"));
+    assertEquals(1, callsStarting("docker version").size(), "one probe, then the pass stops");
+    assertEquals(
+        Map.of(DANGLING, "NOT_ATTEMPTED", UNPINNED, "NOT_ATTEMPTED"),
+        Map.of(
+            DANGLING, reasons(body.getJsonArray("kept"), "id").get(DANGLING),
+            UNPINNED, reasons(body.getJsonArray("kept"), "id").get(UNPINNED)));
+    assertEquals(0, body.getJsonArray("removed").size());
+    assertEquals(new JsonArray(), body.getJsonArray("failed"));
+    assertEquals(0L, body.getLong("bytesReclaimed"));
+    assertTrue(body.getString("stopped").contains("did not answer within 10s"), body.encode());
+  }
+
+  @Test
+  void aProbeThatFailsAfterTheFirstRemovalStopsTheRest() {
+    node();
+    List<RunnerDocker.Result> probes =
+        new ArrayList<>(
+            List.of(
+                new RunnerDocker.Result(0, "29.1.0\n", "", false, false),
+                new RunnerDocker.Result(1, "", "Cannot connect to the Docker daemon", false, false)));
+    HostCleanup paced =
+        new HostCleanup(
+            TARGET,
+            DockerCommand.of(
+                "docker",
+                Duration.ofSeconds(10),
+                (argv, deadline) -> {
+                  String line = String.join(" ", argv);
+                  if (line.startsWith("docker version")) {
+                    calls.add(line);
+                    return probes.removeFirst();
+                  }
+                  return docker.run(argv, deadline);
+                }),
+            () -> scope,
+            () -> Set.of("registry.qits.example/qits/workspace:1"),
+            Optional::empty,
+            Clock.fixed(NOW, ZoneOffset.UTC),
+            () -> false,
+            pauses::add);
+    JsonObject body = paced.images(false, Duration.ofHours(2), PINS, PIN_PREFIXES).body();
+
+    assertEquals(List.of("docker image rm " + DANGLING), callsStarting("docker image rm"));
+    assertEquals("NOT_ATTEMPTED", reasons(body.getJsonArray("kept"), "id").get(UNPINNED));
+    assertTrue(body.getString("stopped").contains("Cannot connect"), body.encode());
+  }
+
+  @Test
+  void anImageAContainerRunsOnIsKeptInUseByItsIdEvenAfterItsTagHasMoved() {
+    // The container was created from app:1, which now names another image: by reference, the one
+    // it runs on looks unused (2026-12-22, 460e3dee7a04 and stopped container 212a7e61f458).
+    answer("docker ps -a --no-trunc --format {{.Image}}", "registry.qits.example/app:1\n");
+    answer("docker ps -a -q --no-trunc", CONTAINER + "\n" + STOPPED + "\n");
+    answer(
+        "docker inspect --type container --format {{.Image}}", MOVED + "\n" + SMALL + "\n");
+    answer(
+        "docker image ls --all --no-trunc",
+        String.join(
+            "\n",
+            MOVED + "|<none>|<none>|" + OLD + "|900MB",
+            SMALL + "|old/app|2|" + OLD + "|5MB",
+            BIG + "|registry.qits.example/app|1|" + OLD + "|13.4GB"));
+    JsonObject body = cleanup.images(false, Duration.ofHours(2), List.of(), List.of()).body();
+
+    assertEquals(
+        Map.of(MOVED, "IN_USE", SMALL, "IN_USE", BIG, "IN_USE"),
+        reasons(body.getJsonArray("kept"), "id"));
+    assertEquals(List.of(), callsStarting("docker image rm"));
+    assertEquals(
+        List.of("docker inspect --type container --format {{.Image}} " + CONTAINER + " " + STOPPED),
+        callsStarting("docker inspect"));
+  }
+
+  @Test
+  void theContainersAreInspectedInBatches() {
+    StringBuilder ids = new StringBuilder();
+    for (int i = 0; i < HostCleanup.INSPECT_BATCH + 1; i++) {
+      ids.append(String.format("%064x", i + 1)).append('\n');
+    }
+    answer("docker ps -a -q --no-trunc", ids.toString());
+    bigAndSmall();
+    cleanup.images(true, null, List.of(), List.of());
+    List<String> inspects = callsStarting("docker inspect");
+    assertEquals(2, inspects.size());
+    assertEquals(HostCleanup.INSPECT_BATCH + 6, inspects.get(0).split(" ").length);
+    assertEquals(1 + 6, inspects.get(1).split(" ").length);
+  }
+
+  @Test
+  void aContainerGoneBetweenTheListingAndTheInspectProtectsNothingButAnyOtherFailureFailsThePass() {
+    bigAndSmall();
+    answer("docker ps -a -q --no-trunc", CONTAINER + "\n" + STOPPED + "\n");
+    answer(
+        "docker inspect --type container",
+        1,
+        SMALL + "\n",
+        "Error response from daemon: No such container: " + STOPPED);
+    HostCleanup.Report gone = cleanup.images(false, Duration.ofHours(2), List.of(), List.of());
+    assertTrue(gone.isOk());
+    assertEquals("IN_USE", reasons(gone.body().getJsonArray("kept"), "id").get(SMALL));
+
+    calls.clear();
+    answer("docker inspect --type container", 1, "", "permission denied");
+    HostCleanup.Report broken = cleanup.images(false, Duration.ofHours(2), List.of(), List.of());
+    assertFalse(broken.isOk());
+    assertTrue(broken.failure().contains("permission denied"), broken.failure());
+    assertEquals(List.of(), callsStarting("docker image"));
+
+    answers.put(
+        "docker ps -a -q --no-trunc", new RunnerDocker.Result(-1, "", "", true, false));
+    HostCleanup.Report late = cleanup.images(false, Duration.ofHours(2), List.of(), List.of());
+    assertFalse(late.isOk());
+    assertTrue(late.failure().contains("docker ps -a -q did not answer"), late.failure());
+  }
+
+  @Test
+  void anImageBuildRunsWhileTheEstateWantsOneTheLastInventoryDoesNotReportEnded() {
+    LeaseSpec spec = new LeaseSpec("registry.qits.example/qits/build-images/x:1", Map.of(), "1000", null);
+    LeaseEntry build =
+        new LeaseEntry("b1", SlotType.IMAGE_BUILD, DesiredState.RUNNING, spec, "h", null, null);
+    LeaseEntry workspace =
+        new LeaseEntry("w1", SlotType.WORKSPACE, DesiredState.RUNNING, spec, "h", null, null);
+    Estate estate = new Estate(List.of(build, workspace), List.of());
+
+    assertFalse(SystemRunnerDomain.imageBuildRunning(null, null));
+    assertTrue(SystemRunnerDomain.imageBuildRunning(estate, null), "not reported yet: running");
+    assertTrue(
+        SystemRunnerDomain.imageBuildRunning(
+            estate, inventory(new LeaseReport("b1", LeaseState.RUNNING, "h", null, null))));
+    assertFalse(
+        SystemRunnerDomain.imageBuildRunning(
+            estate, inventory(new LeaseReport("b1", LeaseState.EXITED, "h", 0, null))));
+    assertFalse(
+        SystemRunnerDomain.imageBuildRunning(
+            new Estate(List.of(workspace), List.of()), null),
+        "a workspace is no image build");
+    assertFalse(
+        SystemRunnerDomain.imageBuildRunning(
+            new Estate(
+                List.of(
+                    new LeaseEntry(
+                        "b1", SlotType.IMAGE_BUILD, DesiredState.ENDED, null, "h", null, null)),
+                List.of()),
+            null),
+        "an ended one is not wanted");
+  }
+
+  private static Inventory inventory(LeaseReport... leases) {
+    return new Inventory(List.of(leases), List.of());
+  }
+
+  @Test
+  void theSettingsAreReadFromTheEnvironmentAndAnUnreadableOneIsTheDefault() {
+    Map<String, String> env =
+        Map.of(
+            "QITS_SYSTEM_RUNNER_GC_BUSY_IMAGE_SIZE", "512MiB",
+            "QITS_SYSTEM_RUNNER_GC_REMOVAL_PAUSE", "3",
+            "QITS_SYSTEM_RUNNER_DISK_USAGE_BACKOFF", "PT30M");
+    HostCleanupSettings read = HostCleanupSettings.parse(SystemRunnerIdentity.IDENTITY, env::get);
+    assertEquals(new HostCleanupSettings(512L * 1024 * 1024, Duration.ofSeconds(3), Duration.ofMinutes(30)), read);
+    assertEquals(
+        HostCleanupSettings.DEFAULTS,
+        HostCleanupSettings.parse(SystemRunnerIdentity.IDENTITY, key -> null));
+    HostCleanupSettings bad =
+        HostCleanupSettings.parse(
+            SystemRunnerIdentity.IDENTITY,
+            Map.of(
+                    "QITS_SYSTEM_RUNNER_GC_BUSY_IMAGE_SIZE", "huge",
+                    "QITS_SYSTEM_RUNNER_GC_REMOVAL_PAUSE", "-PT1S",
+                    "QITS_SYSTEM_RUNNER_DISK_USAGE_BACKOFF", "soon")
+                ::get);
+    assertEquals(HostCleanupSettings.DEFAULTS, bad);
+    assertNotNull(HostCleanupSettings.size("2GB").orElse(null));
+    assertEquals(2_000_000_000L, HostCleanupSettings.size("2GB").orElseThrow());
+    assertEquals(Duration.ZERO, HostCleanupSettings.duration("PT0S").orElseThrow());
   }
 
   // --- volumes -----------------------------------------------------------------------------------

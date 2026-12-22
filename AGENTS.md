@@ -267,7 +267,12 @@ A `LeaseSpec` arrives over a socket and becomes an argv to a root-equivalent dae
   unpinned-image removal, which needs the caller's pins. A missing value is never the destructive
   one: no body is a dry run, no `minAge` a default (PT6H images, PT1H volumes), no keep-storage
   10 GiB. A change to what one of them may remove is a change to the README's table and to
-  `HostCleanupTest`, reviewed as one.
+  `HostCleanupTest`, reviewed as one. `GC_IMAGES` is paced (qits-4367, `HostCleanupSettings`):
+  an image over `…_GC_BUSY_IMAGE_SIZE` is kept `BUSY` while an image build lease runs, removals
+  go one at a time `…_GC_REMOVAL_PAUSE` apart behind a `docker version` probe whose silence stops
+  the run (`NOT_ATTEMPTED`, `stopped`), and "in use" includes every container's image id. Its one
+  argv spelled here, `HostCleanup.inspectImageIds` (a batched `inspect --format`), waits for the
+  driver to grow the builder.
 - **A spec's environment is never logged**: it carries the lease's token.
 
 ## The toolkit's calls are pacted here (qits-1163)

@@ -18,7 +18,9 @@ import eu.wohlben.qits.systemrunner.protocol.DockerStatus;
 import eu.wohlben.qits.systemrunner.protocol.SecretKeys;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -61,7 +63,11 @@ import org.jboss.logging.Logger;
  *
  * <p><b>The node's disk use</b> ({@code DISK_USAGE}, qits-3677) is {@code docker system df}: the
  * node's four totals, no name in them, under {@value #DISK_USAGE_SECONDS}s of its own — docker
- * walks every volume to say it (qits-1621).
+ * walks every volume to say it (qits-1621). The deadline kills the CLI, never dockerd's walk, so
+ * after a {@code system df} that timed out the op answers {@code FAILED} at once, without asking
+ * docker, for {@link HostCleanupSettings#diskUsageBackoff} (qits-4367): on 2026-12-22 each gc run's
+ * before and after sizes added a full walk of 122 GB of volumes to a node docker already could not
+ * answer.
  *
  * <p><b>This target's volume sizes</b> ({@code VOLUME_SIZES}, qits-3677) are {@code docker system
  * df -v}, read with the containers driver's own reader, and answered only for the volumes {@code
@@ -162,6 +168,15 @@ final class DockerOperations {
   /** The three node-wide cleanups (qits-4261), under the target's host-cleanup scope. */
   private final HostCleanup cleanup;
 
+  /** qits-4367: the clock the {@code DISK_USAGE} backoff is measured on; a suite's is fixed. */
+  private final Clock clock;
+
+  /** qits-4367: how long {@code DISK_USAGE} answers without docker after a timeout. */
+  private volatile Duration diskUsageBackoff = HostCleanupSettings.DEFAULTS.diskUsageBackoff();
+
+  /** qits-4367: when the last {@code docker system df} timed out; null once one answered. */
+  private volatile Instant diskUsageTimedOutAt;
+
   /** {@code qits.system.runner.mirror}: the node mirror's stamp label, never the owner label. */
   private final String mirrorLabel;
 
@@ -186,6 +201,17 @@ final class DockerOperations {
       DockerCommand docker,
       HostCleanup cleanup,
       LongSupplier nanoTime) {
+    this(identity, targetId, docker, cleanup, nanoTime, Clock.systemUTC());
+  }
+
+  DockerOperations(
+      RunnerIdentity identity,
+      String targetId,
+      DockerCommand docker,
+      HostCleanup cleanup,
+      LongSupplier nanoTime,
+      Clock clock) {
+    this.clock = clock;
     this.nanoTime = nanoTime;
     this.cleanup = cleanup;
     this.identity = identity;
@@ -198,6 +224,12 @@ final class DockerOperations {
             identity.nodeVolume(targetId, NodeMirrorPlane.STATE),
             identity.nodeVolume(targetId, NodeMirrorPlane.ARTIFACTS),
             identity.nodeVolume(targetId, NodeMirrorPlane.IMAGES));
+  }
+
+  /** qits-4367: {@link Main}'s {@code …_DISK_USAGE_BACKOFF}; zero answers every request. */
+  DockerOperations diskUsageBackoff(Duration backoff) {
+    this.diskUsageBackoff = backoff;
+    return this;
   }
 
   /** The one answer to {@code request}; never throws. */
@@ -364,7 +396,12 @@ final class DockerOperations {
   }
 
   private DockerResult listing(UUID requestId, List<String> argv, Duration deadline) {
-    RunnerDocker.Result listed = docker.run(argv, deadline);
+    return listing(requestId, argv, deadline, docker.run(argv, deadline));
+  }
+
+  /** What docker answered {@code argv} under {@code deadline}, one JSON row per line. */
+  private DockerResult listing(
+      UUID requestId, List<String> argv, Duration deadline, RunnerDocker.Result listed) {
     if (listed.timedOut()) {
       return failed(
           requestId, "docker did not answer within " + deadline.toSeconds() + "s: " + argv.get(1));
@@ -394,11 +431,27 @@ final class DockerOperations {
    * the per-volume sizes of this target's volumes can join it later without a new shape.
    */
   private DockerResult diskUsage(UUID requestId) {
-    DockerResult types =
-        listing(
-            requestId,
-            DockerArgv.systemDf(docker.binary(), "{{json .}}"),
-            Duration.ofSeconds(DISK_USAGE_SECONDS));
+    // qits-4367: within the backoff after a timeout, docker is not asked again.
+    Instant timedOutAt = diskUsageTimedOutAt;
+    Duration backoff = diskUsageBackoff;
+    Instant now = clock.instant();
+    if (timedOutAt != null && now.isBefore(timedOutAt.plus(backoff))) {
+      return failed(
+          requestId,
+          "docker system df did not answer within "
+              + DISK_USAGE_SECONDS
+              + "s at "
+              + timedOutAt
+              + ": the runner is backing off since "
+              + timedOutAt
+              + " and asks docker again from "
+              + timedOutAt.plus(backoff));
+    }
+    List<String> argv = DockerArgv.systemDf(docker.binary(), "{{json .}}");
+    Duration deadline = Duration.ofSeconds(DISK_USAGE_SECONDS);
+    RunnerDocker.Result listed = docker.run(argv, deadline);
+    diskUsageTimedOutAt = listed.timedOut() ? clock.instant() : null;
+    DockerResult types = listing(requestId, argv, deadline, listed);
     if (types.status() != DockerStatus.OK) {
       return types;
     }

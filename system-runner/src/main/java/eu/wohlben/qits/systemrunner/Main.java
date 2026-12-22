@@ -34,7 +34,9 @@ import org.jboss.logging.Logger;
  * facts are read ({@link CgroupSettings}: {@code …_HOST_CGROUP}, {@code …_VMSTAT}), where the
  * kernel log is read ({@link KernelLogSettings}: {@code …_KMSG}, qits-3206), the disk a
  * speculative pull leaves free ({@link PullRoom.Reserve}: {@code …_PULL_RESERVE}, qits-4266;
- * an unreadable one is the default with one WARN, never a refusal) and the Claude
+ * an unreadable one is the default with one WARN, never a refusal), how gently the host cleanup
+ * touches docker ({@link HostCleanupSettings}: {@code …_GC_BUSY_IMAGE_SIZE}, {@code
+ * …_GC_REMOVAL_PAUSE}, {@code …_DISK_USAGE_BACKOFF}, qits-4367; likewise) and the Claude
  * hand-over's kill switch ({@link ClaudeHandOver#enabled}: {@code …_CLAUDE_HANDOVER}) — are
  * parsed here from the same environment, in runner mode only, and an invalid one refuses to start
  * with {@link RunnerExit#MISCONFIGURED} and one sentence naming the variable, as the toolkit's own
@@ -96,6 +98,7 @@ public class Main {
     CgroupSettings cgroups = CgroupSettings.DEFAULTS;
     KernelLogSettings kmsg = KernelLogSettings.DEFAULTS;
     PullRoom.Reserve pullReserve = PullRoom.DEFAULT_RESERVE;
+    HostCleanupSettings cleanup = HostCleanupSettings.DEFAULTS;
     boolean claudeHandover = true;
     if (!answersBeforeQuarkus(args, env)) {
       try {
@@ -104,6 +107,7 @@ public class Main {
         cgroups = CgroupSettings.parse(identity, env);
         kmsg = KernelLogSettings.parse(identity, env);
         pullReserve = PullRoom.Reserve.parse(identity, env);
+        cleanup = HostCleanupSettings.parse(identity, env);
         claudeHandover = ClaudeHandOver.enabled(identity, env);
       } catch (RunnerSettings.Invalid invalid) {
         LOG.errorf("%s cannot start: %s. Exiting.", identity.logName(), invalid.getMessage());
@@ -116,11 +120,13 @@ public class Main {
     boolean handover = claudeHandover;
     KernelLogSettings kernelLog = kmsg;
     PullRoom.Reserve reserve = pullReserve;
+    HostCleanupSettings hostCleanup = cleanup;
     return RunnerLauncher.main(
         identity,
         settings ->
             new SystemRunnerDomain(settings, volumes, plane, memory, handover, kernelLog)
-                .withPullReserve(reserve),
+                .withPullReserve(reserve)
+                .withHostCleanup(hostCleanup),
         vertx,
         args,
         env,

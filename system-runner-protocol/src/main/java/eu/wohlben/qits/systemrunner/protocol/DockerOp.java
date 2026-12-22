@@ -60,7 +60,8 @@ public enum DockerOp {
    * build cache hold, one row per type as docker's {@code {{json .}}} spells it ({@code Type},
    * {@code TotalCount}, {@code Active}, {@code Size}, {@code Reclaimable}), answered as {@code
    * {"types": [...]}}. The node's totals, never a name: docker walks every volume to say it, so it
-   * runs under a deadline of its own, longer than the other ops'. {@code name} is ignored.
+   * runs under a deadline of its own, longer than the other ops'. After a timeout it answers {@code
+   * FAILED} without asking docker for a backoff window (qits-4367). {@code name} is ignored.
    */
   DISK_USAGE,
   /**
@@ -75,13 +76,15 @@ public enum DockerOp {
   VOLUME_SIZES,
   /**
    * The image cleanup (qits-4261): every image on the node ({@code docker image ls --all}) against
-   * every image a container, running or stopped, names, decided by qits-containers-driver's {@code
-   * ImageKeepRules} — kept {@code IN_USE}, {@code PROTECTED} (what the runner's own estate, mirror,
-   * builder and process use), {@code PINNED} (the request's {@code keep} and {@code keepPrefixes})
-   * or {@code TOO_YOUNG} ({@code minAge}); removed {@code DANGLING} or {@code UNPINNED}, never
-   * forced. On an {@code OWN} target an {@code UNPINNED} image is kept {@code OUT_OF_SCOPE}.
-   * Answered in qits-containers' {@code ImageGcResponse} shape plus {@code scope} and {@code
-   * targetId}. {@code name} is ignored.
+   * every image a container, running or stopped, names or runs on (by id, qits-4367), decided by
+   * qits-containers-driver's {@code ImageKeepRules} — kept {@code IN_USE}, {@code PROTECTED} (what
+   * the runner's own estate, mirror, builder and process use), {@code PINNED} (the request's {@code
+   * keep} and {@code keepPrefixes}) or {@code TOO_YOUNG} ({@code minAge}); removed {@code DANGLING}
+   * or {@code UNPINNED}, never forced. On an {@code OWN} target an {@code UNPINNED} image is kept
+   * {@code OUT_OF_SCOPE}. qits-4367: a large image is kept {@code BUSY} while an image build runs,
+   * and when docker stops answering between two removals the rest are kept {@code NOT_ATTEMPTED}
+   * and {@code stopped} says why. Answered in qits-containers' {@code ImageGcResponse} shape plus
+   * {@code scope}, {@code targetId} and {@code stopped}. {@code name} is ignored.
    */
   GC_IMAGES,
   /**
