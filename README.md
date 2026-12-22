@@ -394,6 +394,12 @@ tried again by this process. The log names both digests and the served release:
 <version>)`. A host without the binary and its unit has not joined: one INFO line, and no more
 checks. The restart drops the tunnel for a few seconds.
 
+**A deleted target's node leaves the tunnel** (qits-4390). When the platform deletes the target, the
+runner stops its leases and then has the same helper (mode `leave`) run `systemctl disable --now
+qits-node-tunnel`; the binary, the key and the unit file stay for a later join. It leaves the tunnel
+running when another target's runner is on the node, or when docker does not say. A runner whose
+credential was only revoked, as after a token rotation, does not touch it.
+
 **The node's `tunnel.json` follows network-access** (qits-3259, `NodeTunnelFile`). The join writes
 `/etc/qits/node-tunnel/tunnel.json` once; after each round above, on a joined node, the runner asks
 `https://network-access.<parent>/network-access/api/nodes/<targetId>/tunnel` with its own bearer

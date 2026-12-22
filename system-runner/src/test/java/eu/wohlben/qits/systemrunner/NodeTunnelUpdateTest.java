@@ -115,6 +115,17 @@ class NodeTunnelUpdateTest {
             assertTrue(Files.exists(dir.resolve(NodeTunnelUpdate.STAGED)), "staged before");
             return new RunnerDocker.Result(installExit, "", "", false, false);
           }
+
+          @Override
+          public RunnerDocker.Result leave() {
+            leaves++;
+            return new RunnerDocker.Result(leaveExit, "left", "", false, false);
+          }
+
+          @Override
+          public Optional<Boolean> sharedWithAnotherRunner() {
+            return shared;
+          }
         };
     NodeTunnelUpdate.Fetch fetch =
         (url, bearer, known) -> {
@@ -248,6 +259,16 @@ class NodeTunnelUpdateTest {
             NodeTunnelUpdate.networkAccessUrl("https://qits.example.eu"),
             dir,
             new NodeTunnelUpdate.Host() {
+          @Override
+          public RunnerDocker.Result leave() {
+            throw new AssertionError("not asked to leave");
+          }
+
+          @Override
+          public Optional<Boolean> sharedWithAnotherRunner() {
+            throw new AssertionError("not asked to leave");
+          }
+
               @Override
               public Optional<String> digest() {
                 sent.add("digest");
@@ -342,6 +363,70 @@ class NodeTunnelUpdateTest {
     NodeTunnelUpdate u = update(Optional.empty(), 0, served(NEW));
     assertTrue(u.check());
     assertEquals(List.of(), asked);
+  }
+
+  // --- leaving, when the target is deleted (qits-4390) ----------------------------------------
+
+  private int leaves;
+  private int leaveExit;
+  private Optional<Boolean> shared = Optional.of(false);
+
+  @Test
+  void aDeletedTargetsNodeLeavesTheTunnelAndIsNotUpdatedAgain() {
+    NodeTunnelUpdate u = update(Optional.of(OLD_SHA), 0, served(NEW));
+    u.leave();
+    assertEquals(1, leaves);
+    assertTrue(u.executor().isTerminated());
+  }
+
+  @Test
+  void aFailedLeaveDoesNotThrow() {
+    leaveExit = 12;
+    update(Optional.of(OLD_SHA), 0, served(NEW)).leave();
+    assertEquals(1, leaves);
+  }
+
+  @Test
+  void theTunnelStaysWhenAnotherRunnerIsOnTheNodeOrDockerDoesNotSay() {
+    for (Optional<Boolean> answer : List.of(Optional.of(true), Optional.<Boolean>empty())) {
+      shared = answer;
+      update(Optional.of(OLD_SHA), 0, served(NEW)).leave();
+    }
+    assertEquals(0, leaves);
+  }
+
+  @Test
+  void anotherRunnerIsToldFromThisOneByItsLabel() throws Exception {
+    Path docker = dir.resolve("docker");
+    RunnerDocker cli = new RunnerDocker(
+            SystemRunnerIdentity.IDENTITY, docker.toString(), java.time.Duration.ofSeconds(10));
+    NodeTunnelUpdate.NodeHost host =
+        NodeTunnelUpdate.dockerHost(SystemRunnerIdentity.IDENTITY, "me", cli);
+    stub(docker, "#!/bin/sh\nprintf 'me\\nme\\n'\n");
+    assertEquals(Optional.of(false), host.sharedWithAnotherRunner());
+    stub(docker, "#!/bin/sh\nprintf 'me\\nother\\n'\n");
+    assertEquals(Optional.of(true), host.sharedWithAnotherRunner());
+    stub(docker, "#!/bin/sh\nexit 1\n");
+    assertEquals(Optional.empty(), host.sharedWithAnotherRunner());
+  }
+
+  @Test
+  void theScriptStopsAndDisablesTheUnit() throws Exception {
+    joinedHost();
+    Process p = script("leave", null);
+    assertEquals(0, p.exitValue());
+    assertEquals("left", new String(p.getInputStream().readAllBytes()).strip());
+    assertEquals(
+        List.of("disable --now qits-node-tunnel"),
+        Files.readAllLines(dir.resolve("host/systemctl.log")));
+  }
+
+  @Test
+  void theScriptHasNothingToLeaveOnAHostThatNeverJoined() throws Exception {
+    Files.createDirectories(dir.resolve("host"));
+    Process p = script("leave", null);
+    assertEquals(0, p.exitValue());
+    assertFalse(Files.exists(dir.resolve("host/systemctl.log")));
   }
 
   // --- the helper's script, against a directory -----------------------------------------------
