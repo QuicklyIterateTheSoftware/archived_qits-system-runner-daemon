@@ -68,6 +68,9 @@ final class NodeTunnelUpdate {
   static final Duration FIRST = Duration.ofMinutes(1);
   static final Duration EVERY = Duration.ofMinutes(5);
 
+  /** How long {@link #leave} waits for a round under way. */
+  static final Duration LEAVE_WAIT = Duration.ofSeconds(60);
+
   /** The helper's name purpose: {@code qits-system-runner-node-tunnel-<id8>}. */
   static final String PURPOSE = "node-tunnel";
 
@@ -78,7 +81,7 @@ final class NodeTunnelUpdate {
 
   /**
    * The helper's script; {@code $1} is the mode — {@code digest}, {@code install}, {@code
-   * tunnel-read}, {@code tunnel-install} or {@code tunnel-restore} — {@code $2} the staged file's
+   * tunnel-read}, {@code tunnel-install}, {@code tunnel-restore} or {@code leave} — {@code $2} the staged file's
    * digest. {@code
    * QITS_HOST_ROOT} and {@code QITS_STAGE} are unset in production and point the suite at a
    * directory.
@@ -92,7 +95,7 @@ final class NodeTunnelUpdate {
       U=qits-node-tunnel
       if [ ! -f "$H/etc/systemd/system/$U.service" ] || [ ! -f "$B" ]; then
         echo absent
-        case "$1" in digest|tunnel-read) exit 0 ;; esac
+        case "$1" in digest|tunnel-read|leave) exit 0 ;; esac
         exit 10
       fi
       if [ "$1" = digest ]; then sha256sum "$B" | cut -d' ' -f1; exit 0; fi
@@ -102,6 +105,10 @@ final class NodeTunnelUpdate {
         exit 0
       fi
       host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+      if [ "$1" = leave ]; then
+        host systemctl disable --now "$U" || { echo "could not disable $U"; exit 12; }
+        echo left; exit 0
+      fi
       up() {
         host systemctl restart "$U" || return 1
         sleep 3; a=$(host systemctl show -p MainPID --value "$U")
@@ -161,6 +168,12 @@ final class NodeTunnelUpdate {
 
     /** Install the staged binary of {@code sha256}: the helper's result. */
     RunnerDocker.Result install(String sha256);
+
+    /** Stop the host's unit and keep it from starting again: the helper's result. */
+    RunnerDocker.Result leave();
+
+    /** Whether another target's runner runs on this node; empty when docker does not say. */
+    Optional<Boolean> sharedWithAnotherRunner();
   }
 
   private final String url;
@@ -226,6 +239,44 @@ final class NodeTunnelUpdate {
 
   void close() {
     executor.shutdown();
+  }
+
+  /**
+   * The target was deleted, and its node's peer with it (qits-4390): stop and disable the host's
+   * tunnel. Left running, it would send every name of the platform's domain to a resolver that no
+   * longer answers this node. The binary, the key and the unit file stay for a later join. Another
+   * target's runner on the node keeps the tunnel: it may be that target's by now. After a round
+   * under way, since both use the helper's one name. Never throws.
+   */
+  void leave() {
+    executor.shutdown();
+    try {
+      if (!executor.awaitTermination(LEAVE_WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
+        LOG.warnf("system-runner still updates qits-node-tunnel; it tries to stop it anyway");
+      }
+      Optional<Boolean> shared = host.sharedWithAnotherRunner();
+      if (shared.isEmpty() || shared.get()) {
+        LOG.warnf(
+            "system-runner leaves qits-node-tunnel running: %s",
+            shared.isEmpty()
+                ? "docker did not say whether another runner is on this node"
+                : "another runner is on this node");
+        return;
+      }
+      RunnerDocker.Result left = host.leave();
+      if (left.ok()) {
+        LOG.infof("system-runner took its node off the private network: %s", left.stdout().strip());
+      } else {
+        LOG.warnf(
+            "system-runner could not stop qits-node-tunnel; run `systemctl disable --now"
+                + " qits-node-tunnel` on the node: %s",
+            left.detail());
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (RuntimeException e) {
+      LOG.warnf("system-runner could not stop qits-node-tunnel: %s", e.getMessage());
+    }
   }
 
   ScheduledThreadPoolExecutor executor() {
@@ -508,6 +559,36 @@ final class NodeTunnelUpdate {
         }
         return docker.run(
             helperArgv(docker.binary(), identity, runnerId, own.get(), "install", sha256));
+      }
+
+      @Override
+      public RunnerDocker.Result leave() {
+        Optional<String> own = image();
+        if (own.isEmpty()) {
+          return new RunnerDocker.Result(1, "", "no image of its own", false, false);
+        }
+        return docker.run(
+            helperArgv(docker.binary(), identity, runnerId, own.get(), "leave", null));
+      }
+
+      @Override
+      public Optional<Boolean> sharedWithAnotherRunner() {
+        RunnerDocker.Result listed =
+            docker.run(
+                DockerArgv.psFormatFirst(
+                    docker.binary(),
+                    false,
+                    "{{.Label \"" + identity.processLabel() + "\"}}",
+                    List.of("label=" + identity.processLabel())));
+        if (!listed.ok()) {
+          return Optional.empty();
+        }
+        return Optional.of(
+            listed
+                .stdout()
+                .lines()
+                .map(String::strip)
+                .anyMatch(id -> !id.isEmpty() && !id.equals(runnerId)));
       }
 
       @Override

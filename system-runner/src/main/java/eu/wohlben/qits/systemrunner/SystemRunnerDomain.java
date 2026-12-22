@@ -1433,10 +1433,18 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * qits.system.runner=<id>} — the leases', their work volumes, the credential volume and the
    * caches — the state volume and the runner's own container. An external node volume and an
    * adopted legacy volume carry neither the label nor the runner's name prefix, so the helper can
-   * never reach them — they stay.
+   * never reach them — they stay. Last, the node's tunnel goes ({@link NodeTunnelUpdate#leave}).
    */
   @Override
   public void onDecommission(RunnerSession session) {
+    try {
+      stopOwnWork(session);
+    } finally {
+      nodeTunnelUpdate.leave();
+    }
+  }
+
+  private void stopOwnWork(RunnerSession session) {
     decommissioning = true;
     live = false;
     signIns.stopAll("the target is being decommissioned");

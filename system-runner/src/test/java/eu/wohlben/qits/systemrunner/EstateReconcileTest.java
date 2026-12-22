@@ -2661,6 +2661,20 @@ class EstateReconcileTest {
                     i -> leaseOf(i, L1, r -> !r.resolvers().isEmpty() && !r.resolversStale())));
   }
 
+  /** qits-4390: the tunnel step runs on a decommission, and it first asks who else is here. */
+  @Test
+  void aDecommissionReachesTheNodesTunnel() throws Exception {
+    estateThenAck();
+    start();
+
+    domain.onDecommission(runner.session());
+
+    String label = "label=" + SystemRunnerIdentity.IDENTITY.processLabel();
+    assertTrue(
+        docker.calls().stream().anyMatch(c -> c.contains("ps") && c.contains(label)),
+        docker.calls()::toString);
+  }
+
   @Test
   void theLeaseNetworkIsTornDownAfterEveryContainerNamed() throws Exception {
     estateThenAck();
