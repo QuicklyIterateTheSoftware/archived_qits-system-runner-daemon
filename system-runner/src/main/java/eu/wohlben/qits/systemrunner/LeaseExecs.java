@@ -295,7 +295,7 @@ final class LeaseExecs {
         set -m 2>/dev/null
         sh -c "$inner" qits-exec-run "$d" "$wd" "$sd" "$@" </dev/null >/dev/null 2>&1 &
       fi
-      echo $! > "$d/pid" && chmod 0644 "$d/pid"
+      echo $! > "$d/pid.tmp" && chmod 0644 "$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"
       """;
 
   /**
@@ -306,29 +306,50 @@ final class LeaseExecs {
    * before they are passed: the script never lists {@code /tmp}, where any user can make a
    * directory. Each state file is read one line at a time and never through a link, so what a
    * command writes there can never add a line for another.
+   *
+   * <p>A command writes {@code exit} and then ends, so one whose process is gone is looked at for
+   * its {@code exit} once more before it is FAILED: it may have ended since the first look
+   * (qits-4727). An {@code exit} without a number is no exit code: an empty one read as a success.
+   * {@link #START} moves {@code pid} into place, so it is there in full or not at all.
    */
   static final String STATES =
       """
       p=$1; shift
+      ended() {
+        [ -f "$d/exit" ] && [ ! -L "$d/exit" ] || return 1
+        rc=; o1=
+        read -r rc o1 _ < "$d/exit"
+        case "$rc" in ''|*[!0-9]*) return 1 ;; esac
+        o0=0
+        [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
+        echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+      }
       for id in "$@"; do
         d=$p$id
         [ -d "$d" ] && [ ! -L "$d" ] || continue
         set -- $(ls -ldn "$d")
         u=$3
-        if [ -f "$d/exit" ] && [ ! -L "$d/exit" ]; then
-          read -r rc o1 _ < "$d/exit"
-          o0=0
-          [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
-          echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+        if ended; then
+          :
         elif [ -f "$d/cancelled" ]; then
           echo "$id $u CANCELLED"
         elif [ ! -f "$d/pid" ] || [ -L "$d/pid" ]; then
           echo "$id $u RUNNING"
         else
+          pid=
           read -r pid _ < "$d/pid"
           case "$pid" in
             ''|*[!0-9]*) echo "$id $u FAILED" ;;
-            *) if [ -d "/proc/$pid" ]; then echo "$id $u RUNNING"; else echo "$id $u FAILED"; fi ;;
+            *)
+              if [ -d "/proc/$pid" ]; then
+                echo "$id $u RUNNING"
+              elif ended; then
+                :
+              elif [ -f "$d/cancelled" ]; then
+                echo "$id $u CANCELLED"
+              else
+                echo "$id $u FAILED"
+              fi ;;
           esac
         fi
       done
@@ -641,8 +662,10 @@ final class LeaseExecs {
       [ -d "$d" ] && [ ! -L "$d" ] || exit 0
       set -- $(ls -ldn "$d")
       u=$3
-      if [ -f "$d/exit" ] && [ ! -L "$d/exit" ]; then
-        read -r rc o1 _ < "$d/exit"
+      rc=; o1=
+      [ -f "$d/exit" ] && [ ! -L "$d/exit" ] && read -r rc o1 _ < "$d/exit"
+      case "$rc" in *[!0-9]*) rc= ;; esac
+      if [ -n "$rc" ]; then
         o0=0
         [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
         echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
