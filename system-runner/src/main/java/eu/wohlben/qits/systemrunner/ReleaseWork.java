@@ -212,6 +212,15 @@ final class ReleaseWork {
       return Optional.of(
           "docker did not say where " + volume() + " is: " + LeaseLauncher.brief(where.detail()));
     }
+    // qits-4383: a purge's helper that did not answer in time may still be deleting there. Its name
+    // is the key's own, so one from before a restart of the runner is found too.
+    RunnerDocker.Result stopped =
+        docker.run(DockerArgv.rm(docker.binary(), List.of(removerName(workKey))), deadline);
+    if (!stopped.ok() && (stopped.timedOut() || !TargetVolumes.absent(stopped.detail()))) {
+      return Optional.of(
+          "the helper that purged the release work directory " + workKey + " may still run: "
+              + LeaseLauncher.brief(stopped.detail()));
+    }
     RunnerDocker.Result made = docker.run(mkdirArgv(image.get(), workKey), deadline);
     if (!made.ok()) {
       return Optional.of(
@@ -313,7 +322,8 @@ final class ReleaseWork {
   /**
    * The directory of {@code workKey} removed, after its purge removed its volume: first its bound
    * git volume (qits-3510), when there is one, then the directory. Nothing more when there is no
-   * release work volume. Never throws; a failure is logged.
+   * release work volume. Never throws; a failure is logged. A helper that does not answer in time
+   * goes on deleting, and {@link #ensure} removes it before the directory is made again.
    */
   void remove(ContainersDriver driver, String workKey, Duration deadline) {
     removeGit(driver, workKey, deadline);
@@ -378,11 +388,17 @@ final class ReleaseWork {
             .build());
   }
 
+  /** The name of the helper that removes the directory of {@code workKey}. */
+  String removerName(String workKey) {
+    return identity.nodeName(targetId, PURPOSE + "-remove") + "-" + workKey;
+  }
+
   /** The helper that removes the directory. */
   List<String> removeArgv(String image, String workKey) {
     return HostRunArgv.render(
         docker.binary(),
         helper(image)
+            .name(removerName(workKey))
             .volume(volume() + ":" + ROOT)
             .entrypoint("/bin/sh")
             .args("-c", REMOVE, "sh", workKey)

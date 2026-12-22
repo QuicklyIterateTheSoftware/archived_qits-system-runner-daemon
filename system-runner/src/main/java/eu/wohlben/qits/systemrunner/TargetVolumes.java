@@ -292,7 +292,12 @@ final class TargetVolumes {
 
   /** Whether docker has a volume {@code name}; false when it has none, throws when it cannot say. */
   static boolean exists(RunnerDocker docker, String name) {
-    RunnerDocker.Result answered = inspect(docker, name);
+    return exists(docker, name, docker.deadline());
+  }
+
+  /** {@link #exists(RunnerDocker, String)} under a deadline of its own. */
+  static boolean exists(RunnerDocker docker, String name, Duration deadline) {
+    RunnerDocker.Result answered = inspect(docker, name, deadline);
     if (answered.ok() && name.equals(answered.stdout().strip())) {
       return true;
     }
@@ -305,7 +310,7 @@ final class TargetVolumes {
 
   private static Optional<String> missing(
       RunnerDocker docker, String name, String what, String variable) {
-    RunnerDocker.Result answered = inspect(docker, name);
+    RunnerDocker.Result answered = inspect(docker, name, docker.deadline());
     String named = variable == null ? "" : " named by " + variable;
     if (answered.ok() && name.equals(answered.stdout().strip())) {
       return Optional.empty();
@@ -323,9 +328,9 @@ final class TargetVolumes {
             + LeaseLauncher.brief(answered.ok() ? answered.stdout() : answered.detail()));
   }
 
-  private static RunnerDocker.Result inspect(RunnerDocker docker, String name) {
-    return docker.run(
-        DockerArgv.volumeInspect(docker.binary(), name, "{{.Name}}"));
+  private static RunnerDocker.Result inspect(
+      RunnerDocker docker, String name, Duration deadline) {
+    return docker.run(DockerArgv.volumeInspect(docker.binary(), name, "{{.Name}}"), deadline);
   }
 
   /** A work volume, labelled with the owner label and its work key; idempotent. */

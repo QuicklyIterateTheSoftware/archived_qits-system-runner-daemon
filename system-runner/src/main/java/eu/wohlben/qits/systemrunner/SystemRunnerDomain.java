@@ -9,7 +9,6 @@ import eu.wohlben.qits.runner.protocol.RunnerCapabilities;
 import eu.wohlben.qits.runner.toolkit.HostFacts;
 import eu.wohlben.qits.runner.toolkit.HousekeepingPass;
 import eu.wohlben.qits.runner.toolkit.NodeRecords;
-import eu.wohlben.qits.runner.toolkit.OwnResources;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerDomain;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
@@ -93,7 +92,7 @@ import org.jboss.logging.Logger;
  * <p><b>The {@code estate} is the whole desired state</b>: every lease placed on this target, each
  * converged by {@link LeaseLauncher} under its slot type's {@link SlotPolicy}. A lease the runner
  * does not hold is started; a held lease that is missing is stopped and removed ({@link
- * OwnResources#reconcile}, never before an {@code estate} on the current connection), one that is
+ * #removeOutside}, never before an {@code estate} on the current connection), one that is
  * {@code ENDED} likewise; a {@code specHash} change recreates the container. A work volume is never
  * removed with its lease, only on an {@code estate.purges} entry ({@link #purge}).
  *
@@ -326,6 +325,15 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /** One convergence at a time: two frames never work on the node at once. */
   private final ReentrantLock converging = new ReentrantLock(true);
+
+  /**
+   * How long a container of this runner's that belongs to no lease is left alone (qits-4383): the
+   * helpers carry its label too, and run no longer than docker's deadline.
+   */
+  static final Duration STRAY_AFTER = Duration.ofMinutes(10);
+
+  /** Those containers, and when each was first seen; only under {@link #converging}. */
+  private final Map<String, Instant> strays = new HashMap<>();
 
   /** The last convergence's failure per lease, for {@code inventory}'s FAILED; cleared by success. */
   private final Map<String, String> failures = new ConcurrentHashMap<>();
@@ -1863,9 +1871,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       execs.retain(running);
       launcher.retainAppliedMemory(running);
       shrinksWaited = !launcher.heldShrinks().isEmpty();
-      if (stopOutside(listed, session)) {
-        session.own().reconcile(listed);
-      }
+      removeOutside(listed, session);
       holdWorkVolumes(e, session);
       for (LeaseEntry entry : e.leases()) {
         if (closing) {
@@ -2043,33 +2049,74 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   }
 
   /**
-   * Stop every running lease container {@link OwnResources#reconcile} is about to remove — those
-   * whose lease is not in {@code keep} — so the reconcile's {@code rm -f} finds them stopped rather
-   * than SIGKILLing them.
-   *
-   * @return false when docker did not answer the listing — the reconcile then waits for the next
-   *     {@code estate} rather than remove what nothing stopped
+   * The containers of leases not in {@code listed} removed: a running one is stopped first, so that
+   * the removal does not SIGKILL it. One docker does not answer for waits for the next estate, as
+   * does everything when docker did not answer the listing. Then {@link #removeStrays}.
    */
-  private boolean stopOutside(Set<String> keep, RunnerSession session) {
-    List<LeaseContainers.Seen> seen;
+  private void removeOutside(Set<String> listed, RunnerSession session) {
     try {
-      seen = containers.list();
+      Map<String, List<LeaseContainers.Seen>> unlisted = new LinkedHashMap<>();
+      for (LeaseContainers.Seen s : containers.list()) {
+        if (!listed.contains(s.leaseId())) {
+          unlisted.computeIfAbsent(s.leaseId(), ignored -> new ArrayList<>()).add(s);
+        }
+      }
+      for (Map.Entry<String, List<LeaseContainers.Seen>> lease : unlisted.entrySet()) {
+        if (!lease.getValue().stream().allMatch(LeaseContainers.Seen::answered)) {
+          continue;
+        }
+        for (LeaseContainers.Seen s : lease.getValue()) {
+          if (!s.running()) {
+            continue;
+          }
+          ContainersDriver.OpResult stopped = session.driver().stop(s.id(), docker.deadline());
+          if (!stopped.ok() && !TargetVolumes.absent(stopped.detail())) {
+            LOG.warnf("system-runner could not stop lease %s: %s", s.leaseId(), stopped.detail());
+          }
+        }
+        for (String id : containers.of(lease.getKey())) {
+          remove(id, "of lease " + lease.getKey() + ", which the estate does not list", session);
+        }
+      }
+      removeStrays(session);
     } catch (RuntimeException e) {
-      LOG.warnf(
-          "system-runner could not list its leases; reconciling nothing this time: %s",
-          e.getMessage());
-      return false;
+      LOG.warnf("system-runner removes no other leftover this time: %s", e.getMessage());
     }
-    for (LeaseContainers.Seen s : seen) {
-      if (!s.running() || keep.contains(s.leaseId())) {
-        continue;
-      }
-      ContainersDriver.OpResult stopped = session.driver().stop(s.id(), docker.deadline());
-      if (!stopped.ok() && !TargetVolumes.absent(stopped.detail())) {
-        LOG.warnf("system-runner could not stop lease %s: %s", s.leaseId(), stopped.detail());
+  }
+
+  /**
+   * This runner's containers that belong to no lease, removed once they were there for {@link
+   * #strayAfter}: what a helper that did not answer left. A helper at work, which another thread
+   * may run at any time, is younger (qits-4383).
+   */
+  private void removeStrays(RunnerSession session) {
+    Set<String> now = containers.outsideLeases();
+    strays.keySet().retainAll(now);
+    for (String id : now) {
+      Instant since = strays.computeIfAbsent(id, ignored -> clock.instant());
+      if (since.plus(strayAfter()).isBefore(clock.instant())) {
+        remove(id, "which belongs to no lease", session);
       }
     }
-    return true;
+  }
+
+  /** {@link #STRAY_AFTER}, and always well past the deadline a helper runs under. */
+  private Duration strayAfter() {
+    Duration helpers = docker.deadline().multipliedBy(2);
+    return STRAY_AFTER.compareTo(helpers) < 0 ? helpers : STRAY_AFTER;
+  }
+
+  /** One container removed, its last output logged first: the removal destroys the only copy. */
+  private void remove(String id, String what, RunnerSession session) {
+    String last = session.driver().logsTail(id, 200, docker.deadline(), 16_384).text().strip();
+    RunnerDocker.Result gone = docker.run(DockerArgv.rm(docker.binary(), List.of(id)));
+    if (gone.ok()) {
+      LOG.infof(
+          "system-runner removed container %s, %s%s",
+          id, what, last.isEmpty() ? "" : "; its last output was:\n" + last);
+    } else if (!TargetVolumes.absent(gone.detail())) {
+      LOG.warnf("system-runner could not remove container %s, %s: %s", id, what, gone.detail());
+    }
   }
 
   /**
@@ -2467,7 +2514,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /**
    * Release the slot of every held lease docker no longer reports running — one that exited by
    * itself, or one the reconcile removed — then send the {@code inventory}: always when {@code
-   * force}, else only when it changed.
+   * force}, else only when it changed. One docker did not answer for keeps its slot.
    */
   private void look(RunnerSession s, boolean force) {
     List<LeaseContainers.Seen> now;
@@ -2478,7 +2525,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       return;
     }
     Set<String> running = new LinkedHashSet<>();
-    now.stream().filter(LeaseContainers.Seen::running).forEach(seen -> running.add(seen.leaseId()));
+    now.stream()
+        .filter(seen -> seen.running() || !seen.answered())
+        .forEach(seen -> running.add(seen.leaseId()));
     for (String held : s.held()) {
       if (!running.contains(held)) {
         s.released(held);
@@ -2526,6 +2575,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * ENDED one with none ENDED. Then the work volumes on the node: the runner's
    * own and every adopted one an estate entry names. Empty when docker did not answer.
    *
+   * <p>A container docker did not answer an inspect of (qits-4383) is reported as last known. It is
+   * never left out: qits-system takes a lease it is ending as ended when the report lacks it, and
+   * the entry of the estate would say {@code ENDED} here. Never read, it is RUNNING or STARTING,
+   * which moves no lease that runs, and it names no memory limit and no resolvers.
+   *
    * <p>A lease with a container carries its memory facts as {@link MemorySampler} last read them
    * — an EXITED one the last values read while it ran, and docker's {@code OOMKilled} — and the
    * frame the node's (qits-1818).
@@ -2543,7 +2597,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       boolean off = offLeaseNetwork(seen, leaseNetwork.name());
       if (off) {
         offNetwork.put(seen.leaseId(), seen.networks());
-      } else if (stale(seen.dns(), choice)) {
+      } else if (seen.reading() != LeaseContainers.Reading.NEVER && stale(seen.dns(), choice)) {
         stale.add(seen.leaseId());
       }
       boolean resolversStale = off || stale.contains(seen.leaseId());
@@ -2627,7 +2681,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         for (LeaseEntry entry : e.leases()) {
           if (entry.adopt() != null
               && LegacyAdoption.allowed(entry.slotType(), entry.adopt().volume())
-              && TargetVolumes.exists(docker, entry.adopt().volume())) {
+              && TargetVolumes.exists(
+                  docker, entry.adopt().volume(), LeaseContainers.inspectDeadline(docker))) {
             volumesHere.add(entry.adopt().volume());
           }
         }

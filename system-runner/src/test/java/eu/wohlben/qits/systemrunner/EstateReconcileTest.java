@@ -740,6 +740,109 @@ class EstateReconcileTest {
         "stopped before the reconcile: " + calls);
   }
 
+  // ---- a docker that does not answer for one container (qits-4383) ------------------------------
+
+  /**
+   * One container docker does not answer for: the node's report still goes out, says of it what was
+   * last known, and nothing takes its lease for failed or gone.
+   */
+  @Test
+  void aContainerDockerDoesNotAnswerForNeitherHoldsTheReportUpNorIsTakenForGone()
+      throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "2");
+    seen(L1, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    seen(L2, "running", 0, "WORKSPACE", H1, mounts(work("ws-2")));
+    LeaseEntry one = workspace(L1, H1);
+    LeaseEntry two = workspace(L2, H1, "ws-2", WS_IMAGE);
+    estateThenAck(one, two);
+    start();
+    awaitTrue(() -> runner.session().held().size() == 2);
+
+    docker.hang("inspect+" + safe(lease(L1)), 3);
+    seen(L2, "exited", 3, "WORKSPACE", H1, mounts(work("ws-2")));
+    int before = host.all(Inventory.class).size();
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      host.send(new Estate(List.of(one, two), List.of()));
+      awaitInventory(i -> stateOf(i, L2) == LeaseState.EXITED);
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("as running, as last seen")));
+    }
+    int converged = host.all(Inventory.class).size();
+    awaitTrue(() -> host.all(Inventory.class).size() > converged);
+    assertTrue(
+        host.all(Inventory.class).stream().skip(before)
+            .allMatch(i -> stateOf(i, L1) == LeaseState.RUNNING),
+        () -> host.all(Inventory.class).toString());
+    assertEquals(List.of(L1), runner.session().held());
+
+    // its end is asked for, but not reported before docker says so
+    host.send(
+        new Estate(
+            List.of(
+                new LeaseEntry(
+                    L1, SlotType.WORKSPACE, DesiredState.ENDED, null, null, "ws-42", null)),
+            List.of()));
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED); // which ends no ENDING lease
+    // nor is it removed when the estate does not list it any more
+    int unlisted = host.all(Inventory.class).size();
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> host.all(Inventory.class).size() >= unlisted + 2);
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(
+            i -> stateOf(i, L1) == LeaseState.ENDED || stateOf(i, L1) == LeaseState.EXITED),
+        () -> host.all(Inventory.class).toString());
+    assertFalse(touched("rm", lease(L1)), docker.calls()::toString);
+
+    docker.hang("inspect+" + safe(lease(L1)), 0);
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> !docker.containers().containsKey(lease(L1)));
+  }
+
+  /** After a restart of the runner nothing is known of it but what {@code docker ps} says. */
+  @Test
+  void aContainerNeverReadIsReportedAsDockerListsIt() throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "2");
+    seen(L1, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    docker.answerFor(
+        "ps",
+        "{{.ID}}|{{.State}}|{{.Label \"qits.system.runner.lease\"}}",
+        0,
+        lease(L1) + "|running|" + L1 + "\n",
+        "");
+    docker.hang("inspect+" + safe(lease(L1)), 3);
+    estateThenAck(workspace(L1, H1));
+    start();
+
+    awaitTrue(() -> !host.all(Inventory.class).isEmpty());
+    awaitTrue(() -> host.all(Inventory.class).size() >= 2);
+    assertTrue(
+        host.all(Inventory.class).stream().allMatch(
+            i -> report(i, L1).equals(new LeaseReport(L1, LeaseState.RUNNING, null, null, null))),
+        () -> host.all(Inventory.class).toString());
+    awaitTrue(() -> runner.session().held().equals(List.of(L1)));
+    for (String verb : List.of("create", "stop", "rm")) {
+      assertFalse(touched(verb, lease(L1)), docker.calls()::toString);
+    }
+  }
+
+  /** A helper another thread runs is left alone; what one left goes after a while. */
+  @Test
+  void aContainerOfTheRunnersThatBelongsToNoLeaseIsRemovedOnlyAfterAWhile() throws Exception {
+    String helper = "qits-system-runner-udp-conntrack-r1-7";
+    docker.container(helper, Map.of("qits.system.runner", TARGET));
+    seen(L1, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    estateThenAck();
+    start();
+    awaitTrue(() -> !docker.containers().containsKey(lease(L1)));
+    int before = host.all(Inventory.class).size();
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> host.all(Inventory.class).size() > before);
+    assertTrue(docker.containers().containsKey(helper), "it may be at work");
+
+    clock.advance(SystemRunnerDomain.STRAY_AFTER.plusSeconds(1));
+    host.send(new Estate(List.of(), List.of()));
+    awaitTrue(() -> !docker.containers().containsKey(helper));
+  }
+
   // ---- adopt ------------------------------------------------------------------------------------
 
   @Test

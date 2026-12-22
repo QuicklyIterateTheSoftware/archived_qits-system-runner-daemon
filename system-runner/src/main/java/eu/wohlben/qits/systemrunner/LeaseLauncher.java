@@ -448,6 +448,12 @@ final class LeaseLauncher {
       workVolume = workVolumeOf(entry);
       seen = containers.inspect(name);
     } catch (RuntimeException e) {
+      if (e instanceof IllegalStateException && containers.lastSeenRunning(leaseId)) {
+        // qits-4383: a failed lease is over for its owner, and its container would then be removed
+        LOG.warnf(
+            "system-runner takes lease %s as running, as last seen: %s", leaseId, e.getMessage());
+        return Outcome.of(LeaseState.RUNNING);
+      }
       return failed(leaseId, e.getMessage());
     }
     // qits-3510: the spec's mount policy is in the mounts label too, only when it has one

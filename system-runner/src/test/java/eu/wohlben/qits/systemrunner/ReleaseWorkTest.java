@@ -224,6 +224,35 @@ class ReleaseWorkTest {
     work.remove(KEY, DEADLINE); // logged, never thrown
   }
 
+  /** qits-4383: a purge's helper that hangs must not delete what a new hold of the key makes. */
+  @Test
+  void aPurgeHelperThatTimedOutIsRemovedByNameBeforeTheDirectoryIsMadeAgain() throws Exception {
+    docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
+    docker.answerFor("run-rm", KEY, 0, "", "");
+    docker.hang("run-rm+" + KEY, 2);
+    work.remove(KEY, Duration.ofSeconds(1));
+    List<String> purge = docker.calls("run").getLast();
+    String helper = purge.get(purge.indexOf("--name") + 1);
+    assertTrue(helper.endsWith("-" + KEY), helper);
+
+    docker.hang("run-rm+" + KEY, 0);
+    docker.answerFor("volume-inspect", ROOT, 0, MOUNTPOINT + "\n", "");
+    absent(WORK);
+    int runs = docker.calls("run").size();
+    docker.answerFor("rm", helper, 1, "", "removal of container is already in progress");
+    assertTrue(work.ensure(driver, KEY, DEADLINE).orElseThrow().contains("may still run"));
+    assertFalse(work.made(KEY));
+    assertEquals(runs, docker.calls("run").size(), "nothing is made beside it");
+
+    docker.answerFor("rm", helper, 0, "", "");
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    List<List<String>> calls = docker.calls();
+    assertTrue(
+        calls.lastIndexOf(List.of("rm", "-f", helper))
+            < calls.indexOf(docker.calls("run").get(runs)),
+        calls::toString);
+  }
+
   // --- the request's git store, read-only to its steps (qits-3510) -----------------------------
 
   /** A request's directory made, its volume bound: what a GIT_READ_ONLY lease's create finds. */

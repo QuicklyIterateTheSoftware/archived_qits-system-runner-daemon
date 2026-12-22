@@ -1213,7 +1213,8 @@ final class BuildPlane {
               DockerArgv.inspectTypeContainerFormat(
                   docker.binary(),
                   names.builder(),
-                  "{{index .Config.Labels \"" + stampLabel() + "\"}}|{{.Id}}"));
+                  "{{index .Config.Labels \"" + stampLabel() + "\"}}|{{.Id}}"),
+              LeaseContainers.inspectDeadline(docker)); // the report waits for it (qits-4383)
       if (!inspected.ok()) {
         return Optional.empty();
       }

@@ -162,6 +162,11 @@ answers a `healthCheck` with the toolkit's `docker`, `nodeInventory` and `sessio
 plane") and `nodeMirror` (reports only, see "The node mirror"). It never asks for work: there is no
 `reserve`, the server allocates.
 
+A container docker does not answer an inspect of within 10 s holds no report up (qits-4383): it is
+reported as last known, without its memory limit, and never left out, since qits-system takes an
+ending lease that is missing from a report as ended. A lease last seen running is not failed for
+it, and a container the estate does not list is not removed before docker answers for it.
+
 ### Memory and OOM kills
 
 Every `inventory` carries what the node's cgroup v2 tree says about memory (qits-1818), so an OOM
@@ -1207,7 +1212,7 @@ lifecycle and a reset replaces it. One counts as the mirror when its name is exa
 runner derives for it **and** it carries the mirror's stamp label `qits.system.runner.mirror`,
 which every mirror container and volume has carried since qits-3003 — so a mirror made before
 this change is seen as it is, with nothing relabelled. It still never carries the owner label,
-which the toolkit's reconcile removes containers by (`EstateReconcileTest` holds it). A runner
+which the reconcile removes containers by (`EstateReconcileTest` holds it). A runner
 before qits-3677 refuses a `docker` frame that asks `DISK_USAGE`.
 
 qits-3677 also adds, with no capability bump, the `docker` op `VOLUME_SIZES`: `docker system df

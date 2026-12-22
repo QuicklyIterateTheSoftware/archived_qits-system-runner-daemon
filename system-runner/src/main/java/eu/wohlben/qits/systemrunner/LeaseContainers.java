@@ -6,10 +6,19 @@ import eu.wohlben.qits.containers.driver.spec.ContainersIdentifiers;
 import eu.wohlben.qits.runner.toolkit.OwnResources;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import org.jboss.logging.Logger;
 
 /**
  * What docker says about this runner's lease containers: one by name, or all of them by the
@@ -33,6 +42,8 @@ import java.util.Optional;
  */
 final class LeaseContainers {
 
+  private static final Logger LOG = Logger.getLogger(LeaseContainers.class);
+
   /** The suffix of the label a lease container's slot type rides under. */
   static final String SLOT_TYPE_LABEL_SUFFIX = "slot-type";
 
@@ -51,6 +62,16 @@ final class LeaseContainers {
    */
   static final String NETWORKS_FORMAT =
       "{{range $net, $endpoint := .NetworkSettings.Networks}}{{$net}} {{end}}";
+
+  /** What a {@link Seen} of {@link #list} was read from (qits-4383). */
+  enum Reading {
+    /** Docker's answer to this listing's inspect. */
+    NOW,
+    /** An earlier listing's, repeated without its memory limit, as docker did not answer now. */
+    EARLIER,
+    /** {@code docker ps} alone, as docker never answered an inspect of it: its lease and state. */
+    NEVER
+  }
 
   /**
    * One lease container as docker reported it; {@code oomKilled} is docker's {@code
@@ -71,11 +92,46 @@ final class LeaseContainers {
       List<String> dns,
       long generation,
       List<String> networks,
-      Long memoryBytes) {
+      Long memoryBytes,
+      Reading reading) {
 
     Seen {
       dns = dns == null ? List.of() : List.copyOf(dns);
       networks = networks == null ? List.of() : List.copyOf(networks);
+    }
+
+    /** A container docker answered for now. */
+    Seen(
+        String id,
+        String leaseId,
+        String status,
+        int exitCode,
+        String slotType,
+        String specHash,
+        String mounts,
+        Boolean oomKilled,
+        List<String> dns,
+        long generation,
+        List<String> networks,
+        Long memoryBytes) {
+      this(
+          id, leaseId, status, exitCode, slotType, specHash, mounts, oomKilled, dns, generation,
+          networks, memoryBytes, Reading.NOW);
+    }
+
+    /**
+     * This one repeated while docker does not answer. Without the memory limit, which may have been
+     * changed since: qits-system keeps the limit it knows when a report names none.
+     */
+    Seen repeated() {
+      return new Seen(
+          id, leaseId, status, exitCode, slotType, specHash, mounts, oomKilled, dns, generation,
+          networks, null, Reading.EARLIER);
+    }
+
+    /** Whether docker answered for it in this listing. */
+    boolean answered() {
+      return reading == Reading.NOW;
     }
 
     /** A container read without its memory limit (qits-3601): none said. */
@@ -237,43 +293,142 @@ final class LeaseContainers {
         "docker did not answer an inspect of " + name + ": " + answered.detail());
   }
 
+  /** How long one container's inspect may hold up a report (qits-4383). */
+  static final Duration INSPECT_DEADLINE = Duration.ofSeconds(10);
+
+  /** How many inspects of one listing may go unanswered before the rest is not asked any more. */
+  static final int UNANSWERED_MAX = 3;
+
+  /** {@link #INSPECT_DEADLINE}, or docker's own deadline when that is shorter. */
+  static Duration inspectDeadline(RunnerDocker docker) {
+    return INSPECT_DEADLINE.compareTo(docker.deadline()) < 0 ? INSPECT_DEADLINE : docker.deadline();
+  }
+
+  /** The containers as the listings last read them, by the id docker lists. */
+  private final Map<String, Seen> known = new ConcurrentHashMap<>();
+
+  /** The containers docker did not answer for when last asked, and in which order that was. */
+  private final Map<String, Long> unanswered = new ConcurrentHashMap<>();
+
+  private final AtomicLong asked = new AtomicLong();
+
   /**
    * Every lease container of this runner, running or not: listed by {@code
    * label=qits.system.runner=<id>} and the work label, each inspected. A container that went
    * between the listing and its inspect is simply not in the answer.
    *
-   * @throws IllegalStateException when docker did not answer the listing or an inspect — never
-   *     read as an empty node
+   * <p><b>One container cannot hold it up</b> (qits-4383): docker answers no inspect of a container
+   * it is busy with. One not answered within {@link #INSPECT_DEADLINE} is never left out, as a lease
+   * that is missing reads as ended: it is answered as last read ({@link Seen#repeated}) or, never
+   * read before, as {@code docker ps} lists it, {@code running} or else {@code created}. After
+   * {@link #UNANSWERED_MAX} of them the rest is answered that way without being asked; those that
+   * did not answer are asked last the next time, so they keep nobody else from being read.
+   *
+   * @throws IllegalStateException when docker did not answer the listing, or refused an inspect —
+   *     never read as an empty node
    */
   List<Seen> list() {
-    RunnerDocker.Result listed =
-        docker.run(
-            DockerArgv.psAllQuiet(
-                docker.binary(),
-                List.of(
-                    SwarmArgv.labelFilter(
-                        identity.ownerLabel(),
-                        ContainersIdentifiers.requireReference("runner", targetId)),
-                    SwarmArgv.labelFilter(identity.workLabel()))));
+    Map<String, String[]> listed = new LinkedHashMap<>();
+    for (String line :
+        ps(
+            identity.workLabel(),
+            "{{.ID}}|{{.State}}|{{.Label \"" + identity.workLabel() + "\"}}")) {
+      String[] fields = line.split("\\|", -1);
+      listed.put(fields[0], fields);
+    }
+    Map<String, Long> order = Map.copyOf(unanswered);
+    List<String> ids = new ArrayList<>(listed.keySet());
+    ids.sort(Comparator.comparingLong(id -> order.getOrDefault(id, 0L)));
+    Duration deadline = inspectDeadline(docker);
+    List<Seen> seen = new ArrayList<>();
+    int silent = 0;
+    for (String id : ids) {
+      if (silent < UNANSWERED_MAX) {
+        RunnerDocker.Result answered = docker.run(inspectArgv(id), deadline);
+        if (!answered.timedOut()) {
+          if (!answered.ok() && !TargetVolumes.absent(answered.detail())) {
+            throw new IllegalStateException(
+                "docker did not answer an inspect of " + id + ": " + answered.detail());
+          }
+          unanswered.remove(id);
+          Optional<Seen> read = answered.ok() ? parse(answered.stdout().strip()) : Optional.empty();
+          if (read.isPresent()) {
+            known.put(id, read.get());
+            seen.add(read.get());
+          } else {
+            known.remove(id);
+          }
+          continue;
+        }
+        silent++;
+        if (unanswered.put(id, asked.incrementAndGet()) == null) {
+          LOG.warnf(
+              "system-runner reports container %s as last known: %s", id, answered.detail());
+        }
+      }
+      seen.add(notAnswered(id, listed.get(id)));
+    }
+    known.keySet().retainAll(listed.keySet());
+    unanswered.keySet().retainAll(listed.keySet());
+    return seen;
+  }
+
+  private Seen notAnswered(String id, String[] fields) {
+    Seen before = known.get(id);
+    if (before != null && before.answered()) {
+      return before.repeated();
+    }
+    String leaseId = fields.length > 2 ? value(fields[2]) : "";
+    if (leaseId.isEmpty()) {
+      throw new IllegalStateException("docker did not say whose container " + id + " is");
+    }
+    Seen listed =
+        new Seen(
+            id, leaseId, "running".equals(value(fields[1])) ? "running" : "created", -1, null, null,
+            null, null, List.of(), 0, List.of(), null, Reading.NEVER);
+    known.put(id, listed);
+    return listed;
+  }
+
+  /** Whether the last listing had a running container of {@code leaseId}. */
+  boolean lastSeenRunning(String leaseId) {
+    return known.values().stream().anyMatch(s -> s.running() && leaseId.equals(s.leaseId()));
+  }
+
+  /**
+   * The ids of {@code leaseId}'s containers, as docker lists them.
+   *
+   * @throws IllegalStateException when docker did not answer
+   */
+  List<String> of(String leaseId) {
+    return ps(identity.workLabel() + "=" + leaseId, "{{.ID}}");
+  }
+
+  /**
+   * The ids of this runner's containers that belong to no lease: its helpers, or what they left.
+   *
+   * @throws IllegalStateException when docker did not answer
+   */
+  Set<String> outsideLeases() {
+    Set<String> ids = new HashSet<>(ps(null, "{{.ID}}"));
+    ps(identity.workLabel(), "{{.ID}}").forEach(ids::remove);
+    return ids;
+  }
+
+  /** This runner's containers, running or not, with {@code label} too when it is not null. */
+  private List<String> ps(String label, String format) {
+    List<String> filters = new ArrayList<>();
+    filters.add(
+        SwarmArgv.labelFilter(
+            identity.ownerLabel(), ContainersIdentifiers.requireReference("runner", targetId)));
+    if (label != null) {
+      filters.add(SwarmArgv.labelFilter(label));
+    }
+    RunnerDocker.Result listed = docker.run(DockerArgv.ps(docker.binary(), true, filters, format));
     if (!listed.ok()) {
       throw new IllegalStateException("could not list the lease containers: " + listed.detail());
     }
-    List<Seen> seen = new ArrayList<>();
-    for (String id : listed.stdout().split("\\s+")) {
-      if (id.isBlank()) {
-        continue;
-      }
-      RunnerDocker.Result answered = docker.run(inspectArgv(id.strip()));
-      if (!answered.ok()) {
-        if (!answered.timedOut() && TargetVolumes.absent(answered.detail())) {
-          continue;
-        }
-        throw new IllegalStateException(
-            "docker did not answer an inspect of " + id.strip() + ": " + answered.detail());
-      }
-      parse(answered.stdout().strip()).ifPresent(seen::add);
-    }
-    return seen;
+    return listed.stdout().lines().map(String::strip).filter(l -> !l.isEmpty()).toList();
   }
 
   /**

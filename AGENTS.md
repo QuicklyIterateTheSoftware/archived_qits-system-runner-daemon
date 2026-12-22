@@ -84,8 +84,8 @@ change to that table, reviewed as one, with the test cell beside it.
   subnet are validated and passed as separate argv elements after a fixed script.
 - **The build plane is the target's own** (`BuildPlane`): every name derived, none configurable,
   never `qits-buildkitd` / `qits-buildkitd-state` (`BuildPlaneNamesTest`). The builder carries the
-  stamp label, never the owner label — the toolkit's reconcile removes every owner-labelled
-  container that is not a held lease. It is the one privileged `docker run`, a fixed argv through
+  stamp label, never the owner label — `SystemRunnerDomain.removeOutside` removes every
+  owner-labelled container that is not a listed lease (one of no lease after 10 minutes, qits-4383). It is the one privileged `docker run`, a fixed argv through
   `RunnerDocker`, and its three names are the domain's `TeardownItem`s.
 - **The builder runs under a derived memory cap** (qits-2503, qits-3957): `--memory`
   `BuildPlane.memoryCapBytes()` = the node's release memory, the `Ack`'s `builderMemory` MB
@@ -252,8 +252,8 @@ A `LeaseSpec` arrives over a socket and becomes an argv to a root-equivalent dae
   `name=`.
   The `docker` frame's view of the node mirror (qits-3677) selects by both: the mirror's stamp
   label `qits.system.runner.mirror` and the exact names `NodeMirrorPlane` derives. The mirror
-  never gets the owner label: the toolkit's reconcile removes every owner-labelled container that
-  is not a held lease. `DISK_USAGE` (`docker system df`) is the one read of node-wide totals; it
+  never gets the owner label: `SystemRunnerDomain.removeOutside` removes every owner-labelled
+  container that is not a listed lease. `DISK_USAGE` (`docker system df`) is the one read of node-wide totals; it
   answers no name.
   `VOLUME_SIZES` (`docker system df -v`) reads node-wide too, and drops every row that is not in
   `LIST_VOLUMES`'s answer before it is answered.
