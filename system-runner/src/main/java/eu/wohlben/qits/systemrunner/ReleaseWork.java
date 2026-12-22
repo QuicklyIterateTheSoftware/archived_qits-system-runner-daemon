@@ -49,9 +49,10 @@ import org.jboss.logging.Logger;
  * directory as its lock (before qits-3510's checkout) is not stopped by it. A purge removes this
  * volume with the work volume, before the directory.
  *
- * <p>Only while the estate has a preparer, or on a node where one ran before ({@link #binds}):
- * on a node that never ran one a work volume is a plain volume, as before. A plain one made earlier
- * stays plain and is not seen by the preparer.
+ * <p>Every request volume the estate holds is bound, also on a node whose first preparer is yet to
+ * come ({@link #bindsHeld}, qits-4724). One made for a lease alone, held by no estate, is bound only
+ * while the estate has a preparer, or on a node where a request volume was bound before ({@link
+ * #binds}). A plain one made earlier stays plain and is not seen by the preparer.
  *
  * <p><b>A request's directory is there only once it is {@link #made}</b>: its bound volume was made
  * here, or found bound. A preparer command for a request whose directory is not made yet is
@@ -181,6 +182,16 @@ final class ReleaseWork {
       unsure = String.valueOf(unknown.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Whether a request volume the estate holds is made bound: where {@link #binds} says so, and on a
+   * node whose first preparer is yet to come too (qits-4724). Its requests are held before it: on
+   * workstation on 2026-12-22 four of them had plain volumes for good, which the preparer that came
+   * a moment later never saw. Plain only for a runner with no image of its own to make one with.
+   */
+  boolean bindsHeld() {
+    return binds() || (unsure().isEmpty() && ownImage.get().isPresent());
   }
 
   /** Why the last {@link #binds} was no answer; empty when it was one. */

@@ -1977,6 +1977,41 @@ class EstateReconcileTest {
     assertFalse(domain.holdsReleaseWork("rel-unmade"), "held, its directory not made");
   }
 
+  /**
+   * qits-4724, live on 2026-12-22: on a node set up anew a request's volume is held before the
+   * node's first preparer comes. The preparer's commands reach it once it runs; the volume was
+   * plain for good before.
+   */
+  @Test
+  void aRequestHeldBeforeTheNodesFirstPreparerIsReachedByIt() throws Exception {
+    mirrorHelper = () -> Optional.of(REGISTRY + "qits-system-runner:2026.1222.1");
+    docker.answerFor("volume-inspect", work(RR), 1, "", "Error: No such volume: " + work(RR));
+    host.script =
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(IDENTITY.capabilityVersion(), 2, null, ACK.extensions()));
+            h.send(new Estate(List.of(), List.of(), List.of(), List.of(RR, "ws-42")));
+          }
+        };
+    docker.answerFor(
+        "volume-inspect", RELEASE_WORK, 1, "", "Error: No such volume: " + RELEASE_WORK);
+    start();
+    awaitTrue(() -> docker.volumes().containsKey(work("ws-42")));
+    assertFalse(domain.releaseWork().active(), "no preparer yet");
+    assertTrue(docker.volumes().containsKey(RELEASE_WORK), "made for the volume to be bound into");
+    assertTrue(
+        docker.calls().stream()
+            .map(FakeDocker::withoutConfig)
+            .filter(c -> c.size() > 1 && c.get(0).equals("volume") && c.get(1).equals("create"))
+            .noneMatch(c -> c.contains(work(RR))),
+        "never made plain: " + docker.calls());
+
+    // the fake answers one thing per volume: where it is, asked once it was made
+    docker.answerFor("volume-inspect", RELEASE_WORK, 0, "/var/lib/docker/volumes/w/_data\n", "");
+    host.send(new Estate(List.of(preparer(L1, H1)), List.of(), List.of(), List.of(RR, "ws-42")));
+    awaitTrue(() -> domain.holdsReleaseWork(RR));
+  }
+
   @Test
   void aRequestBesideAPreparerNeedsTheRunnersOwnImageForItsBoundVolume() throws Exception {
     docker.answerFor("volume-inspect", work(RR), 1, "", "Error: No such volume: " + work(RR));

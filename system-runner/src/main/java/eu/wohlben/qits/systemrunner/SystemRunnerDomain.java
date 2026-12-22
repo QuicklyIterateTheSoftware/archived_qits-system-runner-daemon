@@ -270,7 +270,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   /** The runner's own image, read once found ({@link NodeMirrorPlane#ownImage}). */
   private final Supplier<Optional<String>> selfImage;
 
-  /** The image the node mirror's helpers run: {@link #selfImage}, unless a suite names one. */
+  /** The image the node mirror's and the release work's helpers run: {@link #selfImage}, unless a suite names one. */
   private volatile Supplier<Optional<String>> mirrorHelperImage;
 
   /**
@@ -794,7 +794,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.dockerOps = new DockerOperations(identity, settings.runnerId(), docker, hostCleanup);
     this.releaseWork =
         new ReleaseWork(
-            identity, settings.runnerId(), docker, volumes, selfImage);
+            identity, settings.runnerId(), docker, volumes, () -> mirrorHelperImage.get());
     this.platformDns = new PlatformDns(docker, resolvConf);
     this.mirror =
         new NodeMirrorPlane(
@@ -1994,10 +1994,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       if (purged.contains(volume)) {
         continue;
       }
-      if (key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX) && releaseWork.binds()) {
+      if (key.startsWith(SystemRunnerProtocol.RELEASE_WORK_KEY_PREFIX) && releaseWork.bindsHeld()) {
         // qits-3601: bound into the release work volume, where the preparer reaches it. One that is
         // there already is still asked once, after a restart too, so its directory counts as made.
-        // qits-3956: also while the preparer is replaced, on a node where one ran (binds).
+        // qits-3956, qits-4724: also while the preparer is replaced, and before the first one comes.
         releaseWork
             .ensure(session.driver(), key, docker.deadline())
             .ifPresent(

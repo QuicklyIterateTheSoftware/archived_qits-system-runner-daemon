@@ -575,8 +575,7 @@ lease per step.
   policy (`SlotPolicy.PREPARER`) is RELEASE's, but it mounts the target's release work volume
   `qits-system-runner-release-work-<id8>` whole at `/work`, restarts unless stopped, and runs
   `PREPARER_WRAPPER`: its `QITS_RELEASE_STEP` in `/work`, or held open for commands.
-- **Bound request volumes** (`ReleaseWork`): while the estate has a running preparer, a request's
-  work volume is made as a local volume bound to `<release work>/<work key>` (`type=none,o=bind`).
+- **Bound request volumes** (`ReleaseWork`): a request's work volume that the estate holds is made as a local volume bound to `<release work>/<work key>` (`type=none,o=bind`).
   Two root helpers from the runner's own image make it: one makes the directory (0777, never through
   a symlink) and keeps `/work` root's and 0755, so the preparer cannot swap a request's directory
   for a link; the next mounts the bound volume once, which creates it, labelled. A request's lease
@@ -586,11 +585,12 @@ lease per step.
   hash, so no running lease is recreated for it; a lease made by an older runner lacks it until
   its next create. The kernel shows the request its own directory alone. A purge removes
   the volume, then the directory with a third helper. That directory is not made again
-  while the helper still deletes, and what it left is removed first (qits-4383). On a node where a preparer ran before (its release
-  work volume is there) a request volume is bound too while the preparer is replaced (qits-3956): a
-  volume made in that gap once stayed plain, and the preparer refused every command of its request
-  for good. On a node that never ran a preparer, work volumes are plain as
-  before; a plain one made earlier stays plain and the preparer does not see it. Why this and not a
+  while the helper still deletes, and what it left is removed first (qits-4383). A request volume is
+  bound whether or not a preparer runs at the time: while it is replaced (qits-3956), and on a node
+  whose first preparer is yet to come (qits-4724). A volume made in such a gap once stayed plain, and
+  the preparer refused every command of its request for good. Plain are only the volume of a lease
+  the estate holds no volume for, on a node where none was bound yet, and one made by a runner that
+  has no image of its own. A plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
 - **The git store read-only** (qits-3510): a request lease whose spec says `mountPolicy:

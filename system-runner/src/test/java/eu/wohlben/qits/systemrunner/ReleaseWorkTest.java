@@ -123,6 +123,23 @@ class ReleaseWorkTest {
     assertTrue(work.binds(), "kept: one that ran is not forgotten in a gap");
   }
 
+  /**
+   * qits-4724: a request's volume held on a node whose first preparer is yet to come is bound, so
+   * that preparer sees it; only a runner that has no image for the helpers makes it plain.
+   */
+  @Test
+  void aHeldVolumeIsBoundBeforeTheFirstPreparerComes() throws Exception {
+    absent(ROOT);
+    assertTrue(work.bindsHeld());
+    image.set(Optional.empty());
+    assertFalse(work.bindsHeld(), "no image of its own: plain, as before");
+    assertEquals(Optional.empty(), work.unsure());
+    image.set(Optional.of(SELF_IMAGE));
+    docker.answerFor("volume-inspect", ROOT, 1, "", "Cannot connect to the Docker daemon");
+    assertFalse(work.bindsHeld());
+    assertTrue(work.unsure().isPresent(), "nor plain, for now");
+  }
+
   @Test
   void aNodeWhoseDockerCannotSayIsAskedAgain() throws Exception {
     docker.answerFor("volume-inspect", ROOT, 1, "", "Cannot connect to the Docker daemon");
