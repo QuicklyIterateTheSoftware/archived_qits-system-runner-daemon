@@ -1570,17 +1570,17 @@ class EstateReconcileTest {
                     List.of(),
                     List.of(work("rel-gone")),
                     List.of(),
-                    List.of(RR, "ws-42", "Not_A_Name", "rel-gone")));
+                    List.of("ws-41", "ws-42", "Not_A_Name", "rel-gone")));
           }
         };
     start();
 
-    awaitTrue(() -> docker.volumes().containsKey(work(RR)));
+    awaitTrue(() -> docker.volumes().containsKey(work("ws-41")));
     assertEquals(
-        Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", RR),
-        docker.volumes().get(work(RR)),
+        Map.of("qits.system.runner", TARGET, "qits.system.runner.work-key", "ws-41"),
+        docker.volumes().get(work("ws-41")),
         "labelled as a lease's work volume");
-    Inventory inventory = awaitInventory(i -> i.volumes().contains(work(RR)));
+    Inventory inventory = awaitInventory(i -> i.volumes().contains(work("ws-41")));
     assertTrue(inventory.volumes().contains(work("ws-42")));
     assertFalse(docker.volumes().containsKey(work("rel-gone")), "never one the estate purges");
     assertTrue(
@@ -1596,9 +1596,9 @@ class EstateReconcileTest {
     // An estate that no longer names it keeps it: only a purge removes a work volume.
     host.send(new Estate(List.of(), List.of(), List.of(), List.of()));
     awaitTrue(() -> host.all(Inventory.class).size() >= 3);
-    assertTrue(docker.volumes().containsKey(work(RR)));
-    host.send(new Estate(List.of(), List.of(work(RR)), List.of(), List.of()));
-    awaitTrue(() -> !docker.volumes().containsKey(work(RR)));
+    assertTrue(docker.volumes().containsKey(work("ws-41")));
+    host.send(new Estate(List.of(), List.of(work("ws-41")), List.of(), List.of()));
+    awaitTrue(() -> !docker.volumes().containsKey(work("ws-41")));
   }
 
   // ---- the node git mirror's objects (qits-3545) ------------------------------------------------
@@ -1869,24 +1869,24 @@ class EstateReconcileTest {
   void anEstateThatANewerOneOvertookWhileItWaitedIsSkipped() throws Exception {
     // qits-3601: the first convergence is slow; three estates come meanwhile, and only the newest
     // is converged after it, so a work volume it names is made at once rather than in turn
-    docker.answerFor("volume-create", work("rel-slow"), 0, work("rel-slow") + "\n", "");
-    docker.hang("volume-create+" + safe(work("rel-slow")), 3);
+    docker.answerFor("volume-create", work("ws-slow"), 0, work("ws-slow") + "\n", "");
+    docker.hang("volume-create+" + safe(work("ws-slow")), 3);
     estateThenAck();
     start();
     host.await(Inventory.class);
-    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-slow")));
-    awaitTrue(() -> docker.calls("volume").stream().anyMatch(c -> c.contains(work("rel-slow"))));
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("ws-slow")));
+    awaitTrue(() -> docker.calls("volume").stream().anyMatch(c -> c.contains(work("ws-slow"))));
     // apart, so each frame's thread has taken its estate before the next comes
-    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-x")));
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("ws-x")));
     Thread.sleep(200);
-    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-y")));
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("ws-y")));
     Thread.sleep(200);
-    host.send(new Estate(List.of(), List.of(), List.of(), List.of("rel-z")));
+    host.send(new Estate(List.of(), List.of(), List.of(), List.of("ws-z")));
 
-    awaitTrue(() -> docker.volumes().containsKey(work("rel-z")));
+    awaitTrue(() -> docker.volumes().containsKey(work("ws-z")));
     Thread.sleep(500);
-    assertFalse(docker.volumes().containsKey(work("rel-x")), "overtaken while it waited");
-    assertFalse(docker.volumes().containsKey(work("rel-y")), "overtaken while it waited");
+    assertFalse(docker.volumes().containsKey(work("ws-x")), "overtaken while it waited");
+    assertFalse(docker.volumes().containsKey(work("ws-y")), "overtaken while it waited");
   }
 
   // ---- commands, memory in place and the preparer (qits-3601) ---------------------------------

@@ -589,8 +589,8 @@ lease per step.
   bound whether or not a preparer runs at the time: while it is replaced (qits-3956), and on a node
   whose first preparer is yet to come (qits-4724). A volume made in such a gap once stayed plain, and
   the preparer refused every command of its request for good. Plain are only the volume of a lease
-  the estate holds no volume for, on a node where none was bound yet, and one made by a runner that
-  has no image of its own. A plain one made earlier stays plain and the preparer does not see it. Why this and not a
+  the estate holds no volume for, on a node where none was bound yet. A runner that does not know
+  its own image yet makes none until it does. A plain one made earlier stays plain and the preparer does not see it. Why this and not a
   volume subpath: subpath needs Docker 26 on every target and is not in the driver; mounting
   docker's volume directory into the preparer would show it every volume on the host.
 - **The git store read-only** (qits-3510): a request lease whose spec says `mountPolicy:

@@ -188,10 +188,17 @@ final class ReleaseWork {
    * Whether a request volume the estate holds is made bound: where {@link #binds} says so, and on a
    * node whose first preparer is yet to come too (qits-4724). Its requests are held before it: on
    * workstation on 2026-12-22 four of them had plain volumes for good, which the preparer that came
-   * a moment later never saw. Plain only for a runner with no image of its own to make one with.
+   * a moment later never saw. While the runner does not know its own image, which it needs to make
+   * one, none is made ({@link #unsure}): docker said nothing yet, and a plain one is plain for good.
    */
   boolean bindsHeld() {
-    return binds() || (unsure().isEmpty() && ownImage.get().isPresent());
+    if (binds()) {
+      return true;
+    }
+    if (unsure == null && ownImage.get().isEmpty()) {
+      unsure = "docker did not say yet which image system-runner runs from";
+    }
+    return unsure == null;
   }
 
   /** Why the last {@link #binds} was no answer; empty when it was one. */
