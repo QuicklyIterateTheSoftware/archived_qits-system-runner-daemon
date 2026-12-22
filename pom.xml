@@ -58,7 +58,7 @@
         <!-- qits-system-service, the register host: its recordings of the register door's states
              "an unregistered runner" and "a registered runner", which ToolkitPactTest pacts the
              toolkit's register call against. -->
-        <qits.system-golden-masters.version>2026.1220.202238</qits.system-golden-masters.version>
+        <qits.system-golden-masters.version>2026.1222.50019</qits.system-golden-masters.version>
 
         <!-- qits-egress's recordings of its Claude credential doors (qits-2665): the states "a claude
              credential is held" and "no claude credential is held", which EgressCredentialPactTest
