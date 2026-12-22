@@ -47,16 +47,19 @@ class DockerOperationsTest {
   private final List<List<String>> calls = new ArrayList<>();
   private final List<Duration> deadlines = new ArrayList<>();
 
-  private final DockerOperations ops =
-      new DockerOperations(
-          IDENTITY,
-          TARGET,
-          DockerCommand.of(
+  /** The fake clock the listing's budget is measured on; each docker call advances it. */
+  private long clockNanos;
+
+  private Duration elapsesPerCall = Duration.ZERO;
+
+  private final DockerCommand fakeDocker =
+      DockerCommand.of(
               "docker",
               Duration.ofSeconds(10),
               (argv, deadline) -> {
                 calls.add(argv);
                 deadlines.add(deadline);
+                clockNanos += elapsesPerCall.toNanos();
                 for (Map.Entry<String, RunnerDocker.Result> a : answers.entrySet()) {
                   if (String.join(" ", argv).startsWith(a.getKey())) {
                     return a.getValue();
@@ -64,7 +67,11 @@ class DockerOperationsTest {
                 }
                 return new RunnerDocker.Result(
                     1, "", "Error response from daemon: No such object", false, false);
-              }));
+              });
+
+  private final DockerOperations ops =
+      new DockerOperations(
+          IDENTITY, TARGET, fakeDocker, HostCleanup.ownOnly(TARGET, fakeDocker), () -> clockNanos);
 
   private void answer(String argvPrefix, String stdout) {
     answer(argvPrefix, 0, stdout, "");
@@ -175,7 +182,7 @@ class DockerOperationsTest {
                 "--filter",
                 "label=qits.system.runner=r1",
                 "--format",
-                "{{json .}}"),
+                DockerOperations.CONTAINER_FORMAT),
             List.of(
                 "docker",
                 "ps",
@@ -183,8 +190,9 @@ class DockerOperationsTest {
                 "--filter",
                 "label=qits.system.runner.mirror",
                 "--format",
-                "{{json .}}")),
+                DockerOperations.CONTAINER_FORMAT)),
         calls);
+    assertFalse(DockerOperations.CONTAINER_FORMAT.contains(".Size"));
     assertEquals(DockerStatus.OK, result.status());
     assertEquals(ID, result.requestId());
     JsonArray rows = new JsonArray(result.body());
@@ -192,6 +200,54 @@ class DockerOperationsTest {
     assertEquals(LEASE, rows.getJsonObject(0).getString("Names"));
     assertEquals("label", rows.getJsonObject(0).getString("ownedBy"));
     assertFalse(result.truncated());
+  }
+
+  @Test
+  void theFirstContainerListingGetsTheListingDeadlineNotTheDockerOne() {
+    answer("docker ps -a --filter label=qits.system.runner=r1", "");
+    answer("docker ps -a --filter label=qits.system.runner.mirror", "");
+
+    assertEquals(DockerStatus.OK, ask(DockerOp.LIST_CONTAINERS, null).status());
+
+    assertEquals(Duration.ofSeconds(12), deadlines.getFirst());
+    assertEquals(Duration.ofSeconds(12), deadlines.get(1), "no time passed: the whole budget");
+  }
+
+  @Test
+  void theMirrorListingGetsOnlyWhatTheFirstLeft() {
+    answer("docker ps -a --filter label=qits.system.runner=r1", "");
+    answer("docker ps -a --filter label=qits.system.runner.mirror", "");
+    elapsesPerCall = Duration.ofSeconds(5);
+
+    assertEquals(DockerStatus.OK, ask(DockerOp.LIST_CONTAINERS, null).status());
+
+    assertEquals(List.of(Duration.ofSeconds(12), Duration.ofSeconds(7)), deadlines);
+  }
+
+  @Test
+  void aContainerListingThatTimesOutFailsAndTheMirrorListingIsNeverAsked() {
+    answers.put(
+        "docker ps -a --filter label=qits.system.runner=r1",
+        new RunnerDocker.Result(-1, "", "killed", true, false));
+
+    DockerResult result = ask(DockerOp.LIST_CONTAINERS, null);
+
+    assertEquals(DockerStatus.FAILED, result.status());
+    assertTrue(result.body().contains("within 12s"), result.body());
+    assertEquals(1, calls.size(), "the mirror listing was never run: " + calls);
+  }
+
+  @Test
+  void noBudgetLeftAfterTheFirstListingFailsWithoutRunningTheMirrorListing() {
+    answer("docker ps -a --filter label=qits.system.runner=r1", "");
+    answer("docker ps -a --filter label=qits.system.runner.mirror", "");
+    elapsesPerCall = Duration.ofSeconds(12);
+
+    DockerResult result = ask(DockerOp.LIST_CONTAINERS, null);
+
+    assertEquals(DockerStatus.FAILED, result.status());
+    assertTrue(result.body().contains("did not answer within 12s"), result.body());
+    assertEquals(1, calls.size(), "the mirror listing was never run: " + calls);
   }
 
   @Test

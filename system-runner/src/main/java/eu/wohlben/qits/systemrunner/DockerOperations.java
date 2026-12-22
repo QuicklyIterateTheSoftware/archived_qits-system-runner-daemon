@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 import org.jboss.logging.Logger;
 
@@ -106,6 +107,28 @@ final class DockerOperations {
 
   private static final Logger LOG = Logger.getLogger(DockerOperations.class);
 
+  /**
+   * The {@code docker ps --format} of the container listing: every field docker's {@code {{json
+   * .}}} prints except {@code Size} (qits-4366). {@code {{json .}}} touches every field, so the
+   * docker CLI asks dockerd to measure each container's writable layer for {@code Size}, which is
+   * slow on a busy node and nothing here reads.
+   */
+  static final String CONTAINER_FORMAT =
+      "{\"Command\":{{json .Command}},\"CreatedAt\":{{json .CreatedAt}},\"ID\":{{json .ID}},"
+          + "\"Image\":{{json .Image}},\"Labels\":{{json .Labels}},"
+          + "\"LocalVolumes\":{{json .LocalVolumes}},\"Mounts\":{{json .Mounts}},"
+          + "\"Names\":{{json .Names}},\"Networks\":{{json .Networks}},"
+          + "\"Ports\":{{json .Ports}},\"RunningFor\":{{json .RunningFor}},"
+          + "\"State\":{{json .State}},\"Status\":{{json .Status}}}";
+
+  /**
+   * {@code LIST_CONTAINERS}'s deadline for both of its {@code docker ps} calls together
+   * (qits-4366): below qits-system-goservice's {@code QITS_SYSTEM_TARGETS_DOCKER_TIMEOUT} of 15s,
+   * so a listing the caller has already given up on is killed — {@code ContainerProcess}
+   * force-kills docker at its deadline — instead of running on in the node.
+   */
+  static final int LIST_CONTAINERS_SECONDS = 12;
+
   static final int DEFAULT_TAIL = 200;
   static final int MAX_TAIL = 5000;
   static final int DEFAULT_EXEC_SECONDS = 30;
@@ -133,6 +156,9 @@ final class DockerOperations {
   private final String targetId;
   private final DockerCommand docker;
 
+  /** Monotonic nanoseconds; replaced by tests to measure the listing's budget (qits-4366). */
+  private final LongSupplier nanoTime;
+
   /** The three node-wide cleanups (qits-4261), under the target's host-cleanup scope. */
   private final HostCleanup cleanup;
 
@@ -151,6 +177,16 @@ final class DockerOperations {
 
   DockerOperations(
       RunnerIdentity identity, String targetId, DockerCommand docker, HostCleanup cleanup) {
+    this(identity, targetId, docker, cleanup, System::nanoTime);
+  }
+
+  DockerOperations(
+      RunnerIdentity identity,
+      String targetId,
+      DockerCommand docker,
+      HostCleanup cleanup,
+      LongSupplier nanoTime) {
+    this.nanoTime = nanoTime;
     this.cleanup = cleanup;
     this.identity = identity;
     this.targetId = targetId;
@@ -194,20 +230,31 @@ final class DockerOperations {
   /**
    * The owner-labelled containers, then the node mirror's, each row with {@code ownedBy} ({@code
    * label} or {@code mirror}). The mirror's row comes from a listing by the mirror's stamp label,
-   * any other row of which — another runner's mirror on the same node — is left out.
+   * any other row of which — another runner's mirror on the same node — is left out. Rows carry
+   * no {@code Size} ({@link #CONTAINER_FORMAT}), and both calls share one {@value
+   * #LIST_CONTAINERS_SECONDS}s budget: the mirror's listing gets what the first left, and a budget
+   * spent fails the request as a timeout.
    */
   private DockerResult listContainers(UUID requestId) {
+    Duration budget = Duration.ofSeconds(LIST_CONTAINERS_SECONDS);
+    long start = nanoTime.getAsLong();
     DockerResult labelled =
         listing(
             requestId,
-            DockerArgv.ps(docker.binary(), true, List.of(ownerFilter()), "{{json .}}"));
+            DockerArgv.ps(docker.binary(), true, List.of(ownerFilter()), CONTAINER_FORMAT),
+            budget);
     if (labelled.status() != DockerStatus.OK) {
       return labelled;
     }
-    DockerResult mirror =
-        listing(
-            requestId,
-            DockerArgv.ps(docker.binary(), true, List.of(mirrorFilter()), "{{json .}}"));
+    Duration remaining = budget.minusNanos(nanoTime.getAsLong() - start);
+    List<String> mirrorArgv =
+        DockerArgv.ps(docker.binary(), true, List.of(mirrorFilter()), CONTAINER_FORMAT);
+    if (remaining.isZero() || remaining.isNegative()) {
+      return failed(
+          requestId,
+          "docker did not answer within " + budget.toSeconds() + "s: " + mirrorArgv.get(1));
+    }
+    DockerResult mirror = listing(requestId, mirrorArgv, remaining);
     if (mirror.status() != DockerStatus.OK) {
       return mirror;
     }

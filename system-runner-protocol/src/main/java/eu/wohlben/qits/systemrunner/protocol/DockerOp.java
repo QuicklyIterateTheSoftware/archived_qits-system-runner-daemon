@@ -21,7 +21,10 @@ package eu.wohlben.qits.systemrunner.protocol;
 public enum DockerOp {
   /**
    * {@code docker ps -a}, filtered by the owner label, plus the node mirror's container; each row's
-   * {@code ownedBy} says which ({@code label} or {@code mirror}).
+   * {@code ownedBy} says which ({@code label} or {@code mirror}). Rows carry no {@code Size}:
+   * docker is not asked to measure each container's writable layer (qits-4366). Runs under its own
+   * deadline of 12s for both calls together, below qits-system-goservice's 15s, so a listing its
+   * caller gave up on is killed on the node.
    */
   LIST_CONTAINERS,
   /** {@code docker inspect} of one container. */
