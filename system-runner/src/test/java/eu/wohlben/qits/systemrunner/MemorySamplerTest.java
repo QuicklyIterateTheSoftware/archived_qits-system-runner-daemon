@@ -105,6 +105,14 @@ class MemorySamplerTest {
             + "full avg10=1.23 avg60=4.56 avg300=7.89 total=12345\n");
     assertEquals(7.89, CgroupMemory.pressureFullAvg300(pressure));
     assertNull(CgroupMemory.pressureFullAvg300(tmp.resolve("no-pressure")), "unreadable is null");
+    for (String none : List.of("NaN", "Infinity", "-1.0")) {
+      assertNull(
+          CgroupMemory.pressure(
+              Files.writeString(tmp.resolve("pressure-none"), "full avg60=" + none + " total=0\n"),
+              "full",
+              "avg60"),
+          none);
+    }
     assertNull(
         CgroupMemory.pressureFullAvg300(
             Files.writeString(tmp.resolve("no-full"), "some avg10=0.00 avg300=0.00 total=0\n")),

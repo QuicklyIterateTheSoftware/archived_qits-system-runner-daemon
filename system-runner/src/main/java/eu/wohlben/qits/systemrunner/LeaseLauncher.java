@@ -61,9 +61,9 @@ import org.jboss.logging.Logger;
  *   <li><b>RUNNING</b>, a container whose {@code spec-hash}, {@code mounts} and {@code generation}
  *       labels are the entry's — an absent generation label is {@code 0}, an entry's absent
  *       generation too, so a container from before qits-2091 matches — → nothing: {@code
- *       RUNNING}, {@code STARTING} while docker has it {@code created}, or {@code EXITED} with its
- *       exit code — an exited lease is the owner's to end, never the runner's to restart (its
- *       token may already be gone);
+ *       RUNNING}, or {@code EXITED} with its exit code — an exited lease is the owner's to end,
+ *       never the runner's to restart (its token may already be gone). One docker only has {@code
+ *       created} never ran, and is finished or made again ({@link #resume});
  *   <li><b>RUNNING</b>, a container of another hash, other volumes or another generation → {@code
  *       stop}, {@code rm} the container — <b>never its volume</b>, which holds the work — then
  *       create and start the new spec, asking {@link PlatformDns} and {@link NodeTunnel} again. Another
@@ -71,6 +71,16 @@ import org.jboss.logging.Logger;
  *       recreated to pick up the resolvers the node offers now;
  *   <li><b>ENDED</b> → {@code stop}, {@code rm}; the work volume stays until a purge names it.
  * </ul>
+ *
+ * <p><b>A docker that does not answer fails no lease</b> (qits-4383). qits-system takes a {@code
+ * FAILED} lease as over, and its container is then removed, so {@code FAILED} means that docker
+ * answered that the lease cannot run, or that the runner refuses it. Where docker is silent, or
+ * still busy with an earlier call ({@link DockerSilence}), the lease is {@code RUNNING} as last
+ * seen, else {@code STARTING} with the reason, and every convergence tries again. What docker may
+ * have done meanwhile is found by the next inspect. So this ends with docker's answer, and for a
+ * lease that has no container, or one that never ran, after {@link #SILENT_MAX}: docker then
+ * answers what is there but never makes it, and nothing is lost by saying so. An image's pull has
+ * a deadline of its own, as long, and fails the lease at it.
  *
  * <p><b>Every lease runs on the lease network</b> ({@link LeaseNetwork}, qits-2269), made sure of
  * before each {@code docker create} and named as the create's {@code --network} — one that cannot
@@ -110,8 +120,16 @@ final class LeaseLauncher {
 
   private static final Logger LOG = Logger.getLogger(LeaseLauncher.class);
 
-  /** What a convergence left. */
-  record Outcome(LeaseState state, Integer exitCode, String detail) {
+  /**
+   * What a convergence left.
+   *
+   * @param silent whether docker did not say, so that the state is not docker's answer
+   */
+  record Outcome(LeaseState state, Integer exitCode, String detail, boolean silent) {
+
+    Outcome(LeaseState state, Integer exitCode, String detail) {
+      this(state, exitCode, detail, false);
+    }
 
     static Outcome of(LeaseState state) {
       return new Outcome(state, null, null);
@@ -243,6 +261,33 @@ final class LeaseLauncher {
   /** Per lease, its smaller limit that waits. Changed under the converge lock alone. */
   private final Map<String, HeldShrink> heldShrinks = new ConcurrentHashMap<>();
 
+  /**
+   * How long docker may leave a lease without a container unmade, or its container unstarted, while
+   * it answers that this is so (qits-4383): well past the minutes a node was seen to stall for.
+   */
+  static final Duration SILENT_MAX = Duration.ofMinutes(30);
+
+  /** Per lease, since when docker does not make or start its container; under the converge lock. */
+  private final Map<String, Instant> silentSince = new ConcurrentHashMap<>();
+
+  /**
+   * The networks to join of a container this process made, or may have made, and did not see
+   * started, per lease (qits-4383). Under the converge lock.
+   */
+  private final Map<String, List<String>> unstarted = new ConcurrentHashMap<>();
+
+  /** A container in {@code created} this process did not make, and when it was first seen so. */
+  private record Found(String id, Instant since) {}
+
+  /** Per lease, such a container. Under the converge lock. */
+  private final Map<String, Found> found = new ConcurrentHashMap<>();
+
+  /**
+   * The leases whose container was stopped to be replaced and that docker has not said is gone
+   * (qits-4383): exited as it may be, its lease is not over.
+   */
+  private final Set<String> replacing = ConcurrentHashMap.newKeySet();
+
   private final Clock clock;
 
   /** The node's kvm device (qits-4172), asked at the create of a lease that requires it. */
@@ -333,6 +378,15 @@ final class LeaseLauncher {
   void retainAppliedMemory(Set<String> leaseIds) {
     appliedMemory.keySet().retainAll(leaseIds);
     heldShrinks.keySet().retainAll(leaseIds);
+    silentSince.keySet().retainAll(leaseIds);
+    unstarted.keySet().retainAll(leaseIds);
+    found.keySet().retainAll(leaseIds);
+    replacing.retainAll(leaseIds);
+  }
+
+  /** Whether the lease's container is being replaced, so that its exit is not the lease's. */
+  boolean replacing(String leaseId) {
+    return replacing.contains(leaseId);
   }
 
   /** Records that docker holds the entry's container at the entry's memory (qits-3983). */
@@ -430,9 +484,17 @@ final class LeaseLauncher {
 
   /** Bring the node to the entry's desired state. Never throws: a failure is the outcome's. */
   Outcome converge(LeaseEntry entry, RunnerSession session, SlotImages images) {
-    if (entry.desired() == DesiredState.ENDED) {
-      return end(entry.leaseId(), session);
+    Outcome outcome =
+        entry.desired() == DesiredState.ENDED
+            ? end(entry.leaseId(), session)
+            : run(entry, session, images);
+    if (!outcome.silent()) {
+      silentSince.remove(entry.leaseId());
     }
+    return outcome;
+  }
+
+  private Outcome run(LeaseEntry entry, RunnerSession session, SlotImages images) {
     String leaseId = entry.leaseId();
     SlotPolicy policy = SlotPolicy.of(entry);
     Optional<String> refused =
@@ -452,9 +514,12 @@ final class LeaseLauncher {
         // qits-4383: a failed lease is over for its owner, and its container would then be removed
         LOG.warnf(
             "system-runner takes lease %s as running, as last seen: %s", leaseId, e.getMessage());
-        return Outcome.of(LeaseState.RUNNING);
+        return new Outcome(LeaseState.RUNNING, null, null, true);
       }
-      return failed(leaseId, e.getMessage());
+      // docker did not say whether there is a container, let alone that the lease cannot run
+      return e instanceof IllegalStateException
+          ? silent(leaseId, e.getMessage(), false)
+          : failed(leaseId, e.getMessage());
     }
     // qits-3510: the spec's mount policy is in the mounts label too, only when it has one
     String mounts = volumes.mountsHash(policy, workVolume, entry.spec().mountPolicy());
@@ -463,6 +528,11 @@ final class LeaseLauncher {
         && mounts.equals(seen.get().mounts())
         && entry.generation() == seen.get().generation()) {
       LeaseContainers.Seen s = seen.get();
+      if ("created".equals(s.status())) {
+        return resume(entry, policy, s, name, workVolume, mounts, session);
+      }
+      unstarted.remove(leaseId);
+      found.remove(leaseId);
       if (s.running()) {
         resize(entry, s, name);
         return Outcome.of(LeaseState.RUNNING);
@@ -478,29 +548,91 @@ final class LeaseLauncher {
         missing = volumes.missing(docker);
       }
     } catch (RuntimeException e) {
-      return failed(leaseId, e.getMessage());
+      return unable(leaseId, e.getMessage(), seen.isEmpty());
     }
     if (missing.isPresent()) {
-      return failed(leaseId, missing.get());
+      return unable(leaseId, missing.get(), seen.isEmpty());
     }
     ContainersDriver driver = session.driver();
     Duration deadline = docker.deadline();
     if (seen.isPresent()) {
       // Another spec: the container goes, its volume stays — the work lives there, not here. A
       // graceful stop first, because rm -f is a SIGKILL.
+      replacing.add(leaseId);
       Optional<String> gone = stopAndRemove(driver, name, deadline);
       if (gone.isPresent()) {
-        return failed(leaseId, gone.get());
+        return unable(leaseId, gone.get(), false);
       }
-      appliedMemory.remove(leaseId);
-      heldShrinks.remove(leaseId);
+      removed(leaseId);
       LOG.infof("system-runner recreates lease %s: %s", leaseId, why(entry, seen.get(), mounts));
-    } else if (entry.adopt() != null) {
-      Optional<String> adopted = takeOver(leaseId, entry.adopt(), driver, deadline);
-      if (adopted.isPresent()) {
-        return failed(leaseId, adopted.get());
+    } else {
+      // also one whose removal docker did not confirm when it was asked to replace it
+      removed(leaseId);
+      if (entry.adopt() != null) {
+        Optional<String> adopted = takeOver(leaseId, entry.adopt(), driver, deadline);
+        if (adopted.isPresent()) {
+          // the retired container may still run: never given up while docker does not say
+          return unable(leaseId, adopted.get(), false);
+        }
       }
     }
+    return create(entry, policy, name, workVolume, mounts, session);
+  }
+
+  /** Forgets what was kept of a lease's container that is gone. */
+  private void removed(String leaseId) {
+    appliedMemory.remove(leaseId);
+    heldShrinks.remove(leaseId);
+    unstarted.remove(leaseId);
+    found.remove(leaseId);
+    replacing.remove(leaseId);
+  }
+
+  /**
+   * A container of the entry's own spec that docker made and never started (qits-4383). One this
+   * process made, by a call that did not answer, is joined to its networks and started: made again,
+   * it would never start on a docker that takes longer than the deadline for each. Of any other one
+   * nobody knows which networks it still lacks; it is removed, having run nothing, and made again —
+   * after docker's deadline, as the runner before this one may just be starting it.
+   */
+  private Outcome resume(
+      LeaseEntry entry,
+      SlotPolicy policy,
+      LeaseContainers.Seen seen,
+      String name,
+      String workVolume,
+      String mounts,
+      RunnerSession session) {
+    String leaseId = entry.leaseId();
+    if (unstarted.containsKey(leaseId)) {
+      Optional<String> notUp =
+          start(
+              leaseId,
+              name,
+              policy.buildNetwork ? buildPlane.get() : null,
+              session.driver(),
+              docker.deadline());
+      if (notUp.isPresent()) {
+        return unable(leaseId, notUp.get(), true);
+      }
+      LOG.infof("system-runner started lease %s, whose container it had made before", leaseId);
+      return Outcome.of(LeaseState.RUNNING);
+    }
+    Found first = found.get(leaseId);
+    if (first == null || !first.id().equals(seen.id())) {
+      first = new Found(seen.id(), clock.instant());
+      found.put(leaseId, first);
+    }
+    if (clock.instant().isBefore(first.since().plus(docker.deadline()))) {
+      return Outcome.starting("its container is made and not started yet");
+    }
+    ContainersDriver.OpResult gone = remove(session.driver(), name, docker.deadline());
+    if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
+      return unable(
+          leaseId, "docker could not remove " + name + ": " + brief(gone.detail()), true);
+    }
+    removed(leaseId);
+    LOG.infof("system-runner makes lease %s again: its container was never started", leaseId);
     return create(entry, policy, name, workVolume, mounts, session);
   }
 
@@ -676,16 +808,25 @@ final class LeaseLauncher {
             ? ImagePulls.Status.READY
             : pulls.status(plane.image(), plane::pullImage);
     if (lease.failed()) {
-      return Optional.of(failed(leaseId, "could not pull " + image + ": " + brief(lease.detail())));
+      return Optional.of(
+          notPulled(leaseId, "could not pull " + image + ": " + brief(lease.detail())));
     }
     if (builder.failed()) {
-      return Optional.of(failed(leaseId, "the build plane is not up: " + brief(builder.detail())));
+      return Optional.of(
+          notPulled(leaseId, "the build plane is not up: " + brief(builder.detail())));
     }
     if (lease.pulling() || builder.pulling()) {
       LOG.debugf("system-runner's lease %s is STARTING: its image is being pulled", leaseId);
       return Optional.of(Outcome.starting((lease.pulling() ? lease : builder).detail()));
     }
     return Optional.empty();
+  }
+
+  /** A pull that failed: at its own long deadline (30 min) the lease is not tried for ever. */
+  private Outcome notPulled(String leaseId, String detail) {
+    return detail.contains("docker pull ")
+        ? failed(leaseId, detail)
+        : unable(leaseId, detail, true);
   }
 
   /**
@@ -726,7 +867,10 @@ final class LeaseLauncher {
         && releaseWork.binds();
   }
 
-  /** Stop and remove the lease's container, if there is one: the lease is over. */
+  /**
+   * Stop and remove the lease's container, if there is one: the lease is over. Never {@code ENDED}
+   * before docker said that it is gone; what docker did not answer is asked at the next estate.
+   */
   Outcome end(String leaseId, RunnerSession session) {
     String name;
     try {
@@ -737,18 +881,17 @@ final class LeaseLauncher {
     }
     try {
       if (containers.inspect(name).isEmpty()) {
-        appliedMemory.remove(leaseId);
-      heldShrinks.remove(leaseId);
+        removed(leaseId);
         return Outcome.of(LeaseState.ENDED);
       }
     } catch (RuntimeException e) {
-      return failed(leaseId, e.getMessage());
+      return silent(leaseId, e.getMessage(), false);
     }
     Optional<String> gone = stopAndRemove(session.driver(), name, docker.deadline());
     if (gone.isPresent()) {
-      return failed(leaseId, gone.get());
+      return unable(leaseId, gone.get(), false);
     }
-    appliedMemory.remove(leaseId);
+    removed(leaseId);
     return Outcome.of(LeaseState.ENDED);
   }
 
@@ -869,9 +1012,14 @@ final class LeaseLauncher {
     // into the release work volume has a git directory the preparer's checkout fills; a plain or
     // adopted one has none, and is refused rather than run with a writable store.
     boolean gitReadOnly = policy.gitReadOnly(entry);
+    boolean bound = policy.workVolume && !policy.preparer() && bound(entry);
+    if (policy.workVolume && !policy.preparer() && !bound && releaseWork.unsure().isPresent()) {
+      // a plain volume would stay plain: the preparer never sees it (qits-3956)
+      return silent(leaseId, releaseWork.unsure().get(), true);
+    }
     List<VolumeView> views = new ArrayList<>(mirrorObjects.views());
     if (gitReadOnly) {
-      if (entry.adopt() != null || !bound(entry)) {
+      if (entry.adopt() != null || !bound) {
         return failed(
             leaseId,
             "mount policy "
@@ -893,43 +1041,45 @@ final class LeaseLauncher {
     if (policy.preparer()) {
       ContainersDriver.OpResult root = releaseWork.ensureRoot(driver, deadline);
       if (!root.ok()) {
-        return failed(
+        return unable(
             leaseId,
-            "docker could not create the volume " + workVolume + ": " + brief(root.detail()));
+            "docker could not create the volume " + workVolume + ": " + brief(root.detail()),
+            true);
       }
     } else if (policy.workVolume && entry.adopt() == null) {
-      if (bound(entry)) {
+      if (bound) {
         Optional<String> notBound = releaseWork.ensure(driver, entry.workVolume(), deadline);
         if (notBound.isPresent()) {
-          return failed(leaseId, notBound.get());
+          return unable(leaseId, notBound.get(), true);
         }
         if (gitReadOnly) {
           // qits-3510: <key>/git made, and its volume bound to it, before the container exists
           Optional<String> noGit = releaseWork.ensureGit(driver, entry.workVolume(), deadline);
           if (noGit.isPresent()) {
-            return failed(leaseId, noGit.get());
+            return unable(leaseId, noGit.get(), true);
           }
         }
       } else {
         ContainersDriver.OpResult work = volumes.ensureWork(driver, entry.workVolume(), deadline);
         if (!work.ok()) {
-          return failed(
+          return unable(
               leaseId,
-              "docker could not create the volume " + workVolume + ": " + brief(work.detail()));
+              "docker could not create the volume " + workVolume + ": " + brief(work.detail()),
+              true);
         }
       }
     }
     if (plane != null) {
       Optional<String> notUp = plane.ensure();
       if (notUp.isPresent()) {
-        return failed(leaseId, "the build plane is not up: " + brief(notUp.get()));
+        return unable(leaseId, "the build plane is not up: " + brief(notUp.get()), true);
       }
     }
     // Made sure of at every create, so one removed by hand is made again; no bridge fallback,
     // which would bring back the resolv.conf the lease network exists to avoid (qits-2269).
     Optional<String> noNetwork = leaseNetwork.ensure();
     if (noNetwork.isPresent()) {
-      return failed(leaseId, brief(noNetwork.get()));
+      return unable(leaseId, brief(noNetwork.get()), true);
     }
     // A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
     List<String> nodeVolumes =
@@ -941,8 +1091,10 @@ final class LeaseLauncher {
     for (String node : nodeVolumes) {
       ContainersDriver.OpResult made = volumes.ensureNode(driver, node, deadline);
       if (!made.ok()) {
-        return failed(
-            leaseId, "docker could not create the volume " + node + ": " + brief(made.detail()));
+        return unable(
+            leaseId,
+            "docker could not create the volume " + node + ": " + brief(made.detail()),
+            true);
       }
     }
     if (policy.agentVolumes()) {
@@ -963,14 +1115,15 @@ final class LeaseLauncher {
     // tunnel only off the platform host; on it, no qits-dns list is no lease (qits-3261).
     PlatformDns.Applied platform = platformDns.apply(container, name);
     if (platform.refused()) {
-      return failed(leaseId, platform.refusal());
+      return unable(leaseId, platform.refusal(), true);
     }
     ContainerSpec run = nodeTunnel.apply(platform.spec(), name);
     boolean onOverlay = run.extraNetworks().contains(PlatformDns.NETWORK);
     Optional<String> notUp =
-        launch(run, name, labels, policy.lifecycle(), views, nested, plane, driver, deadline);
+        launch(
+            leaseId, run, name, labels, policy.lifecycle(), views, nested, plane, driver, deadline);
     if (notUp.isPresent()) {
-      return failed(leaseId, notUp.get());
+      return unable(leaseId, notUp.get(), true);
     }
     // qits-3983: created with the entry's memory, so docker holds it at that entry's generation
     Long createdWith = bytes(entry.memory());
@@ -1003,10 +1156,12 @@ final class LeaseLauncher {
    * <p>So no {@code docker run}: the driver's run starts the container before its {@code
    * extraNetworks} join. The create argv is the driver's own ({@link DockerArgv#create}: its run
    * argv, flag for flag, as a {@code docker create}), so the container's shape stays the driver's.
-   * The joins are {@code qits-private} first, then the build network. Any failure removes the
-   * container, which never started.
+   * The joins are {@code qits-private} first, then the build network. Any failure docker answers
+   * removes the container, which never started. Where docker does not answer, it may have done what
+   * it was asked, or still do it, so the container stays for {@link #resume} (qits-4383).
    */
   private Optional<String> launch(
+      String leaseId,
       ContainerSpec run,
       String name,
       Map<String, String> labels,
@@ -1032,40 +1187,72 @@ final class LeaseLauncher {
     } catch (RuntimeException refused) {
       return Optional.of("docker could not run " + name + ": " + refused.getMessage());
     }
+    unstarted.put(leaseId, List.copyOf(run.extraNetworks()));
     RunnerDocker.Result created = docker.run(create, deadline);
     if (!created.ok()) {
+      if (DockerSilence.unsettled(created.detail())) {
+        return Optional.of("docker could not run " + name + ": " + brief(created.detail()));
+      }
+      unstarted.remove(leaseId);
       // A create that failed half way can leave the container behind.
       discard(driver, name, deadline);
       return Optional.of("docker could not run " + name + ": " + brief(created.detail()));
     }
-    for (String network : run.extraNetworks()) {
+    return start(leaseId, name, plane, driver, deadline);
+  }
+
+  /**
+   * The rest of {@link #launch} for a container that is made: the joins, where one made before
+   * counts, and the start.
+   */
+  private Optional<String> start(
+      String leaseId, String name, BuildPlane plane, ContainersDriver driver, Duration deadline) {
+    for (String network : unstarted.getOrDefault(leaseId, List.of())) {
       RunnerDocker.Result joined =
           docker.run(DockerArgv.networkConnect(docker.binary(), network, name), deadline);
-      if (!joined.ok()) {
-        discard(driver, name, deadline);
-        return Optional.of(
+      if (!joined.ok() && !joined.detail().contains("already exists in network")) {
+        return notStarted(
+            leaseId,
+            name,
             "docker could not run " + name + " and join it to " + network + ": "
-                + brief(joined.detail()));
+                + brief(joined.detail()),
+            driver,
+            deadline);
       }
     }
     if (plane != null) {
       Optional<String> joined = plane.connect(name);
       if (joined.isPresent()) {
-        discard(driver, name, deadline);
-        return Optional.of(brief(joined.get()));
+        return notStarted(leaseId, name, brief(joined.get()), driver, deadline);
       }
     }
-    ContainersDriver.OpResult started = driver.start(name, deadline);
+    ContainersDriver.OpResult started =
+        DockerSilence.worded(driver.start(name, deadline), "start", deadline);
     if (!started.ok()) {
-      discard(driver, name, deadline);
-      return Optional.of("docker could not start " + name + ": " + brief(started.detail()));
+      return notStarted(
+          leaseId,
+          name,
+          "docker could not start " + name + ": " + brief(started.detail()),
+          driver,
+          deadline);
     }
+    unstarted.remove(leaseId);
     return Optional.empty();
+  }
+
+  /** {@code why}, the container removed first when it is docker's answer. */
+  private Optional<String> notStarted(
+      String leaseId, String name, String why, ContainersDriver driver, Duration deadline) {
+    if (!DockerSilence.unsettled(why)) {
+      unstarted.remove(leaseId);
+      discard(driver, name, deadline);
+    }
+    return Optional.of(why);
   }
 
   /** Remove a container that never started; one already gone counts as gone. */
   private static void discard(ContainersDriver driver, String name, Duration deadline) {
-    ContainersDriver.OpResult gone = driver.remove(name, deadline);
+    ContainersDriver.OpResult gone = remove(driver, name, deadline);
     if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
       LOG.warnf("system-runner could not remove %s after a failed start: %s", name, gone.detail());
     }
@@ -1107,11 +1294,45 @@ final class LeaseLauncher {
     if (!stopped.ok() && !TargetVolumes.absent(stopped.detail())) {
       LOG.warnf("system-runner could not stop %s before removing it: %s", name, stopped.detail());
     }
-    ContainersDriver.OpResult gone = driver.remove(name, deadline);
+    ContainersDriver.OpResult gone = remove(driver, name, deadline);
     if (!gone.ok() && !TargetVolumes.absent(gone.detail())) {
       return Optional.of("docker could not remove " + name + ": " + brief(gone.detail()));
     }
     return Optional.empty();
+  }
+
+  private static ContainersDriver.OpResult remove(
+      ContainersDriver driver, String name, Duration deadline) {
+    return DockerSilence.worded(driver.remove(name, deadline), "rm", deadline);
+  }
+
+  /**
+   * Something the lease needs is not there: {@link #silent} when {@code detail} holds no answer of
+   * docker's, else {@link #failed}.
+   */
+  private Outcome unable(String leaseId, String detail, boolean neverRan) {
+    return DockerSilence.unsettled(detail)
+        ? silent(leaseId, detail, neverRan)
+        : failed(leaseId, detail);
+  }
+
+  /**
+   * Docker did not say (qits-4383): the lease waits. {@code neverRan}: docker answered in this very
+   * convergence that the lease has no container, or one that never ran; only then is it given up,
+   * after {@link #SILENT_MAX} without a convergence that docker answered.
+   */
+  private Outcome silent(String leaseId, String detail, boolean neverRan) {
+    if (neverRan) {
+      Instant since = silentSince.computeIfAbsent(leaseId, ignored -> clock.instant());
+      if (!clock.instant().isBefore(since.plus(SILENT_MAX))) {
+        return failed(
+            leaseId,
+            "docker did not start it within " + SILENT_MAX.toMinutes() + " min: " + detail);
+      }
+    }
+    LOG.warnf("system-runner tries lease %s again at the next estate: %s", leaseId, detail);
+    return new Outcome(
+        LeaseState.STARTING, null, "waits for docker: " + detail, true);
   }
 
   private static Outcome failed(String leaseId, String detail) {

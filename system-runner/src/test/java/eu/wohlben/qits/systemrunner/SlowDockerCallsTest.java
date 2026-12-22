@@ -57,5 +57,30 @@ class SlowDockerCallsTest {
         "exec", SlowDockerCalls.verb("docker", "docker\0exec\0-i\0c\0sh".split("\0")));
     assertEquals(null, SlowDockerCalls.verb("docker", "docker\0events\0--filter".split("\0")));
     assertEquals(null, SlowDockerCalls.verb("docker", "sleep\0run".split("\0")));
+    assertEquals(
+        null,
+        SlowDockerCalls.verb("docker", "docker\0run\0--rm\0--name\0s\0-i\0img".split("\0")),
+        "a sign-in waits for a person");
+  }
+
+  /** A watcher is registered a moment after its process was started. */
+  @Test
+  void aWatcherSeenBeforeItIsRegisteredIsNotLogged() throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    docker.hang("exec", 2);
+    RunnerDocker runner =
+        new RunnerDocker(SystemRunnerIdentity.IDENTITY, docker.binary(), Duration.ofSeconds(10));
+    java.util.Set<Long> asked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    try (LogCapture log = LogCapture.start(SlowDockerCalls.class);
+        SlowDockerCalls slow =
+            new SlowDockerCalls(
+                docker.binary(),
+                pid -> !asked.add(pid),
+                Duration.ofSeconds(1),
+                Duration.ofMillis(100))) {
+      runner.run(List.of(docker.binary(), "exec", "c", "sh"));
+      Thread.sleep(500);
+      assertEquals(List.of(), log.lines());
+    }
   }
 }

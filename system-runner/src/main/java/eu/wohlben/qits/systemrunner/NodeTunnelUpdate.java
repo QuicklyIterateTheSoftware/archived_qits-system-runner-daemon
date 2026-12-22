@@ -21,6 +21,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -58,7 +59,9 @@ import org.jboss.logging.Logger;
  * <p>The log names both digests and the served release ({@code X-Qits-Version}). The helper is the
  * runner's own image, privileged with the host's PID namespace: it reaches the host's files through
  * {@code /proc/1/root} and its systemd through {@code nsenter -t 1}. Its fixed name makes a second
- * runner on the node (a rollover's successor) fail its run rather than swap at the same time.
+ * runner on the node (a rollover's successor) fail its run rather than swap at the same time. A
+ * helper that holds the name and cannot be swapping — it does not run, or only reads — is a
+ * leftover, and is removed first ({@link #leftover}, qits-4383).
  * Restarting the unit drops the tunnel for a few seconds. Never throws.
  */
 final class NodeTunnelUpdate {
@@ -454,6 +457,51 @@ final class NodeTunnelUpdate {
             .build());
   }
 
+  /** The modes that change nothing on the host. */
+  private static final Set<String> READS = Set.of("digest", "tunnel-read");
+
+  /**
+   * Whether a helper, by docker's {@code <state>|<args as JSON>}, may be removed: one that runs
+   * and changes the host never, as it may be between the swap and the check of what it swapped in.
+   */
+  static boolean leftover(String stateAndArgs) {
+    String[] parts = stateAndArgs.strip().split("\\|", 2);
+    if (parts.length < 2) {
+      return false;
+    }
+    return switch (parts[0]) {
+      case "created", "exited", "dead" -> true;
+      case "running" -> READS.stream().anyMatch(read -> parts[1].endsWith("\"" + read + "\"]"));
+      default -> false;
+    };
+  }
+
+  /** One helper's run; when a {@link #leftover} holds its name, that is removed and it runs again. */
+  static RunnerDocker.Result help(
+      RunnerIdentity identity,
+      String runnerId,
+      RunnerDocker docker,
+      String image,
+      String mode,
+      String digest) {
+    List<String> argv = helperArgv(docker.binary(), identity, runnerId, image, mode, digest);
+    RunnerDocker.Result ran = docker.run(argv);
+    if (ran.ok() || ran.timedOut() || !ran.detail().contains("is already in use")) {
+      return ran;
+    }
+    String name = identity.nodeName(runnerId, PURPOSE);
+    RunnerDocker.Result holds =
+        docker.run(
+            DockerArgv.inspectTypeContainerFormat(
+                docker.binary(), name, "{{.State.Status}}|{{json .Args}}"));
+    if (!holds.ok() || !leftover(holds.stdout())) {
+      return ran;
+    }
+    LOG.infof("system-runner removes the leftover %s before its next run", name);
+    docker.run(DockerArgv.rm(docker.binary(), List.of(name)));
+    return docker.run(argv);
+  }
+
   /** Both sides of the node: the binary's and {@code tunnel.json}'s. */
   interface NodeHost extends Host, NodeTunnelFile.Host {}
 
@@ -491,7 +539,7 @@ final class NodeTunnelUpdate {
           return Optional.empty();
         }
         RunnerDocker.Result read =
-            docker.run(helperArgv(docker.binary(), identity, runnerId, own.get(), "digest", null));
+            help(identity, runnerId, docker, own.get(), "digest", null);
         String out = read.stdout() == null ? "" : read.stdout().strip();
         if (!read.ok() || !(out.equals("absent") || out.matches("[0-9a-f]{64}"))) {
           LOG.warnf("system-runner could not read the node's qits-node-tunnel: %s", read.detail());
@@ -506,8 +554,7 @@ final class NodeTunnelUpdate {
         if (own.isEmpty()) {
           return new RunnerDocker.Result(1, "", "no image of its own", false, false);
         }
-        return docker.run(
-            helperArgv(docker.binary(), identity, runnerId, own.get(), "install", sha256));
+        return help(identity, runnerId, docker, own.get(), "install", sha256);
       }
 
       @Override
@@ -517,8 +564,7 @@ final class NodeTunnelUpdate {
           return Optional.empty();
         }
         RunnerDocker.Result read =
-            docker.run(
-                helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-read", null));
+            help(identity, runnerId, docker, own.get(), "tunnel-read", null);
         String out = read.stdout() == null ? "" : read.stdout().strip();
         if (!read.ok() || out.isEmpty()) {
           LOG.debugf("system-runner could not read the node's tunnel.json: %s", read.detail());
@@ -533,8 +579,7 @@ final class NodeTunnelUpdate {
         if (own.isEmpty()) {
           return new RunnerDocker.Result(1, "", "no image of its own", false, false);
         }
-        return docker.run(
-            helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-install", sha256));
+        return help(identity, runnerId, docker, own.get(), "tunnel-install", sha256);
       }
 
       @Override
@@ -543,8 +588,7 @@ final class NodeTunnelUpdate {
         if (own.isEmpty()) {
           return new RunnerDocker.Result(1, "", "no image of its own", false, false);
         }
-        return docker.run(
-            helperArgv(docker.binary(), identity, runnerId, own.get(), "tunnel-restore", null));
+        return help(identity, runnerId, docker, own.get(), "tunnel-restore", null);
       }
     };
   }

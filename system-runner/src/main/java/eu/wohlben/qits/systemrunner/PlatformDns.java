@@ -238,7 +238,7 @@ final class PlatformDns {
   private Lookup lookup() {
     RunnerDocker.Result network =
         docker.run(SwarmArgv.networkInspect(docker.binary(), NETWORK, "{{.Id}}"));
-    if (network.timedOut()) {
+    if (network.timedOut() || DockerSilence.in(network.detail())) {
       return Lookup.miss(
           "docker could not say whether " + NETWORK + " exists: " + brief(network));
     }

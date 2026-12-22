@@ -476,7 +476,10 @@ final class NodeMirrorPlane {
     final String what;
     volatile String reachedFor;
 
-    /** The last build and gateway it was reached for, kept while the mirror is unhealthy. */
+    /**
+     * The build and gateway it was reached for when a probe last ran, null when that one failed;
+     * kept while the mirror is unhealthy.
+     */
     String provenFor;
 
     volatile boolean unreachable;
@@ -505,6 +508,12 @@ final class NodeMirrorPlane {
    * names are taken, so the next helper gets another one.
    */
   private final Map<String, Left> leftHelpers = new java.util.concurrent.ConcurrentHashMap<>();
+
+  /**
+   * The files a left writer may have written over since: written again, though this process wrote
+   * what they should hold. What is published stays meanwhile (qits-4383).
+   */
+  private final java.util.Set<RoutingFile> writeAgain = new java.util.HashSet<>();
 
   /** How many looks try to remove a left helper: docker may still be making it at the first. */
   private static final int LEFT_HELPER_LOOKS = 3;
@@ -761,6 +770,18 @@ final class NodeMirrorPlane {
   }
 
   /**
+   * A helper's {@code docker run}. One under another than its fixed name, which no later process
+   * could find by that, carries the owner label, so that what is left of it is removed as every
+   * container of no lease is ({@link SystemRunnerDomain#STRAY_AFTER}, qits-4383).
+   */
+  private HostRunSpec.Builder helper(String name, String image) {
+    HostRunSpec.Builder run = HostRunSpec.removed(image).name(name);
+    return name.equals(writer) || name.equals(prober)
+        ? run
+        : run.label(identity.ownerLabel(), targetId);
+  }
+
+  /**
    * The left helpers removed, after the routing. A left writer may have written its old content
    * over a newer one before it went, so its file is written again at the next look.
    */
@@ -773,10 +794,8 @@ final class NodeMirrorPlane {
       }
       if (gone.ok() || left.getValue().looks() + 1 >= LEFT_HELPER_LOOKS) {
         leftHelpers.remove(name);
-        if (left.getValue().file() == GIT_ROUTING) {
-          written = null;
-        } else if (left.getValue().file() == ARTIFACTS_ROUTING) {
-          writtenArtifacts = null;
+        if (left.getValue().file() != null) {
+          writeAgain.add(left.getValue().file());
         }
       } else {
         leftHelpers.put(name, new Left(left.getValue().file(), left.getValue().looks() + 1));
@@ -1689,7 +1708,7 @@ final class NodeMirrorPlane {
     String url = "http://" + now.gateway() + ":" + PORT + path;
     RunnerDocker.Result probed =
         help(prober, null, name -> probeArgv(name, image.get(), network, url));
-    if (probed.timedOut()) {
+    if (probed.timedOut() || DockerSilence.in(probed.detail())) {
       // qits-4386: docker did not run the probe, which says nothing about the mirror. Healthy, and
       // reached before as this build at this address, it is taken as reached; else it is asked again.
       boolean proven = key.equals(reach.provenFor);
@@ -1715,6 +1734,7 @@ final class NodeMirrorPlane {
             LeaseLauncher.brief(probed.detail()));
       }
       reach.unreachable = true;
+      reach.provenFor = null; // the last real answer decides what a later silence means
       return false;
     }
     reach.unreachable = false;
@@ -1730,8 +1750,7 @@ final class NodeMirrorPlane {
   List<String> probeArgv(String name, String image, String network, String url) {
     return HostRunArgv.render(
         docker.binary(),
-        HostRunSpec.removed(image)
-            .name(name)
+        helper(name, image)
             .network(network)
             .entrypoint("wget")
             .args("-q", "-O", "/dev/null", "-T", String.valueOf(PROBE_TIMEOUT_SECONDS), url)
@@ -1806,8 +1825,7 @@ final class NodeMirrorPlane {
   List<String> openerArgv(String name, String image) {
     return HostRunArgv.render(
         docker.binary(),
-        HostRunSpec.removed(image)
-            .name(name)
+        helper(name, image)
             .network("none")
             .volume(stateVolume + ":" + OPENER_TARGET)
             .entrypoint("/bin/sh")
@@ -1896,21 +1914,27 @@ final class NodeMirrorPlane {
   }
 
   /**
-   * {@code content} written to {@code file} unless this process already wrote exactly that. True
-   * when the file holds {@code content} afterwards.
+   * {@code content} written to {@code file} unless this process already wrote exactly that and
+   * nothing may have written over it. True when the file holds {@code content} afterwards; also
+   * when only the second write of the same content failed, which is tried again at the next look:
+   * the mirror serves as before, and what new RELEASE leases are told does not come from the file.
    */
   private boolean writeIfChanged(RoutingFile file, String content) {
-    if (content.equals(writtenOf(file))) {
+    boolean same = content.equals(writtenOf(file));
+    if (same && !writeAgain.contains(file)) {
       return true;
     }
     if (helperImage.get().isEmpty()) {
       LOG.debugf(
           "system-runner writes no %s: it has no image of its own to write with", file.file());
-      return false;
+      return same;
     }
     Optional<String> failed = write(file, content);
     failed.ifPresent(LOG::warn);
-    return failed.isEmpty();
+    if (failed.isEmpty()) {
+      writeAgain.remove(file);
+    }
+    return same || failed.isEmpty();
   }
 
   private String writtenOf(RoutingFile file) {
@@ -1984,8 +2008,7 @@ final class NodeMirrorPlane {
   List<String> writerArgv(String name, RoutingFile file, String image, String content) {
     return HostRunArgv.render(
         docker.binary(),
-        HostRunSpec.removed(image)
-            .name(name)
+        helper(name, image)
             .network("none")
             .volume(nodeGitVolume + ":" + WRITER_TARGET)
             .env(file.contentEnv(), content)

@@ -775,20 +775,25 @@ class EstateReconcileTest {
     assertEquals(List.of(L1), runner.session().held());
 
     // its end is asked for, but not reported before docker says so
-    host.send(
-        new Estate(
-            List.of(
-                new LeaseEntry(
-                    L1, SlotType.WORKSPACE, DesiredState.ENDED, null, null, "ws-42", null)),
-            List.of()));
-    awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED); // which ends no ENDING lease
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      host.send(
+          new Estate(
+              List.of(
+                  new LeaseEntry(
+                      L1, SlotType.WORKSPACE, DesiredState.ENDED, null, null, "ws-42", null)),
+              List.of()));
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
+    }
+    int ending = host.all(Inventory.class).size();
+    awaitTrue(() -> host.all(Inventory.class).size() > ending);
     // nor is it removed when the estate does not list it any more
     int unlisted = host.all(Inventory.class).size();
     host.send(new Estate(List.of(), List.of()));
-    awaitTrue(() -> host.all(Inventory.class).size() >= unlisted + 2);
+    awaitTrue(() -> host.all(Inventory.class).size() > unlisted);
     assertTrue(
-        host.all(Inventory.class).stream().noneMatch(
-            i -> stateOf(i, L1) == LeaseState.ENDED || stateOf(i, L1) == LeaseState.EXITED),
+        host.all(Inventory.class).stream().allMatch(
+            i -> i.leases().stream().noneMatch(
+                r -> r.leaseId().equals(L1) && r.state() != LeaseState.RUNNING)),
         () -> host.all(Inventory.class).toString());
     assertFalse(touched("rm", lease(L1)), docker.calls()::toString);
 
@@ -822,6 +827,202 @@ class EstateReconcileTest {
     for (String verb : List.of("create", "stop", "rm")) {
       assertFalse(touched(verb, lease(L1)), docker.calls()::toString);
     }
+  }
+
+  private static final String NO_DOCKER =
+      "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.";
+
+  private void neverFailedNorRemoved() {
+    assertTrue(
+        host.all(Inventory.class).stream()
+            .noneMatch(
+                i -> stateOf(i, L1) == LeaseState.FAILED || stateOf(i, L1) == LeaseState.EXITED),
+        () -> host.all(Inventory.class).toString());
+    assertTrue(docker.containers().containsKey(lease(L1)));
+    assertFalse(touched("rm", lease(L1)), docker.calls()::toString);
+  }
+
+  /** The runner restarts while docker answers nothing, then docker recovers. */
+  @Test
+  void aRestartWhileDockerAnswersNothingFailsNoRunningLease() throws Exception {
+    seen(L1, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    docker.answer("ps", 1, "", NO_DOCKER);
+    docker.answerFor("inspect", lease(L1), 1, "", NO_DOCKER);
+    estateThenAck(workspace(L1, H1));
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      start();
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
+    }
+    seen(L1, "running", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    for (String e : List.of("code", "out", "err")) {
+      Files.deleteIfExists(dockerDir.resolve("answers/ps." + e));
+    }
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> runner.session().held().equals(List.of(L1)));
+    neverFailedNorRemoved();
+  }
+
+  /** Last read as created; now {@code docker ps} says running, and the inspect hangs. */
+  @Test
+  void aContainerDockerListsAsRunningIsNotFailedBecauseItWasLastReadAsCreated() throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "1");
+    seen(L1, "created", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.STARTING);
+    docker.hang("inspect+" + safe(lease(L1)), 3);
+    docker.answerFor("ps", "{{.ID}}|{{.State}}|{{.Label \"qits.system.runner.lease\"}}", 0,
+        lease(L1) + "|running|" + L1 + "\n", "");
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("as running, as last seen")));
+    }
+    neverFailedNorRemoved();
+  }
+
+  /** The spec changed, and docker does not say whether the volume it needs is there. */
+  @Test
+  void aSilentVolumeInspectLeavesARunningLeaseAlone() throws Exception {
+    extraEnv.put(IDENTITY.env(ExternalVolumes.CREDENTIAL_VOLUME), "ext-dot-claude");
+    docker.answerFor("volume-inspect", "ext-dot-claude", 1, "", NO_DOCKER);
+    seen(L1, "running", 0, "WORKSPACE", "an-older-hash", mounts(work("ws-42")));
+    estateThenAck(workspace(L1, H1));
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      start();
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
+      host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+      awaitTrue(() -> log.lines().stream().filter(l -> l.contains("tries lease")).count() >= 2);
+    }
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    assertEquals(List.of(L1), runner.session().held(), "it runs, so it keeps its slot");
+    assertFalse(touched("stop", lease(L1)), docker.calls()::toString);
+    neverFailedNorRemoved();
+  }
+
+  /** Stopped to be replaced, and docker does not say that it is removed: the lease goes on. */
+  @Test
+  void aSilentRemovalOfAReplacedContainerIsNeitherAFailureNorTheLeasesExit() throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "2");
+    seen(L1, "running", 0, "WORKSPACE", "an-older-hash", mounts(work("ws-42")));
+    docker.hang("rm+" + safe(lease(L1)), 4);
+    docker.answerFor("rm", lease(L1), 0, "", "");
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitCall(c -> has(c, List.of("rm", "-f", lease(L1))));
+    seen(L1, "exited", 143, "WORKSPACE", "an-older-hash", mounts(work("ws-42")));
+    Inventory waits =
+        awaitInventory(i -> leaseOf(i, L1, r -> r.state() == LeaseState.STARTING));
+    assertTrue(
+        report(waits, L1).detail().contains("docker rm did not answer within 2s"),
+        waits::toString);
+    assertTrue(runsOf(lease(L1)).isEmpty());
+
+    docker.hang("rm+" + safe(lease(L1)), 0);
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(
+            i -> stateOf(i, L1) == LeaseState.FAILED || stateOf(i, L1) == LeaseState.EXITED),
+        () -> host.all(Inventory.class).toString());
+  }
+
+  /** Docker made it after the deadline: joined and started, not made once more. */
+  @Test
+  void aContainerMadeAfterTheDeadlineIsStartedAndNotMadeAgain() throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "2");
+    docker.hang("create+" + safe(WS_IMAGE), 4);
+    docker.answerFor("create", WS_IMAGE, 0, "", "");
+    estateThenAck(workspace(L1, H1));
+    start();
+    Inventory waits =
+        awaitInventory(i -> leaseOf(i, L1, r -> r.detail() != null));
+    assertEquals(LeaseState.STARTING, stateOf(waits, L1));
+    assertTrue(report(waits, L1).detail().contains("docker create"), waits::toString);
+    assertFalse(touched("rm", lease(L1)), "it may be there in a moment");
+
+    // still being made: its name is taken, which is no refusal either
+    docker.hang("create+" + safe(WS_IMAGE), 0);
+    docker.answerFor("create", WS_IMAGE, 1, "",
+        "Error response from daemon: Conflict. The container name \"/" + lease(L1)
+            + "\" is already in use by container \"c1\".");
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitInventory(i -> leaseOf(i, L1, r -> String.valueOf(r.detail()).contains("in use")));
+
+    seen(L1, "created", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitCall(c -> has(c, List.of("start", lease(L1))));
+    assertEquals(2, runsOf(lease(L1)).size(), docker.calls()::toString);
+    neverFailedNorRemoved();
+  }
+
+  /** A lease docker never makes does not wait for ever. */
+  @Test
+  void aLeaseDockerDoesNotMakeForHalfAnHourFails() throws Exception {
+    docker.answerFor("create", WS_IMAGE, 1, "", NO_DOCKER);
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> r.detail() != null));
+    clock.advance(LeaseLauncher.SILENT_MAX.minusMinutes(1));
+    int calls = runsOf(lease(L1)).size();
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> runsOf(lease(L1)).size() > calls);
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.FAILED));
+    clock.advance(Duration.ofMinutes(2));
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    Inventory failed = awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED);
+    assertTrue(report(failed, L1).detail().contains("within 30 min"), failed::toString);
+  }
+
+  /** What the runner before this one made and never started is made again, after a while. */
+  @Test
+  void aContainerAnotherRunnerMadeAndNeverStartedIsMadeAgain() throws Exception {
+    seen(L1, "created", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> r.detail() != null));
+    assertFalse(touched("rm", lease(L1)), "the other runner may just be starting it");
+    clock.advance(Duration.ofSeconds(11));
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    List<List<String>> calls = docker.calls().stream().map(FakeDocker::withoutConfig).toList();
+    assertTrue(
+        calls.indexOf(List.of("rm", "-f", lease(L1))) < calls.indexOf(runOf(lease(L1))),
+        calls::toString);
+  }
+
+  /** The end of an image build is final to its owner, so it is told with the digest or later. */
+  @Test
+  void aFinishedImageBuildIsNotReportedBeforeDockerGaveItsDigest() throws Exception {
+    String digest = "sha256:" + "a".repeat(64);
+    seen(L1, "exited", 0, "IMAGE_BUILD", H1, noVolumeMounts());
+    docker.answerFor("logs", lease(L1), 1, "", NO_DOCKER);
+    docker.answerFor("logs", "c-" + L1, 1, "", NO_DOCKER);
+    estateThenAck(imageBuild(L1, H1));
+    start();
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    docker.answerFor("logs", "c-" + L1, 0, SystemRunnerProtocol.IMAGE_DIGEST_PREFIX + digest, "");
+    Inventory ended = awaitInventory(i -> stateOf(i, L1) == LeaseState.EXITED);
+    assertEquals(digest, report(ended, L1).digest());
+    assertTrue(
+        host.all(Inventory.class).stream()
+            .allMatch(
+                i ->
+                    stateOf(i, L1) != LeaseState.EXITED
+                        || digest.equals(report(i, L1).digest())));
+  }
+
+  /** No plain volume for a request while docker does not say whether a preparer ran here. */
+  @Test
+  void aRequestsVolumeIsNotMadePlainWhileDockerDoesNotSay() throws Exception {
+    docker.answerFor("volume-inspect", RELEASE_WORK, 1, "", NO_DOCKER);
+    estateThenAck(release(L1, H1));
+    start();
+    Inventory waits = awaitInventory(i -> leaseOf(i, L1, r -> r.detail() != null));
+    assertEquals(LeaseState.STARTING, stateOf(waits, L1));
+    assertFalse(docker.volumes().containsKey(work(RR)), docker.volumes()::toString);
   }
 
   /** A helper another thread runs is left alone; what one left goes after a while. */
@@ -1573,10 +1774,12 @@ class EstateReconcileTest {
     estateThenAck(preparer(L1, H1), pipeline(L2, H2, null));
     start();
 
-    Inventory failed =
-        awaitInventory(i -> leaseOf(i, L2, r -> r.state() == LeaseState.FAILED));
+    // a runner in a container has one: docker did not say it yet, which fails no lease (qits-4383)
+    Inventory waits =
+        awaitInventory(i -> leaseOf(i, L2, r -> r.detail() != null));
+    assertEquals(LeaseState.STARTING, stateOf(waits, L2));
     assertTrue(
-        report(failed, L2).detail().contains("no image of its own"), report(failed, L2)::detail);
+        report(waits, L2).detail().contains("no image of its own"), report(waits, L2)::detail);
     assertFalse(docker.volumes().containsKey(work(RR)), "never made plain beside a preparer");
   }
 
@@ -2677,14 +2880,14 @@ class EstateReconcileTest {
   }
 
   @Test
-  void aLeaseNetworkDockerCannotSayAboutFailsTheLeaseWithDockersWords() throws Exception {
+  void aLeaseNetworkDockerCannotSayAboutKeepsTheLeaseWaitingWithDockersWords() throws Exception {
     docker.answerFor(
         "network-inspect", LEASE_NET, 1, "", "Cannot connect to the Docker daemon at unix:///x");
     estateThenAck(desk(L2, H1));
     start();
 
     Inventory inventory =
-        awaitInventory(i -> i.leases().stream().anyMatch(r -> r.state() == LeaseState.FAILED));
+        awaitInventory(i -> i.leases().stream().anyMatch(r -> r.state() == LeaseState.STARTING && r.detail() != null));
     String detail = report(inventory, L2).detail();
     assertTrue(detail.contains("docker could not say whether " + LEASE_NET + " exists"), detail);
     assertTrue(detail.contains("Cannot connect to the Docker daemon"), detail);

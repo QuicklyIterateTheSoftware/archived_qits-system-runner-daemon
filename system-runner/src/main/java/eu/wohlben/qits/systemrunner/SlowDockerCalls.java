@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -19,8 +20,8 @@ import org.jboss.logging.Logger;
  * Logs every docker call that takes long, once, when it is over: its verb and how long it took
  * (qits-4386). The calls are forked in several places, most of them in the toolkit and the driver,
  * so this does not time each call but watches the runner's own child processes, once a second; a
- * time is therefore exact to about a second. An event stream and the watcher of a lease's command
- * ({@code quiet}) are open for as long as they are wanted and are never logged. Only the verb is
+ * time is therefore exact to about a second. An event stream, a sign-in and the watcher of a lease's
+ * command ({@code quiet}) are open for as long as they are wanted and are never logged. Only the verb is
  * read off a command line, as its arguments may hold secrets.
  */
 final class SlowDockerCalls implements AutoCloseable {
@@ -65,7 +66,11 @@ final class SlowDockerCalls implements AutoCloseable {
         children.forEach(child -> alive.add(child.pid()));
       }
       for (long pid : alive) {
-        calls.computeIfAbsent(pid, ignored -> new Call(quiet.test(pid) ? null : verbOf(pid), now));
+        Call call = calls.computeIfAbsent(pid, ignored -> new Call(verbOf(pid), now));
+        // asked at every look: a watcher is only known to be one a moment after it was started
+        if (call.verb() != null && quiet.test(pid)) {
+          calls.put(pid, new Call(null, call.since()));
+        }
       }
       calls.entrySet().removeIf(
           e -> {
@@ -111,6 +116,9 @@ final class SlowDockerCalls implements AutoCloseable {
     }
     if (at >= argv.length || !argv[at].matches("[a-z]+") || argv[at].equals("events")) {
       return null;
+    }
+    if (argv[at].equals("run") && Arrays.asList(argv).contains("-i")) {
+      return null; // a sign-in: it waits for a person
     }
     boolean two =
         GROUPS.contains(argv[at]) && at + 1 < argv.length && argv[at + 1].matches("[a-z]+");

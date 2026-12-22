@@ -148,6 +148,27 @@ class LeaseContainersTest {
     assertTrue(containers.lastSeenRunning("l-c4"), "and forgets nothing");
   }
 
+  /** Docker's listing is newer than an earlier read. */
+  @Test
+  void aContainerListedAsRunningIsRunningThoughItWasLastReadAsCreated(@TempDir Path dir)
+      throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    LeaseContainers containers =
+        new LeaseContainers(
+            IDENTITY, "r1", new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1)));
+    container(docker, "c1", "created");
+    containers.list();
+    assertFalse(containers.lastSeenRunning("l-c1"));
+    docker.hang("inspect+c1", 2);
+    docker.answer("ps", 0, "c1|running|l-c1\n", "");
+    for (int i = 0; i < 2; i++) {
+      LeaseContainers.Seen seen = containers.list().getFirst();
+      assertTrue(seen.running() && !seen.answered(), seen::toString);
+      assertEquals("h", seen.specHash(), "as read before");
+      assertTrue(containers.lastSeenRunning("l-c1"));
+    }
+  }
+
   private static LeaseContainers.Seen parse(String line) {
     return LeaseContainers.parse(line).orElseThrow();
   }

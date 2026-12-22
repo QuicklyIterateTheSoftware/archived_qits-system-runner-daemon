@@ -954,6 +954,55 @@ class NodeMirrorPlaneTest {
     assertEquals(ROUTING, plane.written());
     String name = writes().getLast().get(writes().getLast().indexOf("--name") + 1);
     assertTrue(name.startsWith(WRITER + "-"), name);
+    assertTrue(writes().getLast().contains("qits.system.runner=" + TARGET),
+        "found by its label, should it be left: " + writes().getLast());
+    assertFalse(writes().getFirst().contains("qits.system.runner=" + TARGET));
+  }
+
+  /** The last real answer was a refusal: a silence after it proves nothing. */
+  @Test
+  void aProbeThatTimesOutAfterARefusalIsNotReached() throws Exception {
+    runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1));
+    plane = plane();
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(ON);
+    mirrorIs(stamp, "running", "healthy");
+    docker.answerFor("run", READY, 1, "", "wget: can't connect to remote host: Connection refused");
+    plane.converge(ON);
+    assertEquals("", plane.written(), "the probe ran and was refused");
+    docker.hang("run+" + READY.replaceAll("[^A-Za-z0-9._-]", "_"), 3);
+    plane.converge(ON);
+    assertEquals("", plane.written());
+    assertNull(plane.leaseGit());
+  }
+
+  /** The file is right already; only its second write, after a left writer, does not come through. */
+  @Test
+  void aSecondWriteOfTheSameRoutingThatTimesOutWithdrawsNothing() throws Exception {
+    runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1));
+    plane = plane();
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("rm", WRITER, 1, "", "removal of container is already in progress");
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 3);
+    plane.converge(ON);
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 0);
+    plane.converge(ON);
+    assertNotNull(plane.leaseGit());
+    docker.answerFor("rm", WRITER, 0, "", "");
+    plane.converge(ON);
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 3);
+    int before = writes().size();
+    plane.converge(ON);
+    assertEquals(before + 1, writes().size(), "it is written again");
+    assertEquals(ROUTING, plane.written());
+    assertNotNull(plane.leaseGit(), "the file holds the routing, the mirror serves");
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 0);
+    plane.converge(ON);
+    assertEquals(before + 2, writes().size(), "until it comes through");
   }
 
   /** A name left by an earlier process: the write goes on under another at once. */

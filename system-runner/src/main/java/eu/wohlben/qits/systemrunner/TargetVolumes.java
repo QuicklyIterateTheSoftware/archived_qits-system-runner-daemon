@@ -335,20 +335,26 @@ final class TargetVolumes {
 
   /** A work volume, labelled with the owner label and its work key; idempotent. */
   ContainersDriver.OpResult ensureWork(ContainersDriver driver, String workKey, Duration deadline) {
-    return driver.ensureVolume(
-        new VolumeSpec(work(workKey)),
-        Map.of(
-            identity.ownerLabel(),
-            targetId,
-            identity.driverNamespace() + WORK_KEY_LABEL_SUFFIX,
-            workKey),
+    return DockerSilence.worded(
+        driver.ensureVolume(
+            new VolumeSpec(work(workKey)),
+            Map.of(
+                identity.ownerLabel(),
+                targetId,
+                identity.driverNamespace() + WORK_KEY_LABEL_SUFFIX,
+                workKey),
+            deadline),
+        "volume create",
         deadline);
   }
 
   /** One of the node's volumes, labelled with the runner's ownership label alone; idempotent. */
   ContainersDriver.OpResult ensureNode(ContainersDriver driver, String name, Duration deadline) {
-    return driver.ensureVolume(
-        new VolumeSpec(name), Map.of(identity.ownerLabel(), targetId), deadline);
+    return DockerSilence.worded(
+        driver.ensureVolume(
+            new VolumeSpec(name), Map.of(identity.ownerLabel(), targetId), deadline),
+        "volume create",
+        deadline);
   }
 
   /**

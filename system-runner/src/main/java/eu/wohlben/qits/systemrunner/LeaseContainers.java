@@ -121,9 +121,10 @@ final class LeaseContainers {
 
     /**
      * This one repeated while docker does not answer. Without the memory limit, which may have been
-     * changed since: qits-system keeps the limit it knows when a report names none.
+     * changed since: qits-system keeps the limit it knows when a report names none. {@code status}
+     * is its own, or {@code running} when docker lists it as that by now.
      */
-    Seen repeated() {
+    Seen repeated(String status) {
       return new Seen(
           id, leaseId, status, exitCode, slotType, specHash, mounts, oomKilled, dns, generation,
           networks, null, Reading.EARLIER);
@@ -253,12 +254,13 @@ final class LeaseContainers {
   }
 
   /**
-   * The container under {@code name}, or empty when docker has none.
+   * The container under {@code name}, or empty when docker has none. Asked under {@link
+   * #INSPECT_DEADLINE}, as every other lease waits meanwhile (qits-4383).
    *
    * @throws IllegalStateException when docker did not answer, or answered something unreadable
    */
   Optional<Seen> inspect(String name) {
-    RunnerDocker.Result answered = docker.run(inspectArgv(name));
+    RunnerDocker.Result answered = docker.run(inspectArgv(name), inspectDeadline(docker));
     if (!answered.ok()) {
       if (!answered.timedOut() && TargetVolumes.absent(answered.detail())) {
         return Optional.empty();
@@ -282,7 +284,9 @@ final class LeaseContainers {
    */
   boolean exists(String name) {
     RunnerDocker.Result answered =
-        docker.run(DockerArgv.inspectTypeContainerFormat(docker.binary(), name, "{{.Id}}"));
+        docker.run(
+            DockerArgv.inspectTypeContainerFormat(docker.binary(), name, "{{.Id}}"),
+            inspectDeadline(docker));
     if (answered.ok()) {
       return !answered.stdout().isBlank();
     }
@@ -293,7 +297,7 @@ final class LeaseContainers {
         "docker did not answer an inspect of " + name + ": " + answered.detail());
   }
 
-  /** How long one container's inspect may hold up a report (qits-4383). */
+  /** How long one container's inspect may hold up a report or a convergence (qits-4383). */
   static final Duration INSPECT_DEADLINE = Duration.ofSeconds(10);
 
   /** How many inspects of one listing may go unanswered before the rest is not asked any more. */
@@ -319,8 +323,9 @@ final class LeaseContainers {
    *
    * <p><b>One container cannot hold it up</b> (qits-4383): docker answers no inspect of a container
    * it is busy with. One not answered within {@link #INSPECT_DEADLINE} is never left out, as a lease
-   * that is missing reads as ended: it is answered as last read ({@link Seen#repeated}) or, never
-   * read before, as {@code docker ps} lists it, {@code running} or else {@code created}. After
+   * that is missing reads as ended: it is answered as last read ({@link Seen#repeated}), or as
+   * running when {@code docker ps} lists it so, or, never read before, as {@code docker ps} lists
+   * it, {@code running} or else {@code created}. After
    * {@link #UNANSWERED_MAX} of them the rest is answered that way without being asked; those that
    * did not answer are asked last the next time, so they keep nobody else from being read.
    *
@@ -375,8 +380,11 @@ final class LeaseContainers {
 
   private Seen notAnswered(String id, String[] fields) {
     Seen before = known.get(id);
-    if (before != null && before.answered()) {
-      return before.repeated();
+    boolean running = fields.length > 1 && "running".equals(value(fields[1]));
+    if (before != null && before.reading() != Reading.NEVER) {
+      Seen repeated = before.repeated(running ? "running" : before.status());
+      known.put(id, repeated);
+      return repeated;
     }
     String leaseId = fields.length > 2 ? value(fields[2]) : "";
     if (leaseId.isEmpty()) {
@@ -384,8 +392,8 @@ final class LeaseContainers {
     }
     Seen listed =
         new Seen(
-            id, leaseId, "running".equals(value(fields[1])) ? "running" : "created", -1, null, null,
-            null, null, List.of(), 0, List.of(), null, Reading.NEVER);
+            id, leaseId, running ? "running" : "created", -1, null, null, null, null, List.of(), 0,
+            List.of(), null, Reading.NEVER);
     known.put(id, listed);
     return listed;
   }

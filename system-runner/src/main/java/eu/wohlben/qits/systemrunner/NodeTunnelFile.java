@@ -47,7 +47,8 @@ import org.jboss.logging.Logger;
  *   <li>when the tunnel's DNS answered the runner before the restart, it must answer again within
  *       {@link #BACK}; otherwise the helper (mode {@code tunnel-restore}) puts {@code
  *       tunnel.json.old} back and restarts the unit. An answer put back is not tried again by this
- *       process.
+ *       process. A restore whose helper docker did not run is tried again first thing in the next
+ *       round, unless the tunnel answers by then (qits-4383).
  * </ol>
  *
  * <p>Each outcome is logged once when it differs from the round before, and at DEBUG while it
@@ -105,6 +106,12 @@ final class NodeTunnelFile {
   private String state = "";
   private final Set<String> refused = new HashSet<>();
 
+  /** The tunnel's DNS whose restore docker did not run, else null. */
+  private InetSocketAddress restoring;
+
+  /** The helper's exits that are its own answer: not joined, nothing done, or not staying up. */
+  private static final Set<Integer> ANSWERS = Set.of(10, 11, 21);
+
   NodeTunnelFile(
       String url,
       String targetId,
@@ -141,6 +148,15 @@ final class NodeTunnelFile {
 
   /** One round; see the class javadoc. */
   void round() {
+    if (restoring != null) {
+      // before anything that needs the tunnel to be up
+      InetSocketAddress dns = restoring;
+      restoring = null;
+      if (!probe.answers(dns, probeName, NodeTunnel.PROBE_TIMEOUT)) {
+        restore(dns, "an earlier change");
+        return;
+      }
+    }
     String token;
     try {
       token = bearer.get().get().toCompletableFuture().get(1, TimeUnit.MINUTES);
@@ -266,15 +282,24 @@ final class NodeTunnelFile {
       return;
     }
     refused.add(sha);
+    restore(dns, change);
+  }
+
+  private void restore(InetSocketAddress dns, String change) {
     RunnerDocker.Result restored = host.restore();
     if (restored.ok()) {
       note(Logger.Level.WARN, "restored",
           "system-runner put the previous tunnel.json back: the tunnel did not answer within "
               + BACK.toSeconds() + " s of " + change);
     } else {
+      boolean again = !ANSWERS.contains(restored.exitCode());
+      if (again) {
+        restoring = dns;
+      }
       note(Logger.Level.ERROR, "restore-failed",
           "system-runner could not put the previous tunnel.json back (exit "
-              + restored.exitCode() + ", " + restored.detail() + "). On the node: cp -p "
+              + restored.exitCode() + ", " + restored.detail() + ")"
+              + (again ? "; it tries again in the next round" : "") + ". On the node: cp -p "
               + "/etc/qits/node-tunnel/tunnel.json.old /etc/qits/node-tunnel/tunnel.json &&"
               + " systemctl restart qits-node-tunnel");
     }

@@ -258,6 +258,52 @@ class NodeTunnelFileTest {
     assertEquals(List.of("fetch", "read"), calls, "the same answer is not tried again");
   }
 
+  /** Docker did not run the restore (its name was taken): the node must not stay without a tunnel. */
+  @Test
+  void aRestoreDockerDidNotRunIsTriedAgainFirstThingInTheNextRound() {
+    probes.add(true);
+    for (int i = 0; i < 100; i++) {
+      probes.addLast(false);
+    }
+    restoreExit = 125;
+    NodeTunnelFile f = file(serving(ROUTED));
+    f.round();
+    assertEquals("restore-failed", f.state());
+    calls.clear();
+    f.round();
+    assertEquals(List.of("probe", "restore"), calls, "before what needs the tunnel");
+    restoreExit = 0;
+    calls.clear();
+    f.round();
+    assertEquals(List.of("probe", "restore"), calls);
+    assertEquals("restored", f.state());
+    assertEquals(JOINED, hostFile);
+    calls.clear();
+    f.round();
+    assertEquals(List.of("fetch", "read"), calls);
+  }
+
+  /** The helper's own answer is final, and a tunnel that answers again needs no restore. */
+  @Test
+  void aRestoreIsNotTriedAgainWhenItRanOrTheTunnelAnswers() {
+    for (int exit : List.of(21, 125)) {
+      calls.clear();
+      probes.clear();
+      hostFile = JOINED;
+      probes.add(true);
+      for (int i = 0; i < NodeTunnelFile.BACK.toSeconds() / NodeTunnelFile.PROBE_EVERY.toSeconds(); i++) {
+        probes.addLast(false);
+      }
+      restoreExit = exit;
+      NodeTunnelFile f = file(serving(ROUTED));
+      f.round();
+      assertEquals("restore-failed", f.state());
+      calls.clear();
+      f.round();
+      assertFalse(calls.contains("restore"), calls::toString);
+    }
+  }
+
   @Test
   void aUnitThatDoesNotStayUpIsPutBackByTheHelper() {
     installExit = NodeTunnelFile.ROLLED_BACK;

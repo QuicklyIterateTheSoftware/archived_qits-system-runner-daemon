@@ -164,8 +164,20 @@ plane") and `nodeMirror` (reports only, see "The node mirror"). It never asks fo
 
 A container docker does not answer an inspect of within 10 s holds no report up (qits-4383): it is
 reported as last known, without its memory limit, and never left out, since qits-system takes an
-ending lease that is missing from a report as ended. A lease last seen running is not failed for
-it, and a container the estate does not list is not removed before docker answers for it.
+ending lease that is missing from a report as ended. A container the estate does not list is not
+removed before docker answers for it.
+
+**A docker that does not answer fails no lease** (`LeaseLauncher`, `DockerSilence`), since
+qits-system ends a `FAILED` lease and its container is then removed. `FAILED` means that docker
+answered that the lease cannot run, or that the runner refuses it. Where a call timed out, docker
+could not be reached or an earlier call for the same container is still going on, the lease is
+`RUNNING` as last seen, else `STARTING` with `waits for docker: <why>`, and the next estate tries
+again. A container that docker made after the deadline is joined to its networks and started, not
+made twice; one that is stopped to be replaced is not reported `EXITED`; a finished image build is
+not reported `EXITED` before docker gave its log, which holds the digest. Two limits keep a lease
+from waiting for ever: a pull fails it at its own deadline (30 min), and so do 30 minutes in which
+docker answers that the lease has no container, or one that never ran, but does not make or start
+it. A lease whose container runs, or may run, has no limit.
 
 ### Memory and OOM kills
 
@@ -220,8 +232,8 @@ is rounded to one decimal and moves only by 0.5 or more, for the same reason, an
 pressures by 5 points or more.
 
 Every docker call of the runner that took over 5 s is logged once, when it is over: `docker run took
-47 s`, with its verb and no argument (`SlowDockerCalls`). Event streams and the watchers of running
-commands are not.
+47 s`, with its verb and no argument (`SlowDockerCalls`). Event streams, sign-ins and the watchers of
+running commands are not.
 
 ### Docker events and kernel lines
 
@@ -392,7 +404,10 @@ the install line. An answer equal to the file writes nothing. Otherwise the same
 new one in (0600) and restarts `qits-node-tunnel`; the unit must stay up as for a new binary, or
 the old file goes back. When the tunnel's DNS (`100.96.0.1`) answered the runner before the
 restart, it must answer again within 60 s, or the runner puts `tunnel.json.old` back and restarts
-the unit. An answer put back is not tried again by this process. The restart drops the tunnel for a
+the unit. An answer put back is not tried again by this process; a put-back whose helper docker did
+not run is, first thing in the next round. A helper left under the fixed name is removed before the
+next one runs, unless it runs and changes the host: that one may be in the middle of a swap
+(qits-4383). The restart drops the tunnel for a
 few seconds, once per change.
 
 Off the platform host a lease resolves private names through the **node tunnel** (qits-2068,
@@ -561,7 +576,8 @@ lease per step.
   works in the request's container only at that same path. The second mount is not in the mounts
   hash, so no running lease is recreated for it; a lease made by an older runner lacks it until
   its next create. The kernel shows the request its own directory alone. A purge removes
-  the volume, then the directory with a third helper. On a node where a preparer ran before (its release
+  the volume, then the directory with a third helper. That directory is not made again
+  while the helper still deletes, and what it left is removed first (qits-4383). On a node where a preparer ran before (its release
   work volume is there) a request volume is bound too while the preparer is replaced (qits-3956): a
   volume made in that gap once stayed plain, and the preparer refused every command of its request
   for good. On a node that never ran a preparer, work volumes are plain as
@@ -811,8 +827,8 @@ the running leases by their label.
 | the node mirror's artifacts cache | volume `qits-system-runner-mirror-artifacts-<id8>` at `/var/lib/qits-mirror-node-artifacts` while artifacts is on, kept when the option goes off; removed by an artifacts reset (qits-3004) | `qits.system.runner.mirror=artifacts` |
 | the node mirror's image cache | volume `qits-system-runner-mirror-images-<id8>` at `/var/lib/qits-mirror-node-images` while images is on, kept when the option goes off; removed by an images reset (qits-3005) | `qits.system.runner.mirror=images` |
 | the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig` and `artifacts.env` (qits-3004); every WORKSPACE and DESK lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
-| the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image); `-<n>` after it while one that timed out may be left (qits-4386) | none — a teardown item |
-| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`); `-<n>` as the writer | none — a teardown item |
+| the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image); `-<n>` after it while one that timed out may be left (qits-4386) | none — a teardown item; `qits.system.runner=<id>` on a `-<n>` one |
+| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`); `-<n>` as the writer | as the writer |
 
 Never `qits-buildkitd` or `qits-buildkitd-state`: those are qits-containers' platform builder and
 its volume, on the same docker on the platform host. No build-plane name is configurable.

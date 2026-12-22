@@ -144,7 +144,7 @@ final class CgroupMemory {
       }
       for (String part : parts) {
         if (part.startsWith(window + "=")) {
-          return parseDouble(part.substring(window.length() + 1));
+          return measure(parseDouble(part.substring(window.length() + 1)));
         }
       }
       return null;
@@ -194,8 +194,12 @@ final class CgroupMemory {
       return null;
     }
     String[] fields = text.strip().split("\\s+");
-    Double load = parseDouble(fields[0]);
-    return load == null || load < 0 || load.isNaN() || load.isInfinite() ? null : load;
+    return measure(parseDouble(fields[0]));
+  }
+
+  /** {@code read}, or null for what is no measure, which would not encode either. */
+  private static Double measure(Double read) {
+    return read == null || read < 0 || read.isNaN() || read.isInfinite() ? null : read;
   }
 
   /** The value of the {@code <key> <n>} line, or null when there is none. */

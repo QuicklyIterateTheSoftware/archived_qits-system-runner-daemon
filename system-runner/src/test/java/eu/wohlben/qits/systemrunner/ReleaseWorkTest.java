@@ -126,9 +126,11 @@ class ReleaseWorkTest {
   @Test
   void aNodeWhoseDockerCannotSayIsAskedAgain() throws Exception {
     docker.answerFor("volume-inspect", ROOT, 1, "", "Cannot connect to the Docker daemon");
-    assertFalse(work.binds(), "as before qits-3956");
+    assertFalse(work.binds());
+    assertTrue(work.unsure().orElseThrow().contains("Cannot connect"), "nor plain, for now");
     docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
     assertTrue(work.binds(), "asked again, not kept");
+    assertEquals(Optional.empty(), work.unsure());
   }
 
   @Test
@@ -224,33 +226,82 @@ class ReleaseWorkTest {
     work.remove(KEY, DEADLINE); // logged, never thrown
   }
 
-  /** qits-4383: a purge's helper that hangs must not delete what a new hold of the key makes. */
+  private static final String LISTED =
+      "{{.ID}}|{{.State}}|{{.Label \"qits.system.runner.lease\"}}";
+
+  /** What docker lists of this runner's containers that mount the release work volume. */
+  private void mounting(String... lines) throws Exception {
+    docker.answerFor("ps", LISTED, 0, String.join("\n", lines) + "\n", "");
+  }
+
+  private void args(String id, String script, String key) throws Exception {
+    docker.answerFor("inspect", id, 0,
+        new io.vertx.core.json.JsonArray(List.of("-c", script, "sh", key)).encode() + "\n", "");
+  }
+
+  private void requestVolumeAbsent() throws Exception {
+    docker.answerFor("volume-inspect", ROOT, 0, MOUNTPOINT + "\n", "");
+    absent(WORK);
+  }
+
+  /** qits-4383: a purge that is still at work must not delete what a new hold of the key makes. */
   @Test
-  void aPurgeHelperThatTimedOutIsRemovedByNameBeforeTheDirectoryIsMadeAgain() throws Exception {
+  void aDirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing() throws Exception {
     docker.answerFor("volume-inspect", ROOT, 0, ROOT + "\n", "");
     docker.answerFor("run-rm", KEY, 0, "", "");
     docker.hang("run-rm+" + KEY, 2);
     work.remove(KEY, Duration.ofSeconds(1));
-    List<String> purge = docker.calls("run").getLast();
-    String helper = purge.get(purge.indexOf("--name") + 1);
-    assertTrue(helper.endsWith("-" + KEY), helper);
-
     docker.hang("run-rm+" + KEY, 0);
-    docker.answerFor("volume-inspect", ROOT, 0, MOUNTPOINT + "\n", "");
-    absent(WORK);
+    requestVolumeAbsent();
     int runs = docker.calls("run").size();
-    docker.answerFor("rm", helper, 1, "", "removal of container is already in progress");
-    assertTrue(work.ensure(driver, KEY, DEADLINE).orElseThrow().contains("may still run"));
+
+    // the helper, and one of a runner before this one, under any name
+    mounting("p1|running|");
+    args("p1", ReleaseWork.REMOVE, KEY);
+    String why = work.ensure(driver, KEY, DEADLINE).orElseThrow();
+    assertTrue(why.contains("still purges") && DockerSilence.unsettled(why), why);
     assertFalse(work.made(KEY));
     assertEquals(runs, docker.calls("run").size(), "nothing is made beside it");
+    assertTrue(docker.calls("rm").isEmpty(), "and it is not cut off");
 
-    docker.answerFor("rm", helper, 0, "", "");
+    mounting();
     assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
-    List<List<String>> calls = docker.calls();
-    assertTrue(
-        calls.lastIndexOf(List.of("rm", "-f", helper))
-            < calls.indexOf(docker.calls("run").get(runs)),
-        calls::toString);
+    List<List<String>> made = docker.calls("run").subList(runs, docker.calls("run").size());
+    assertTrue(made.get(0).contains(ReleaseWork.REMOVE), "what is left goes first: " + made);
+    assertTrue(made.get(1).contains(ReleaseWork.MKDIR), made::toString);
+  }
+
+  /** One that was cut off is removed, and the rest of its work done before the directory is made. */
+  @Test
+  void aPurgeThatWasCutOffIsFinishedFirst() throws Exception {
+    requestVolumeAbsent();
+    mounting("p1|exited|");
+    args("p1", ReleaseWork.REMOVE, KEY);
+    docker.answerFor("rm", "p1", 1, "", "removal of container p1 is already in progress");
+    String why = work.ensure(driver, KEY, DEADLINE).orElseThrow();
+    assertTrue(DockerSilence.unsettled(why), why);
+    assertTrue(docker.calls("run").isEmpty());
+
+    docker.answerFor("rm", "p1", 0, "", "");
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertTrue(docker.calls("run").get(0).contains(ReleaseWork.REMOVE));
+    assertTrue(docker.calls("run").get(1).contains(ReleaseWork.MKDIR));
+  }
+
+  /** The preparer mounts the same volume, and so do helpers of other requests. */
+  @Test
+  void aLeasesContainerOrAnotherRequestsHelperIsNeverTouched() throws Exception {
+    requestVolumeAbsent();
+    mounting("lease1|exited|8273c743", "p2|exited|", "m1|running|");
+    args("lease1", ReleaseWork.REMOVE, KEY);
+    args("p2", ReleaseWork.REMOVE, "rel-other-rr-2");
+    args("m1", ReleaseWork.MKDIR, KEY);
+    assertEquals(Optional.empty(), work.ensure(driver, KEY, DEADLINE));
+    assertTrue(docker.calls("rm").isEmpty(), docker.calls()::toString);
+    assertTrue(docker.calls("run").stream().noneMatch(c -> c.contains(ReleaseWork.REMOVE)));
+    List<String> ps = docker.calls("ps").getLast();
+    assertTrue(ps.contains("volume=" + ROOT) && ps.contains("label=qits.system.runner=r1"),
+        ps::toString);
   }
 
   // --- the request's git store, read-only to its steps (qits-3510) -----------------------------

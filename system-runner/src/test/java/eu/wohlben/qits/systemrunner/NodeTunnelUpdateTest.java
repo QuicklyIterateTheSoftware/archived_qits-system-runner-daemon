@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
+import eu.wohlben.qits.runner.toolkit.testing.FakeDocker;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -135,6 +136,53 @@ class NodeTunnelUpdateTest {
   private static NodeTunnelUpdate.Answer served(byte[] body) {
     return new NodeTunnelUpdate.Answer(
         200, body, "\"" + NodeTunnelUpdate.sha256(body) + "\"", "2026.1119.150507");
+  }
+
+  /** qits-4383: a helper that may be between the swap and its check is never cut off. */
+  @Test
+  void onlyAHelperThatCannotBeSwappingIsALeftover() {
+    for (String gone :
+        List.of(
+            "created|[\"-c\",\"x\",\"sh\",\"install\",\"ab\"]",
+            "exited|[\"-c\",\"x\",\"sh\",\"tunnel-restore\"]\n",
+            "running|[\"-c\",\"x\",\"sh\",\"digest\"]\n",
+            "running|[\"-c\",\"x\",\"sh\",\"tunnel-read\"]")) {
+      assertTrue(NodeTunnelUpdate.leftover(gone), gone);
+    }
+    for (String atWork :
+        List.of(
+            "running|[\"-c\",\"digest\",\"sh\",\"install\",\"ab\"]",
+            "running|[\"-c\",\"x\",\"sh\",\"tunnel-install\",\"ab\"]",
+            "running|[\"-c\",\"x\",\"sh\",\"tunnel-restore\"]",
+            "removing|[\"-c\",\"x\",\"sh\",\"digest\"]",
+            "running",
+            "")) {
+      assertFalse(NodeTunnelUpdate.leftover(atWork), atWork);
+    }
+  }
+
+  @Test
+  @EnabledOnOs(OS.LINUX)
+  void aLeftoverUnderTheHelpersNameIsRemovedAndTheHelperRunsAgain() throws Exception {
+    FakeDocker docker = new FakeDocker(dir);
+    RunnerDocker runner =
+        new RunnerDocker(
+            SystemRunnerIdentity.IDENTITY, docker.binary(), java.time.Duration.ofSeconds(10));
+    String name = SystemRunnerIdentity.IDENTITY.nodeName("r1", NodeTunnelUpdate.PURPOSE);
+    docker.answerFor("run-rm", "tunnel-restore", 125, "",
+        "Conflict. The container name \"/" + name + "\" is already in use by container \"c1\".");
+    docker.answerFor("inspect", name, 0, "running|[\"sh\",\"install\",\"ab\"]\n", "");
+    NodeTunnelUpdate.help(
+        SystemRunnerIdentity.IDENTITY, "r1", runner, "img", "tunnel-restore", null);
+    assertTrue(docker.calls("rm").isEmpty(), docker.calls()::toString);
+    assertEquals(1, docker.calls("run").size());
+
+    docker.answerFor("inspect", name, 0, "created|[\"sh\",\"install\",\"ab\"]\n", "");
+    NodeTunnelUpdate.help(
+        SystemRunnerIdentity.IDENTITY, "r1", runner, "img", "tunnel-restore", null);
+    assertEquals(List.of(List.of("rm", "-f", name)), docker.calls("rm"));
+    assertEquals(3, docker.calls("run").size(), docker.calls()::toString);
+    assertEquals("run", docker.calls().getLast().getFirst(), "after the removal");
   }
 
   @Test

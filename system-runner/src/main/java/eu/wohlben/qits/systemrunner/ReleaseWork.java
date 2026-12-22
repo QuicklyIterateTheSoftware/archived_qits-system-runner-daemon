@@ -3,6 +3,7 @@ package eu.wohlben.qits.systemrunner;
 import eu.wohlben.qits.containers.driver.ContainersDriver;
 import eu.wohlben.qits.containers.driver.docker.DockerArgv;
 import eu.wohlben.qits.containers.driver.docker.HostRunArgv;
+import eu.wohlben.qits.containers.driver.docker.SwarmArgv;
 import eu.wohlben.qits.containers.driver.spec.HostRunSpec;
 import eu.wohlben.qits.runner.toolkit.RunnerDocker;
 import eu.wohlben.qits.runner.toolkit.RunnerIdentity;
@@ -107,6 +108,15 @@ final class ReleaseWork {
   private final Supplier<Optional<String>> ownImage;
   private volatile boolean active;
 
+  /** Why docker could not say whether a preparer ran here, or null: {@link #unsure}. */
+  private volatile String unsure;
+
+  /**
+   * The work keys whose directory a purge began to remove and nobody saw it done (qits-4383): half
+   * a checkout may be left there. Under the converge lock.
+   */
+  private final Set<String> halfRemoved = ConcurrentHashMap.newKeySet();
+
   /** Whether a preparer ran on this node: its release work volume was seen here (qits-3956). */
   private volatile boolean ran;
 
@@ -155,10 +165,11 @@ final class ReleaseWork {
    * replaced with a newer image now and then, and a volume made in that gap stayed plain for good:
    * the preparer never saw it, and refused every command of that request (qsyss-rr-47, qaged-rr-24
    * and qword-rr-18 on 2026-12-15 from 18:53Z). Only a node that never ran a preparer makes plain
-   * volumes, as before; so does one whose docker cannot say whether the release work volume is
-   * there, which is asked again next time.
+   * volumes, as before. One whose docker cannot say whether the release work volume is there makes
+   * none for now ({@link #unsure}, qits-4383) and is asked again next time.
    */
   boolean binds() {
+    unsure = null;
     if (active || ran) {
       return true;
     }
@@ -166,8 +177,14 @@ final class ReleaseWork {
       ran = TargetVolumes.exists(docker, volume());
       return ran;
     } catch (RuntimeException unknown) {
+      unsure = DockerSilence.in(unknown.getMessage()) ? unknown.getMessage() : null;
       return false;
     }
+  }
+
+  /** Why the last {@link #binds} was no answer; empty when it was one. */
+  Optional<String> unsure() {
+    return Optional.ofNullable(unsure);
   }
 
   /** Whether the directory of {@code workKey} is made, so a preparer command may enter it. */
@@ -212,14 +229,9 @@ final class ReleaseWork {
       return Optional.of(
           "docker did not say where " + volume() + " is: " + LeaseLauncher.brief(where.detail()));
     }
-    // qits-4383: a purge's helper that did not answer in time may still be deleting there. Its name
-    // is the key's own, so one from before a restart of the runner is found too.
-    RunnerDocker.Result stopped =
-        docker.run(DockerArgv.rm(docker.binary(), List.of(removerName(workKey))), deadline);
-    if (!stopped.ok() && (stopped.timedOut() || !TargetVolumes.absent(stopped.detail()))) {
-      return Optional.of(
-          "the helper that purged the release work directory " + workKey + " may still run: "
-              + LeaseLauncher.brief(stopped.detail()));
+    Optional<String> purging = purgeOver(image.get(), workKey, deadline);
+    if (purging.isPresent()) {
+      return purging;
     }
     RunnerDocker.Result made = docker.run(mkdirArgv(image.get(), workKey), deadline);
     if (!made.ok()) {
@@ -235,6 +247,74 @@ final class ReleaseWork {
     }
     madeKeys.add(workKey);
     LOG.infof("system-runner made the work volume %s, bound to %s/%s", name, volume(), workKey);
+    return Optional.empty();
+  }
+
+  /**
+   * Whether nothing of an earlier purge of {@code workKey} is left (qits-4383): no helper that still
+   * deletes in its directory, and no half of a checkout. A helper is found by what it mounts and
+   * the key it was given, so one of a runner before this one counts too, whatever its name; never a
+   * container with the lease label. One that runs is left to finish, one that does not is removed,
+   * and what a purge did not finish is removed here. Empty when all is over, else why not.
+   */
+  private Optional<String> purgeOver(String image, String workKey, Duration deadline) {
+    RunnerDocker.Result listed =
+        docker.run(
+            DockerArgv.ps(
+                docker.binary(),
+                true,
+                List.of(
+                    SwarmArgv.labelFilter(identity.ownerLabel(), targetId), "volume=" + volume()),
+                "{{.ID}}|{{.State}}|{{.Label \"" + identity.workLabel() + "\"}}"),
+            deadline);
+    if (!listed.ok()) {
+      return Optional.of(
+          "docker could not say whether " + workKey + " is still being purged: "
+              + LeaseLauncher.brief(listed.detail()));
+    }
+    for (String line : listed.stdout().lines().map(String::strip).toList()) {
+      String[] fields = line.split("\\|", -1);
+      if (fields.length != 3 || !fields[2].isBlank()) {
+        continue; // a lease's own container
+      }
+      String id = fields[0];
+      RunnerDocker.Result args =
+          docker.run(
+              DockerArgv.inspectTypeContainerFormat(docker.binary(), id, "{{json .Args}}"),
+              LeaseContainers.inspectDeadline(docker));
+      if (!args.ok()) {
+        if (!args.timedOut() && TargetVolumes.absent(args.detail())) {
+          continue;
+        }
+        return Optional.of(
+            "docker did not say what the helper " + id + " does in " + volume() + ": "
+                + LeaseLauncher.brief(args.detail()));
+      }
+      if (!args.stdout().contains("\"" + workKey + "\"") || !args.stdout().contains("rm -rf")) {
+        continue; // another request's, or no purge
+      }
+      halfRemoved.add(workKey);
+      if ("running".equals(fields[1])) {
+        return Optional.of(
+            "the helper " + id + " still purges the release work directory " + workKey);
+      }
+      RunnerDocker.Result gone =
+          docker.run(DockerArgv.rm(docker.binary(), List.of(id)), deadline);
+      if (!gone.ok() && (gone.timedOut() || !TargetVolumes.absent(gone.detail()))) {
+        return Optional.of(
+            "the helper that purged the release work directory " + workKey + " may still run: "
+                + LeaseLauncher.brief(gone.detail()));
+      }
+    }
+    if (halfRemoved.contains(workKey)) {
+      RunnerDocker.Result removed = docker.run(removeArgv(image, workKey), deadline);
+      if (!removed.ok()) {
+        return Optional.of(
+            "could not finish the purge of the release work directory " + workKey + ": "
+                + LeaseLauncher.brief(removed.detail()));
+      }
+      halfRemoved.remove(workKey);
+    }
     return Optional.empty();
   }
 
@@ -323,7 +403,7 @@ final class ReleaseWork {
    * The directory of {@code workKey} removed, after its purge removed its volume: first its bound
    * git volume (qits-3510), when there is one, then the directory. Nothing more when there is no
    * release work volume. Never throws; a failure is logged. A helper that does not answer in time
-   * goes on deleting, and {@link #ensure} removes it before the directory is made again.
+   * goes on deleting; {@link #ensure} makes the directory again only when the purge is over.
    */
   void remove(ContainersDriver driver, String workKey, Duration deadline) {
     removeGit(driver, workKey, deadline);
@@ -349,8 +429,10 @@ final class ReleaseWork {
   void remove(String workKey, Duration deadline) {
     madeKeys.remove(workKey);
     plain.remove(workKey);
+    halfRemoved.add(workKey);
     try {
       if (!TargetVolumes.exists(docker, volume())) {
+        halfRemoved.remove(workKey);
         return;
       }
       volumes.work(workKey); // the key must be one a name can hold
@@ -360,7 +442,9 @@ final class ReleaseWork {
         return;
       }
       RunnerDocker.Result gone = docker.run(removeArgv(image.get(), workKey), deadline);
-      if (!gone.ok()) {
+      if (gone.ok()) {
+        halfRemoved.remove(workKey);
+      } else {
         LOG.warnf(
             "system-runner could not remove the release work directory %s: %s",
             workKey, gone.detail());
