@@ -1946,6 +1946,119 @@ class EstateReconcileTest {
     awaitTrue(() -> domain.releaseWork().active());
   }
 
+  private static final String TOOLS_NEXT = REGISTRY + "build-images/ci-slot:2026.1222.1";
+
+  private static LeaseEntry nextPreparer(String memory, long generation) {
+    LeaseEntry p = preparer(L1, H2);
+    return new LeaseEntry(
+        L1,
+        SlotType.RELEASE,
+        DesiredState.RUNNING,
+        new LeaseSpec(TOOLS_NEXT, env(), "1001", p.spec().limits()),
+        H2,
+        null,
+        null,
+        0,
+        memory,
+        SystemRunnerProtocol.ROLE_PREPARER,
+        null,
+        null,
+        generation);
+  }
+
+  private void oldPreparerRuns() throws Exception {
+    seen(
+        L1,
+        "running",
+        0,
+        "RELEASE",
+        H1,
+        new TargetVolumes(IDENTITY, TARGET, ExternalVolumes.NONE)
+            .mountsHash(SlotPolicy.PREPARER, RELEASE_WORK));
+  }
+
+  private boolean stopped() throws Exception {
+    return has(docker.calls(), List.of("stop", lease(L1)));
+  }
+
+  /** qits-4734: every release request of a node stood still while a new image was pulled. */
+  @Test
+  void anOldPreparerRunsUntilTheNewImageIsHereAndNoCommandRunsInIt() throws Exception {
+    missing(TOOLS_NEXT);
+    docker.answerFor("pull", TOOLS_NEXT, 0, "", "");
+    docker.hang("pull+" + safe(TOOLS_NEXT), 3);
+    shrinkLook("runs e1 1073741824\nneed 1048576\ndone\n");
+    oldPreparerRuns();
+    estateThenAck(nextPreparer("2g", 5));
+    start();
+
+    awaitTrue(() -> pullsOf(TOOLS_NEXT) == 1);
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    awaitCall(calls -> calls.stream().anyMatch(c -> c.contains("update") && c.contains(lease(L1))));
+    assertFalse(stopped(), "it runs on while the image is pulled");
+
+    // the image is here, a command still runs
+    docker.answerFor("image-inspect", TOOLS_NEXT, 0, "sha256:next\n", "");
+    awaitTrue(
+        () ->
+            docker.calls("exec").stream()
+                .anyMatch(c -> c.contains(LeaseExecs.SHRINK) && c.contains(lease(L1))));
+    host.send(new Estate(List.of(nextPreparer("2g", 5)), List.of()));
+    long looks = docker.calls("exec").size();
+    host.send(new Estate(List.of(nextPreparer("2g", 5)), List.of()));
+    awaitTrue(() -> docker.calls("exec").size() > looks);
+    assertFalse(stopped(), "never under a command");
+    assertTrue(runsOf(lease(L1)).isEmpty());
+
+    // it ended
+    shrinkLook("need 1048576\ndone\n");
+    host.send(new Estate(List.of(nextPreparer("2g", 5)), List.of()));
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    assertTrue(stopped());
+    assertTrue(runOf(lease(L1)).contains(TOOLS_NEXT));
+    assertEquals(1, pullsOf(TOOLS_NEXT));
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.FAILED));
+  }
+
+  @Test
+  void aPullThatFailsLeavesTheOldPreparerRunning() throws Exception {
+    missing(TOOLS_NEXT);
+    docker.answerFor("pull", TOOLS_NEXT, 1, "", "Error response from daemon: manifest unknown");
+    shrinkLook("need 1048576\ndone\n");
+    oldPreparerRuns();
+    estateThenAck(nextPreparer(null, 0));
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      start();
+      awaitTrue(
+          () -> log.lines().stream().anyMatch(l -> l.startsWith("WARN") && l.contains("manifest unknown")));
+    }
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    assertFalse(stopped());
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.FAILED));
+  }
+
+  /** Nothing can run in a preparer that docker cannot look into, so it is not kept for good. */
+  @Test
+  void aPreparerThatCannotBeLookedIntoIsReplacedAfterAWhile() throws Exception {
+    docker.answerFor("exec", LeaseExecs.CGROUP, 1, "", "OCI runtime exec failed");
+    oldPreparerRuns();
+    estateThenAck(preparer(L1, H2));
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      start();
+      awaitTrue(
+          () -> log.lines().stream().anyMatch(l -> l.contains("old container: what runs in it")));
+    }
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    assertFalse(stopped());
+
+    clock.advance(LeaseLauncher.UNREAD_MAX.plusSeconds(1));
+    host.send(new Estate(List.of(preparer(L1, H2)), List.of()));
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    assertTrue(stopped());
+  }
+
   @Test
   void aPreparerCommandMayNameOnlyAWorkKeyTheEstateHoldsAndDoesNotPurge() throws Exception {
     host.script =

@@ -887,6 +887,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                   String leaseId, LeaseExecs.Look look, Runnable set) {
                 return execs.set(leaseId, look, set);
               }
+
+              @Override
+              public Optional<LeaseLauncher.ShrinkWait> whenIdle(
+                  String leaseId, String container, Runnable act) {
+                return execs.whenIdle(leaseId, container, act);
+              }
             },
             clock);
     this.nodeResolvers = new NodeResolvers(platformDns, nodeTunnel, clock);
@@ -2259,7 +2265,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
 
   /**
    * An unsolicited {@code exec-exited} push when a started command finishes; dropped if offline. A
-   * memory shrink that waited for the command is tried again.
+   * memory shrink that waited for the command is tried again, and a preparer that is to be replaced
+   * once nothing runs in it (qits-4734).
    */
   private void sendExecExited(String leaseId, ExecReport report) {
     RunnerSession current = session;
@@ -2272,6 +2279,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
       LOG.debugf("system-runner could not push exec-exited: %s", e.getMessage());
     }
     retryShrinksSoon();
+    if (launcher.kept(leaseId)) {
+      reconvergeSoon();
+    }
   }
 
   /** The latest estate's entry for {@code leaseId}, if it has one. */

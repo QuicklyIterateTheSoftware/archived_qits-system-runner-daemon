@@ -1487,6 +1487,41 @@ final class LeaseExecs {
   }
 
   /**
+   * {@code act} run while no command runs in {@code container} and none starts in it, else why not
+   * (qits-4734): by work when a command runs or starts, not so when the look failed. A START that
+   * comes meanwhile waits, as for a held shrink.
+   */
+  Optional<ShrinkWait> whenIdle(String leaseId, String container, Runnable act) {
+    Limit limit = limitOf(leaseId);
+    long starts = limit.starts.get();
+    if (limit.backedOff()) {
+      return Optional.of(new ShrinkWait("the last look into it timed out", false));
+    }
+    Found found = read(limit, leaseId, container);
+    if (found.unread() != null) {
+      return Optional.of(
+          new ShrinkWait("what runs in it could not be read: " + found.unread(), false));
+    }
+    if (!found.runs().isEmpty()) {
+      return Optional.of(
+          new ShrinkWait("exec " + found.runs().keySet().iterator().next() + " runs in it", true));
+    }
+    Lock lock = limit.lock.writeLock();
+    if (!lock.tryLock()) {
+      return Optional.of(new ShrinkWait("a command starts in it", true));
+    }
+    try {
+      if (limit.starts.get() != starts) {
+        return Optional.of(new ShrinkWait("a command started in it", true));
+      }
+      act.run();
+      return Optional.empty();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
    * One {@link #SHRINK} answer.
    *
    * @param unread why it could not be read, else null

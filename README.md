@@ -50,6 +50,9 @@ lease in it (`SystemRunnerDomain`, `LeaseLauncher`):
   exited lease is **never restarted** by the runner: its owner ends it.
 - **RUNNING, another spec hash** — stopped, the container removed (never its work volume), run
   again with the new spec.
+  The **release preparer** is replaced later: its old container runs on, and takes commands and
+  memory changes, until the new image is on the node and no command runs in it (qits-4734). A
+  failed pull leaves it running.
 - **ENDED** — stopped and removed; the work volume stays.
 - A lease container the estate no longer lists is stopped and removed — and nothing at all is
   removed before an estate has arrived on the current connection.

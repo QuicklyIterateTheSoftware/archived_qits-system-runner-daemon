@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -234,6 +235,12 @@ final class LeaseLauncher {
 
     /** Runs {@code set} when {@code look} still allows it, else answers why not. */
     Optional<ShrinkWait> set(String leaseId, LeaseExecs.Look look, Runnable set);
+
+    /**
+     * Runs {@code act} while no command runs in {@code container} and none starts, else answers
+     * why not (qits-4734).
+     */
+    Optional<ShrinkWait> whenIdle(String leaseId, String container, Runnable act);
   }
 
   private final ShrinkCheck shrinkCheck;
@@ -258,6 +265,18 @@ final class LeaseLauncher {
    * @param faults how often by something else than a running command
    */
   private record HeldShrink(Instant since, int tries, int faults, boolean warned) {}
+
+  /**
+   * How long a preparer that cannot be looked into is kept (qits-4734): nothing can run in one that
+   * is broken, so it is then replaced.
+   */
+  static final Duration UNREAD_MAX = Duration.ofMinutes(5);
+
+  /**
+   * The preparers that keep running although the estate names another spec (qits-4734), and since
+   * when each could not be looked into. Changed under the converge lock alone.
+   */
+  private final Map<String, Optional<Instant>> kept = new ConcurrentHashMap<>();
 
   /** Per lease, its smaller limit that waits. Changed under the converge lock alone. */
   private final Map<String, HeldShrink> heldShrinks = new ConcurrentHashMap<>();
@@ -383,6 +402,12 @@ final class LeaseLauncher {
     unstarted.keySet().retainAll(leaseIds);
     found.keySet().retainAll(leaseIds);
     replacing.retainAll(leaseIds);
+    kept.keySet().retainAll(leaseIds);
+  }
+
+  /** Whether the lease's old container still runs in the place of a new one (qits-4734). */
+  boolean kept(String leaseId) {
+    return kept.containsKey(leaseId);
   }
 
   /** Whether the lease's container is being replaced, so that its exit is not the lease's. */
@@ -532,6 +557,7 @@ final class LeaseLauncher {
         && mounts.equals(seen.get().mounts())
         && entry.generation() == seen.get().generation()) {
       LeaseContainers.Seen s = seen.get();
+      kept.remove(leaseId);
       if (!"created".equals(s.status())) {
         unstarted.remove(leaseId);
         found.remove(leaseId);
@@ -565,8 +591,28 @@ final class LeaseLauncher {
     if (seen.isPresent()) {
       // Another spec, or one never started: the container goes, its volume stays — the work lives
       // there, not here. A graceful stop first, because rm -f is a SIGKILL.
-      replacing.add(leaseId);
-      Optional<String> gone = stopAndRemove(driver, name, deadline);
+      Optional<String> gone;
+      if (policy.preparer()
+          && seen.get().running()
+          && !seen.get().goes()
+          && !replacing.contains(leaseId)) {
+        AtomicReference<Optional<String>> stopped = new AtomicReference<>();
+        if (keeps(
+            entry,
+            name,
+            session,
+            () -> {
+              replacing.add(leaseId);
+              stopped.set(stopAndRemove(driver, name, deadline));
+            })) {
+          resize(entry, seen.get(), name);
+          return Outcome.of(LeaseState.RUNNING);
+        }
+        gone = stopped.get();
+      } else {
+        replacing.add(leaseId);
+        gone = stopAndRemove(driver, name, deadline);
+      }
       if (gone.isPresent()) {
         // whatever docker's words: it is still there, and may run
         return silent(leaseId, gone.get(), seen.get().stopped());
@@ -587,8 +633,49 @@ final class LeaseLauncher {
     return create(entry, policy, name, workVolume, mounts, session);
   }
 
+  /**
+   * Whether the preparer's old container keeps running for now (qits-4734), else {@code replace} was
+   * run. Every release request of the node needs it, so it goes only once the new image is here —
+   * gigabytes, minutes on a slow line — and no command runs in it. A pull that fails is tried again
+   * from a later estate, as {@link ImagePulls} says.
+   */
+  private boolean keeps(LeaseEntry entry, String name, RunnerSession session, Runnable replace) {
+    String leaseId = entry.leaseId();
+    String image = entry.spec().image();
+    boolean first = !kept.containsKey(leaseId);
+    Optional<Outcome> waits = awaitingImages(leaseId, image, null, session);
+    if (waits.isPresent()) {
+      kept.put(leaseId, Optional.empty());
+      if (waits.get().failed()) {
+        LOG.warnf("system-runner keeps lease %s's old container: %s", leaseId, waits.get().detail());
+      } else if (first) {
+        LOG.infof(
+            "system-runner keeps lease %s's old container until %s is pulled", leaseId, image);
+      }
+      return true;
+    }
+    Optional<ShrinkWait> busy = shrinkCheck.whenIdle(leaseId, name, replace);
+    if (busy.isEmpty()) {
+      return false;
+    }
+    Instant now = clock.instant();
+    Instant unread =
+        busy.get().byWork() ? null : kept.getOrDefault(leaseId, Optional.empty()).orElse(now);
+    if (unread != null && !now.isBefore(unread.plus(UNREAD_MAX))) {
+      LOG.warnf("system-runner replaces lease %s's container: %s", leaseId, busy.get().why());
+      replace.run();
+      return false;
+    }
+    kept.put(leaseId, Optional.ofNullable(unread));
+    if (first) {
+      LOG.infof("system-runner keeps lease %s's old container: %s", leaseId, busy.get().why());
+    }
+    return true;
+  }
+
   /** Forgets what was kept of a lease's container that is gone. */
   private void removed(String leaseId) {
+    kept.remove(leaseId);
     appliedMemory.remove(leaseId);
     heldShrinks.remove(leaseId);
     unstarted.remove(leaseId);
