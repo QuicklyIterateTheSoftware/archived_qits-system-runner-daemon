@@ -241,6 +241,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final ReleaseWork releaseWork;
   private final LeaseExecs execs;
 
+  /** The log of slow docker calls (qits-4386). */
+  private final SlowDockerCalls slowCalls;
+
   /** The build plane under the environment's settings alone: what every {@code Ack} merges over. */
   private final BuildPlane basePlane;
 
@@ -805,6 +808,9 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
                   BuildPlane plane = buildPlane;
                   return plane == null ? null : plane.registryToml();
                 });
+    this.slowCalls =
+        new SlowDockerCalls(
+            docker.binary(), execs::watches, SlowDockerCalls.SLOW, SlowDockerCalls.EVERY);
     this.mirrorWork = daemonPool("system-runner-mirror", 1);
     this.shrinkWork = daemonPool("system-runner-shrink", 1);
     RunnerDocker probeDocker =
@@ -1666,6 +1672,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     nodeTunnelUpdate.close();
     udpConntrack.close();
     execs.close();
+    slowCalls.close();
     signIns.stopAll("the runner stops");
     synchronized (timer) {
       if (tick != null) {

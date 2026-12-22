@@ -686,6 +686,44 @@ class MemorySamplerTest {
     assertEquals(1.7, sampler.node().cpuLoad1());
   }
 
+  // ---- pressure (qits-4386) ----------------------------------------------------------------------
+
+  private static String psi(String some10, String full60) {
+    return "some avg10=" + some10 + " avg60=7.20 avg300=9.29 total=1\n"
+        + "full avg10=0.55 avg60=" + full60 + " avg300=5.90 total=2\n";
+  }
+
+  @Test
+  void thePressuresAreTheNodesOwnElseTheHostsAndNoneWhereTheKernelHasNone() throws IOException {
+    Path proc = Files.createDirectories(tmp.resolve("proc"));
+    Path node = Files.createDirectories(tmp.resolve("node"));
+    MemorySampler sampler = new MemorySampler(new CgroupSettings(node, proc.resolve("vmstat")));
+    sampler.sample(List.of());
+    assertNull(sampler.node(), "no pressure, no figure");
+
+    Path host = Files.createDirectories(proc.resolve("pressure"));
+    Files.writeString(host.resolve("cpu"), psi("12.34", "0.00"));
+    Files.writeString(host.resolve("io"), psi("1.00", "37.04"));
+    sampler.sample(List.of());
+    assertEquals(12.3, sampler.node().cpuPressureSomeAvg10());
+    assertEquals(37.0, sampler.node().ioPressureFullAvg60());
+
+    // the node's own cgroup: the host's file counts disks this node does not use
+    Files.writeString(node.resolve("cpu.pressure"), psi("40.00", "0.00"));
+    Files.writeString(node.resolve("io.pressure"), psi("1.00", "4.40"));
+    sampler.sample(List.of());
+    assertEquals(40.0, sampler.node().cpuPressureSomeAvg10());
+    assertEquals(4.4, sampler.node().ioPressureFullAvg60());
+
+    Files.writeString(node.resolve("io.pressure"), psi("1.00", "9.30"));
+    sampler.sample(List.of());
+    assertEquals(4.4, sampler.node().ioPressureFullAvg60(), "4.9 more is not worth a frame");
+    Files.writeString(node.resolve("io.pressure"), psi("1.00", "x"));
+    Files.delete(host.resolve("io"));
+    sampler.sample(List.of());
+    assertNull(sampler.node().ioPressureFullAvg60(), "malformed is none");
+  }
+
   // ---- helpers -----------------------------------------------------------------------------------
 
   private MemorySampler sampler() {

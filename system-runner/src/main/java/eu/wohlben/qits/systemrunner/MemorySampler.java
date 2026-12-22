@@ -98,6 +98,9 @@ final class MemorySampler {
   /** The reported load moves only by this much or more. */
   static final double LOAD_STEP = 0.5;
 
+  /** A reported pressure moves only by this many points or more (qits-4386). */
+  static final double PRESSURE_STEP = 5;
+
   /** How deep below the root the fallback search looks for a lease's cgroup. */
   static final int SEARCH_DEPTH = 3;
 
@@ -119,6 +122,8 @@ final class MemorySampler {
   private final Path pressureMemory;
   private final Path cpuOnline;
   private final Path loadavg;
+  private final Path pressureCpu;
+  private final Path pressureIo;
   private final IntSupplier processors;
   private final Map<String, Sample> samples = new HashMap<>();
 
@@ -182,6 +187,8 @@ final class MemorySampler {
     this.pressureMemory = settings.pressureMemory();
     this.cpuOnline = settings.cpuOnline();
     this.loadavg = settings.loadavg();
+    this.pressureCpu = settings.pressure("cpu");
+    this.pressureIo = settings.pressure("io");
     this.processors = () -> Runtime.getRuntime().availableProcessors();
     this.builderMemoryBytes = builderMemoryBytes;
     this.builderConcurrentBuilds = builderConcurrentBuilds;
@@ -302,7 +309,9 @@ final class MemorySampler {
             node.swapFreeBytes(),
             node.memoryPressureFullAvg300(),
             node.cpuCount(),
-            node.cpuLoad1());
+            node.cpuLoad1(),
+            node.cpuPressureSomeAvg10(),
+            node.ioPressureFullAvg60());
   }
 
   /**
@@ -445,10 +454,15 @@ final class MemorySampler {
    * is the first or differs from the reported one by {@link #LOAD_STEP} or more.
    */
   static Double coarseLoad(Double reported, Double read) {
+    return coarse(reported, read, LOAD_STEP);
+  }
+
+  /** {@link #coarseLoad} with another step. */
+  private static Double coarse(Double reported, Double read, double step) {
     if (read == null) {
       return null;
     }
-    if (reported == null || Math.abs(read - reported) >= LOAD_STEP) {
+    if (reported == null || Math.abs(read - reported) >= step) {
       return Math.round(read * 10) / 10.0;
     }
     return reported;
@@ -493,6 +507,16 @@ final class MemorySampler {
     Integer cpuCount = cpuCount(cpuOnline, processors);
     Double cpuLoad1 =
         coarseLoad(node == null ? null : node.cpuLoad1(), CgroupMemory.load1(loadavg));
+    Double cpuPressure =
+        coarse(
+            node == null ? null : node.cpuPressureSomeAvg10(),
+            pressure("cpu.pressure", pressureCpu, "some", "avg10"),
+            PRESSURE_STEP);
+    Double ioPressure =
+        coarse(
+            node == null ? null : node.ioPressureFullAvg60(),
+            pressure("io.pressure", pressureIo, "full", "avg60"),
+            PRESSURE_STEP);
     Long builderMemoryBytes = this.builderMemoryBytes;
     Integer builderConcurrentBuilds = this.builderConcurrentBuilds;
     BuildkitSettings.Budget now = budget == null ? null : budget.get();
@@ -513,7 +537,9 @@ final class MemorySampler {
         && swapFree == null
         && pressure == null
         && cpuCount == null
-        && cpuLoad1 == null) {
+        && cpuLoad1 == null
+        && cpuPressure == null
+        && ioPressure == null) {
       return null;
     }
     return new NodeMemory(
@@ -528,7 +554,18 @@ final class MemorySampler {
         swapFree,
         pressure,
         cpuCount,
-        cpuLoad1);
+        cpuLoad1,
+        cpuPressure,
+        ioPressure);
+  }
+
+  /**
+   * A pressure of the node (qits-4386): its own cgroup's file, else the host's. Inside an LXC the
+   * host's also counts what waits for disks the node does not use.
+   */
+  private Double pressure(String own, Path host, String line, String window) {
+    Double read = CgroupMemory.pressure(root.resolve(own), line, window);
+    return read != null ? read : CgroupMemory.pressure(host, line, window);
   }
 
   /** Where the container's cgroup is: the driver's path, else a bounded search; null when absent. */

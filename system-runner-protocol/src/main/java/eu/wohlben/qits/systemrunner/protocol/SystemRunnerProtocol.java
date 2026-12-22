@@ -326,6 +326,11 @@ public final class SystemRunnerProtocol {
     // inventory, qits-3958: the node's online CPUs and 1-minute load, appended last as well
     public static final String CPU_COUNT = "cpuCount";
     public static final String CPU_LOAD1 = "cpuLoad1";
+
+    /** The node's CPU and disk pressure (qits-4386), each left out when null. */
+    public static final String CPU_PRESSURE_SOME_AVG10 = "cpuPressureSomeAvg10";
+
+    public static final String IO_PRESSURE_FULL_AVG60 = "ioPressureFullAvg60";
     // usage, qits-3963 (CPU_COUNT, MEMORY_TOTAL_BYTES and MEMORY_AVAILABLE_BYTES above)
     public static final String CPU_BUSY_PERCENT = "cpuBusyPercent";
     public static final String DISK_TOTAL_BYTES = "diskTotalBytes";

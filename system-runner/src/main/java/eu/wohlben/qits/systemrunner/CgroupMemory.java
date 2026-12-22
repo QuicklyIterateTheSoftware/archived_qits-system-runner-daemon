@@ -125,18 +125,26 @@ final class CgroupMemory {
    * exist), the {@code full} line is missing, or the value is malformed.
    */
   static Double pressureFullAvg300(Path pressureMemory) {
-    String text = read(pressureMemory);
+    return pressure(pressureMemory, "full", "avg300");
+  }
+
+  /**
+   * One value of a PSI file (qits-4386): {@code line} is {@code some} or {@code full}, {@code
+   * window} is {@code avg10}, {@code avg60} or {@code avg300}. Null as {@link #pressureFullAvg300}.
+   */
+  static Double pressure(Path file, String line, String window) {
+    String text = read(file);
     if (text == null) {
       return null;
     }
-    for (String line : text.split("\n")) {
-      String stripped = line.strip();
-      if (!stripped.startsWith("full")) {
+    for (String candidate : text.split("\n")) {
+      String[] parts = candidate.strip().split("\\s+");
+      if (!parts[0].equals(line)) {
         continue;
       }
-      for (String part : stripped.split("\\s+")) {
-        if (part.startsWith("avg300=")) {
-          return parseDouble(part.substring("avg300=".length()));
+      for (String part : parts) {
+        if (part.startsWith(window + "=")) {
+          return parseDouble(part.substring(window.length() + 1));
         }
       }
       return null;

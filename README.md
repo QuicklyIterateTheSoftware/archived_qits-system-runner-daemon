@@ -203,11 +203,20 @@ read-only); without it every cgroup-derived fact is null, never an error.
   report the HOST's figures, since neither file is namespaced by the kernel, which is exactly what
   this is for. Then `node.cpuCount` (qits-3958: the CPUs in `/sys/devices/system/cpu/online`, else
   the JVM's count) and `node.cpuLoad1` (`/proc/loadavg`'s first field, the host's), which release
-  admission counts CPU by.
+  admission counts CPU by. Last `node.cpuPressureSomeAvg10` and `node.ioPressureFullAvg60` (qits-4386:
+  percent of the time in which some process waited for a CPU, and in which all of them waited for a
+  disk): the node's own cgroup's `cpu.pressure` and `io.pressure`, else `/proc/pressure`, which in an
+  LXC also counts disks the node does not use. The load counts both kinds of waiting. Left out where
+  the kernel has no PSI.
 
 A change in any OOM counter sends an `inventory`; the peak does not, until it grew by 64 MiB from
 the value last reported — so a growing lease costs one frame per 64 MiB, not one per look. The load
-is rounded to one decimal and moves only by 0.5 or more, for the same reason.
+is rounded to one decimal and moves only by 0.5 or more, for the same reason, and the CPU and disk
+pressures by 5 points or more.
+
+Every docker call of the runner that took over 5 s is logged once, when it is over: `docker run took
+47 s`, with its verb and no argument (`SlowDockerCalls`). Event streams and the watchers of running
+commands are not.
 
 ### Docker events and kernel lines
 
@@ -797,8 +806,8 @@ the running leases by their label.
 | the node mirror's artifacts cache | volume `qits-system-runner-mirror-artifacts-<id8>` at `/var/lib/qits-mirror-node-artifacts` while artifacts is on, kept when the option goes off; removed by an artifacts reset (qits-3004) | `qits.system.runner.mirror=artifacts` |
 | the node mirror's image cache | volume `qits-system-runner-mirror-images-<id8>` at `/var/lib/qits-mirror-node-images` while images is on, kept when the option goes off; removed by an images reset (qits-3005) | `qits.system.runner.mirror=images` |
 | the git routing volume | `qits-system-runner-node-git-<id8>`, created at the `Ack` with the other node volumes, holding `gitconfig` and `artifacts.env` (qits-3004); every WORKSPACE and DESK lease mounts it at `/run/qits-node` | `qits.system.runner=<id>` |
-| the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image) | none — a teardown item |
-| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`) | none — a teardown item |
+| the routing file's writer | container `qits-system-runner-node-git-write-<id8>` (`--rm`, `--network none`, the runner's own image); `-<n>` after it while one that timed out may be left (qits-4386) | none — a teardown item |
+| the mirror's reachability probe | container `qits-system-runner-mirror-probe-<id8>` (`--rm`, on the lease network, the runner's own image, `wget`); `-<n>` as the writer | none — a teardown item |
 
 Never `qits-buildkitd` or `qits-buildkitd-state`: those are qits-containers' platform builder and
 its volume, on the same docker on the platform host. No build-plane name is configurable.
@@ -1092,7 +1101,7 @@ frames are this repository's (`SystemRunnerCodec`).
                        node?{nodeOomKills?, kernelOomKills?, memoryMaxBytes?, memoryTotalBytes?,
                              builderMemoryBytes?, builderConcurrentBuilds?, memoryAvailableBytes?,
                              swapTotalBytes?, swapFreeBytes?, memoryPressureFullAvg300?,
-                             cpuCount?, cpuLoad1?}}
+                             cpuCount?, cpuLoad1?, cpuPressureSomeAvg10?, ioPressureFullAvg60?}}
     probeLogin → loginState{claude, kimi, checkedAt, volume}                (PRESENT|ABSENT|UNKNOWN)
     healthCheck{requestId} → healthChecked{ok, detail, requestId, checks:[{name, ok, detail, data}]}
     signIn{signInId, harness} → signInProgress{signInId, harness, state, url, userCode, detail} …

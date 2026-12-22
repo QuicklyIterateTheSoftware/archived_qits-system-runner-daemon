@@ -1755,6 +1755,11 @@ final class LeaseExecs {
             });
   }
 
+  /** Whether {@code pid} is a watcher's docker call, open for as long as its command runs. */
+  boolean watches(long pid) {
+    return watchers.values().stream().anyMatch(process -> process.pid() == pid);
+  }
+
   /** Stop every in-flight exec watcher; called on runner shutdown/rollover. */
   void close() {
     closed = true;

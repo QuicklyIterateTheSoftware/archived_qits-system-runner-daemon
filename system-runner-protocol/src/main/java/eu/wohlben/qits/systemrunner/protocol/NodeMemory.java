@@ -50,6 +50,12 @@ package eu.wohlben.qits.systemrunner.protocol;
  *     namespaced, qits-3958), rounded to one decimal; it moves only by 0.5 or more, so a node's
  *     load does not cost a frame every look. Null when unreadable. Appended last, additive on the
  *     wire like the rest.
+ * @param cpuPressureSomeAvg10 the share of the last 10 s, 0–100, in which some process of the node
+ *     waited for a CPU (PSI, {@code cpu}'s {@code some avg10}, qits-4386). Unlike the load it does
+ *     not count processes that wait for a disk. One decimal, and it moves only by 5 or more. Null
+ *     where the kernel has no PSI. Appended last, additive on the wire like the rest
+ * @param ioPressureFullAvg60 the share of the last 60 s, 0–100, in which every process of the node
+ *     that had work waited for a disk (PSI, {@code io}'s {@code full avg60}, qits-4386), as above
  */
 public record NodeMemory(
     Long nodeOomKills,
@@ -63,7 +69,40 @@ public record NodeMemory(
     Long swapFreeBytes,
     Double memoryPressureFullAvg300,
     Integer cpuCount,
-    Double cpuLoad1) {
+    Double cpuLoad1,
+    Double cpuPressureSomeAvg10,
+    Double ioPressureFullAvg60) {
+
+  /** The facts of a runner older than qits-4386: no CPU or disk pressure. */
+  public NodeMemory(
+      Long nodeOomKills,
+      Long kernelOomKills,
+      Long memoryMaxBytes,
+      Long memoryTotalBytes,
+      Long builderMemoryBytes,
+      Integer builderConcurrentBuilds,
+      Long memoryAvailableBytes,
+      Long swapTotalBytes,
+      Long swapFreeBytes,
+      Double memoryPressureFullAvg300,
+      Integer cpuCount,
+      Double cpuLoad1) {
+    this(
+        nodeOomKills,
+        kernelOomKills,
+        memoryMaxBytes,
+        memoryTotalBytes,
+        builderMemoryBytes,
+        builderConcurrentBuilds,
+        memoryAvailableBytes,
+        swapTotalBytes,
+        swapFreeBytes,
+        memoryPressureFullAvg300,
+        cpuCount,
+        cpuLoad1,
+        null,
+        null);
+  }
 
   /** The facts of a runner older than qits-3958: no CPU count or load. */
   public NodeMemory(

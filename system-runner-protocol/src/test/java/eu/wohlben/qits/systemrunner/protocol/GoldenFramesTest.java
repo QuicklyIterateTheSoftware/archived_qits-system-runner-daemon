@@ -341,7 +341,9 @@ class GoldenFramesTest {
                 7L << 30,
                 0.25,
                 16,
-                3.5)));
+                3.5,
+                1.5,
+                37.0)));
     c.put(
         "inventory-image-build-digest",
         new Inventory(

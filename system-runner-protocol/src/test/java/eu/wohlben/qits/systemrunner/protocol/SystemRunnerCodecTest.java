@@ -1837,6 +1837,14 @@ class SystemRunnerCodecTest {
     assertEquals(
         new NodeMemory(null, null, null, null, null, null, null, null, null, null, 24, 3.0),
         ((Inventory) CODEC.decode(old)).node());
+    // qits-4386: the pressures likewise; a node without them (above) reads as null.
+    assertNull(((Inventory) CODEC.decode(old)).node().cpuPressureSomeAvg10());
+    assertNull(((Inventory) CODEC.decode(old)).node().ioPressureFullAvg60());
+    old.put("node", Map.of("cpuPressureSomeAvg10", 0.5, "ioPressureFullAvg60", 37));
+    assertEquals(
+        new NodeMemory(
+            null, null, null, null, null, null, null, null, null, null, null, null, 0.5, 37.0),
+        ((Inventory) CODEC.decode(old)).node());
   }
 
   @Test

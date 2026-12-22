@@ -71,7 +71,12 @@ record CgroupSettings(Path hostCgroup, Path vmstat, Path cpuOnline) {
    * {@code /proc/pressure} is not namespaced.
    */
   Path pressureMemory() {
-    return vmstat.resolveSibling("pressure").resolve("memory");
+    return pressure("memory");
+  }
+
+  /** The physical host's PSI file of {@code resource}: {@code memory}, {@code cpu} or {@code io}. */
+  Path pressure(String resource) {
+    return vmstat.resolveSibling("pressure").resolve(resource);
   }
 
   /**
