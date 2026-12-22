@@ -1,0 +1,1 @@
+{"type":"estate","leases":[],"purges":["qits-system-runner-work-ws-42-7b0e1c2d","qits-workspaces-runner-ws-42-1a2b3c4d"],"warmImages":["registry.qits.example/qits/workspace:2026.1222.33227"],"workVolumes":["ws-7"],"hostCleanup":"NODE"}

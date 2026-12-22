@@ -1,0 +1,1 @@
+{"type":"docker","requestId":"6f1e2d3c-4b5a-4968-8776-655443322110","op":"GC_BUILD_CACHE","name":null,"tail":null,"since":null,"argv":null,"timeoutSeconds":null,"gc":"{\"dryRun\":false,\"keepStorageBytes\":10000000000,\"builderKeepStorageBytes\":20000000000}"}

@@ -1,0 +1,1 @@
+{"type":"inventory","leases":[{"leaseId":"3f405162-7c8d-4e9f-a0b1-c2d3e4f5a6b7","state":"EXITED","specHash":"sha256:ccc","exitCode":0,"detail":null,"oomKilled":false,"digest":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}],"volumes":[],"node":{"kernelOomKills":297}}

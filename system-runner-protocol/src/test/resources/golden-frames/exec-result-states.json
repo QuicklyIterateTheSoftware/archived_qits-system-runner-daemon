@@ -1,0 +1,1 @@
+{"type":"exec-result","requestId":"6f1e2d3c-4b5a-4968-8776-655443322110","status":"OK","detail":null,"text":"","offset":null,"more":false,"execs":[{"execId":"e1","state":"RUNNING","exitCode":null,"oomKilled":null,"detail":null},{"execId":"e2","state":"EXITED","exitCode":137,"oomKilled":true,"detail":"killed by the OOM killer"}]}

@@ -235,6 +235,9 @@ new case from it. Test names are sentences describing the behaviour.
 2. `SystemRunnerProtocol.Type`/`Field` constants — never a bare string at a call site.
 3. Encode and decode arms in `SystemRunnerCodec`, the round-trip list and the golden spelling in
    `SystemRunnerCodecTest`.
+   A frame or a variant worth pinning goes into `GoldenFramesTest`'s catalog too: rerun it with
+   `-Dgolden.update=true` and copy `src/test/resources/golden-frames/` to qits-system-golib's
+   `protocol/goldenframes/frames/` — the two copies must stay identical (qits-4294).
 4. Bump `SystemRunnerProtocol.CAPABILITY_VERSION` only if a peer must branch on it.
 5. **Release this repository, then the maintenance bump moves the pin in qits-system-service.**
 

@@ -1,0 +1,1 @@
+{"type":"hello","runnerVersion":"2026.1222.33227","capabilityVersion":1,"slots":0,"capabilities":{"docker":false,"arch":"arm64","os":"linux","labels":{},"slots":0,"engineId":null,"hostname":null,"credentialVolume":null,"buildkit":false,"releaseIsolation":false,"kvm":false}}

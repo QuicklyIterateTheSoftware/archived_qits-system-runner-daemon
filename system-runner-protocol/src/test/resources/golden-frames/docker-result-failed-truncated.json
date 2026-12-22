@@ -1,0 +1,1 @@
+{"type":"docker-result","requestId":"6f1e2d3c-4b5a-4968-8776-655443322110","status":"FAILED","body":"line 1\nline 2\n","truncated":true,"exitCode":1,"stderr":"boom\n"}

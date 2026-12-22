@@ -1,0 +1,1 @@
+{"type":"exec","requestId":"6f1e2d3c-4b5a-4968-8776-655443322110","op":"START","leaseId":"0f3c2b1a-9e8d-4c7b-a6f5-e4d3c2b1a098","execId":"e1","argv":["bash","-c","./mvnw -B verify"],"env":{"MAVEN_OPTS":"-Xmx2g","QITS_TOKEN":"qits_tok_X"},"workdir":"/work/rel-qrels-rr-1","offset":null,"workVolume":"rel-qrels-rr-1","secretEnv":true,"execIds":null,"secretFiles":true}
