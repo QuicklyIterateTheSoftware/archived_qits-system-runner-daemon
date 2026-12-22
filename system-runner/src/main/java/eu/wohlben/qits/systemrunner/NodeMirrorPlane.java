@@ -475,6 +475,10 @@ final class NodeMirrorPlane {
   private static final class Reach {
     final String what;
     volatile String reachedFor;
+
+    /** The last build and gateway it was reached for, kept while the mirror is unhealthy. */
+    String provenFor;
+
     volatile boolean unreachable;
 
     Reach(String what) {
@@ -492,6 +496,18 @@ final class NodeMirrorPlane {
 
   /** The artifacts part, from the lease network: {@value #READY_ARTIFACTS}. */
   private final Reach artifactsReach = new Reach("artifacts");
+
+  /** A helper container that may be left: the file it writes, or null, and the tries to remove it. */
+  private record Left(RoutingFile file, int looks) {}
+
+  /**
+   * The helper containers a docker call that timed out may have left, by name (qits-4386). Their
+   * names are taken, so the next helper gets another one.
+   */
+  private final Map<String, Left> leftHelpers = new java.util.concurrent.ConcurrentHashMap<>();
+
+  /** How many looks try to remove a left helper: docker may still be making it at the first. */
+  private static final int LEFT_HELPER_LOOKS = 3;
 
   /** What this process last wrote to the routing file; null until the first write. */
   private volatile String written;
@@ -711,10 +727,61 @@ final class NodeMirrorPlane {
    * have been cut off — in the order the decommission removes them: containers first.
    */
   List<TeardownItem> teardownContainers() {
-    return List.of(
-        new TeardownItem(TeardownItem.Type.CONTAINER, container),
-        new TeardownItem(TeardownItem.Type.CONTAINER, writer),
-        new TeardownItem(TeardownItem.Type.CONTAINER, prober));
+    List<TeardownItem> items = new java.util.ArrayList<>();
+    for (String name : List.of(container, writer, prober)) {
+      items.add(new TeardownItem(TeardownItem.Type.CONTAINER, name));
+    }
+    leftHelpers.keySet().stream()
+        .filter(name -> !name.equals(writer) && !name.equals(prober))
+        .forEach(name -> items.add(new TeardownItem(TeardownItem.Type.CONTAINER, name)));
+    return List.copyOf(items);
+  }
+
+  /**
+   * One run of a helper, {@code argv} of its container's name: {@code base}, or another name while
+   * a container under that one may be left (qits-4386). One that timed out, or whose name was taken
+   * by an earlier process, is removed by {@link #removeLeftHelpers} and never waited for. {@code
+   * file} is what it writes, or null.
+   */
+  private RunnerDocker.Result help(
+      String base,
+      RoutingFile file,
+      java.util.function.Function<String, List<String>> argv) {
+    String name = leftHelpers.containsKey(base) ? base + "-" + System.nanoTime() : base;
+    RunnerDocker.Result ran = docker.run(argv.apply(name));
+    if (!ran.timedOut() && !ran.ok() && ran.detail().contains("is already in use")) {
+      leftHelpers.put(name, new Left(file, 0));
+      name = base + "-" + System.nanoTime();
+      ran = docker.run(argv.apply(name));
+    }
+    if (ran.timedOut()) {
+      leftHelpers.put(name, new Left(file, 0));
+    }
+    return ran;
+  }
+
+  /**
+   * The left helpers removed, after the routing. A left writer may have written its old content
+   * over a newer one before it went, so its file is written again at the next look.
+   */
+  private void removeLeftHelpers() {
+    for (Map.Entry<String, Left> left : leftHelpers.entrySet()) {
+      String name = left.getKey();
+      RunnerDocker.Result gone = docker.run(DockerArgv.rm(docker.binary(), List.of(name)));
+      if (gone.timedOut()) {
+        return; // docker is slow: the next look tries again
+      }
+      if (gone.ok() || left.getValue().looks() + 1 >= LEFT_HELPER_LOOKS) {
+        leftHelpers.remove(name);
+        if (left.getValue().file() == GIT_ROUTING) {
+          written = null;
+        } else if (left.getValue().file() == ARTIFACTS_ROUTING) {
+          writtenArtifacts = null;
+        }
+      } else {
+        leftHelpers.put(name, new Left(left.getValue().file(), left.getValue().looks() + 1));
+      }
+    }
   }
 
   /**
@@ -759,6 +826,7 @@ final class NodeMirrorPlane {
     } catch (RuntimeException e) {
       LOG.warnf("system-runner could not write its node's routing: %s", e.getMessage());
     }
+    removeLeftHelpers();
   }
 
   // --- the reset (qits-3021) ---------------------------------------------------------------------
@@ -1619,10 +1687,23 @@ final class NodeMirrorPlane {
       return false;
     }
     String url = "http://" + now.gateway() + ":" + PORT + path;
-    RunnerDocker.Result probed = docker.run(probeArgv(image.get(), network, url));
-    if (!probed.ok() && String.valueOf(probed.detail()).contains("is already in use")) {
-      docker.run(DockerArgv.rm(docker.binary(), List.of(prober)));
-      probed = docker.run(probeArgv(image.get(), network, url));
+    RunnerDocker.Result probed =
+        help(prober, null, name -> probeArgv(name, image.get(), network, url));
+    if (probed.timedOut()) {
+      // qits-4386: docker did not run the probe, which says nothing about the mirror. Healthy, and
+      // reached before as this build at this address, it is taken as reached; else it is asked again.
+      boolean proven = key.equals(reach.provenFor);
+      LOG.warnf(
+          "system-runner does not know whether its healthy node mirror's %s is reachable from %s,"
+              + " %s: %s",
+          reach.what,
+          network,
+          proven ? "and goes on as it was reached before" : "and asks again",
+          LeaseLauncher.brief(probed.detail()));
+      if (proven) {
+        reach.reachedFor = key;
+      }
+      return proven;
     }
     if (!probed.ok()) {
       if (!reach.unreachable) {
@@ -1638,6 +1719,7 @@ final class NodeMirrorPlane {
     }
     reach.unreachable = false;
     reach.reachedFor = key;
+    reach.provenFor = key;
     return true;
   }
 
@@ -1645,11 +1727,11 @@ final class NodeMirrorPlane {
    * {@code docker run --rm --name <prober> --network <network> --entrypoint wget <image> -q -O
    * /dev/null -T 5 <url>}.
    */
-  List<String> probeArgv(String image, String network, String url) {
+  List<String> probeArgv(String name, String image, String network, String url) {
     return HostRunArgv.render(
         docker.binary(),
         HostRunSpec.removed(image)
-            .name(prober)
+            .name(name)
             .network(network)
             .entrypoint("wget")
             .args("-q", "-O", "/dev/null", "-T", String.valueOf(PROBE_TIMEOUT_SECONDS), url)
@@ -1664,6 +1746,11 @@ final class NodeMirrorPlane {
     Desired now = built;
     Mirror seen =
         config.any() && refusal(config).isEmpty() && now != null ? mirror() : null;
+    if (seen != null && seen.presence() == BuildPlane.Presence.UNKNOWN) {
+      // qits-4386: docker did not answer, which says nothing about the mirror: the routing stays
+      LOG.warnf("system-runner does not know how its node mirror is: %s", seen.detail());
+      return;
+    }
     boolean serving = serving(config, now, seen);
     String git = desiredRouting(config, now, serving);
     String artifacts = desiredArtifacts(config, now, serving);
@@ -1699,11 +1786,7 @@ final class NodeMirrorPlane {
     if (image.isEmpty()) {
       return;
     }
-    RunnerDocker.Result opened = docker.run(openerArgv(image.get()));
-    if (!opened.ok() && String.valueOf(opened.detail()).contains("is already in use")) {
-      docker.run(DockerArgv.rm(docker.binary(), List.of(writer)));
-      opened = docker.run(openerArgv(image.get()));
-    }
+    RunnerDocker.Result opened = help(writer, null, name -> openerArgv(name, image.get()));
     if (!opened.ok()) {
       LOG.warnf(
           "system-runner could not make %s readable for its release leases, so their checkouts"
@@ -1720,11 +1803,11 @@ final class NodeMirrorPlane {
    * {@code docker run --rm --name <writer> --network none -v <state>:/state --entrypoint /bin/sh
    * <image> -c <OPEN_SCRIPT> qits-node-git-open}.
    */
-  List<String> openerArgv(String image) {
+  List<String> openerArgv(String name, String image) {
     return HostRunArgv.render(
         docker.binary(),
         HostRunSpec.removed(image)
-            .name(writer)
+            .name(name)
             .network("none")
             .volume(stateVolume + ":" + OPENER_TARGET)
             .entrypoint("/bin/sh")
@@ -1851,12 +1934,8 @@ final class NodeMirrorPlane {
       return Optional.of(
           "system-runner could not create " + nodeGitVolume + ": " + volume.detail());
     }
-    RunnerDocker.Result wrote = docker.run(writerArgv(file, image.get(), content));
-    if (!wrote.ok() && String.valueOf(wrote.detail()).contains("is already in use")) {
-      // A writer cut off before its --rm: gone first, then once more.
-      docker.run(DockerArgv.rm(docker.binary(), List.of(writer)));
-      wrote = docker.run(writerArgv(file, image.get(), content));
-    }
+    RunnerDocker.Result wrote =
+        help(writer, file, name -> writerArgv(name, file, image.get(), content));
     if (!wrote.ok()) {
       return Optional.of(
           "system-runner could not write "
@@ -1895,18 +1974,18 @@ final class NodeMirrorPlane {
 
   /** {@link #writerArgv(RoutingFile, String, String)} for the git routing file. */
   List<String> writerArgv(String image, String content) {
-    return writerArgv(GIT_ROUTING, image, content);
+    return writerArgv(writer, GIT_ROUTING, image, content);
   }
 
   /**
    * {@code docker run --rm --name <writer> --network none -v <node-git>:/node-git -e
    * <contentEnv>=<content> --entrypoint /bin/sh <image> -c <script> <arg0>}.
    */
-  List<String> writerArgv(RoutingFile file, String image, String content) {
+  List<String> writerArgv(String name, RoutingFile file, String image, String content) {
     return HostRunArgv.render(
         docker.binary(),
         HostRunSpec.removed(image)
-            .name(writer)
+            .name(name)
             .network("none")
             .volume(nodeGitVolume + ":" + WRITER_TARGET)
             .env(file.contentEnv(), content)

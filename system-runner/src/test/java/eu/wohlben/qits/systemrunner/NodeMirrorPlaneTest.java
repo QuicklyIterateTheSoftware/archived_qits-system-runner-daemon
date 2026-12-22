@@ -3,6 +3,7 @@ package eu.wohlben.qits.systemrunner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -892,6 +893,77 @@ class NodeMirrorPlaneTest {
             "5",
             READY),
         FakeDocker.withoutConfig(probes().getFirst()));
+  }
+
+  /** The mirror's container was healthy and reached before: a probe docker never ran says nothing. */
+  @Test
+  void aProbeThatTimesOutIsUnknownAndNotDown() throws Exception {
+    runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1));
+    plane = plane();
+    String stamp = plane.desired(ON, GATEWAY).stamp();
+    mirrorIs(stamp, "running", "healthy");
+    docker.hang("run+" + READY.replaceAll("[^A-Za-z0-9._-]", "_"), 3);
+    plane.converge(ON);
+    assertEquals("", plane.written(), "never reached: not routed yet");
+    assertFalse(
+        "unreachable".equals(TargetHealthChecks.nodeMirror(plane, ON).data().get("routing")),
+        "and not reported as unreachable either");
+
+    docker.hang("run+" + READY.replaceAll("[^A-Za-z0-9._-]", "_"), 0);
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    mirrorIs(stamp, "running", "unhealthy");
+    plane.converge(ON);
+    assertEquals("", plane.written());
+
+    docker.hang("run+" + READY.replaceAll("[^A-Za-z0-9._-]", "_"), 3);
+    mirrorIs(stamp, "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written(), "healthy, and reached before at this very address");
+    assertNotNull(plane.leaseGit());
+  }
+
+  @Test
+  void anInspectOfTheMirrorThatTimesOutKeepsItsRouting() throws Exception {
+    runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1));
+    plane = plane();
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    docker.hang("inspect+" + MIRROR, 3);
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    assertNotNull(plane.leaseGit());
+    assertEquals(1, writes().size());
+  }
+
+  /** The container of a write that timed out holds its name; the next write takes another. */
+  @Test
+  void aWriteThatTimedOutBlocksNoLaterOneByItsNameAndIsRemoved() throws Exception {
+    runnerDocker = new RunnerDocker(IDENTITY, docker.binary(), Duration.ofSeconds(1));
+    plane = plane();
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 3);
+    plane.converge(ON);
+    assertNull(plane.written());
+    assertEquals(1, docker.calls("rm").stream().filter(c -> c.contains(WRITER)).count(),
+        "removed after the routing");
+
+    docker.hang("run+" + NodeMirrorPlane.WRITER_ARG0, 0);
+    plane.converge(ON);
+    assertEquals(ROUTING, plane.written());
+    String name = writes().getLast().get(writes().getLast().indexOf("--name") + 1);
+    assertTrue(name.startsWith(WRITER + "-"), name);
+  }
+
+  /** A name left by an earlier process: the write goes on under another at once. */
+  @Test
+  void aNameInUseIsNotWaitedFor() throws Exception {
+    mirrorIs(plane.desired(ON, GATEWAY).stamp(), "running", "healthy");
+    docker.answerFor("run", READY, 125, "", "Conflict. The container name is already in use");
+    plane.converge(ON);
+    assertEquals(2, probes().size());
+    assertFalse(probes().get(1).contains(PROBER), probes()::toString);
   }
 
   /**
