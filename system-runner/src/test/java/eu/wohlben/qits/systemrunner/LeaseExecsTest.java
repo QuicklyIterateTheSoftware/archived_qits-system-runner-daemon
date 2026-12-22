@@ -1207,6 +1207,47 @@ class LeaseExecsTest {
     assertNull(failed.exitCode());
   }
 
+  /**
+   * qits-4727: a command that ends between the look for its exit file and the look for its process
+   * is told by its exit code. {@code between} runs after its pid was read, where the second look
+   * is still to come.
+   */
+  private String statesWhile(String between) throws Exception {
+    Path prefix = work.resolve("race-");
+    Path dir = Files.createDirectories(work.resolve("race-e1"));
+    Process gone = new ProcessBuilder("true").start();
+    gone.waitFor();
+    Files.writeString(dir.resolve("pid"), between == null ? "" : gone.pid() + "\n");
+    Files.writeString(dir.resolve("oom0"), "0\n");
+    String read = "read -r pid _ < \"$d/pid\"";
+    assertTrue(LeaseExecs.STATES.contains(read), "the place between the two looks");
+    String script =
+        between == null ? LeaseExecs.STATES : LeaseExecs.STATES.replace(read, read + "\n" + between);
+    Process look =
+        new ProcessBuilder("sh", "-c", script, "qits-exec", prefix.toString(), "e1").start();
+    String out = new String(look.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    look.waitFor();
+    return out;
+  }
+
+  @Test
+  void aCommandThatEndsDuringTheLookIsToldByItsExitCode() throws Exception {
+    ExecReport ended =
+        LeaseExecs.parseStates(statesWhile("echo '3 0' > \"$d/exit\"")).getFirst();
+    assertEquals(ExecState.EXITED, ended.state());
+    assertEquals(3, ended.exitCode());
+  }
+
+  @Test
+  void aCommandGoneWithoutAnExitCodeHasFailed() throws Exception {
+    assertEquals(ExecState.FAILED, LeaseExecs.parseStates(statesWhile(":")).getFirst().state());
+  }
+
+  @Test
+  void aCommandWhosePidIsBeingWrittenRuns() throws Exception {
+    assertEquals(ExecState.RUNNING, LeaseExecs.parseStates(statesWhile(null)).getFirst().state());
+  }
+
   @Test
   void whatIsNotARunningReleaseLeaseOrAKnownCommandIsNotFound() throws Exception {
     assertEquals(

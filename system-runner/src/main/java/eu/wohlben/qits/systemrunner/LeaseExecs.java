@@ -306,29 +306,39 @@ final class LeaseExecs {
    * before they are passed: the script never lists {@code /tmp}, where any user can make a
    * directory. Each state file is read one line at a time and never through a link, so what a
    * command writes there can never add a line for another.
+   *
+   * <p>A command writes {@code exit} and then ends, so one whose process is gone is looked at for
+   * its {@code exit} once more before it is FAILED: it may have ended since the first look
+   * (qits-4727). An empty {@code pid} is one {@link #START} is writing just now.
    */
   static final String STATES =
       """
       p=$1; shift
+      ended() {
+        [ -f "$d/exit" ] && [ ! -L "$d/exit" ] || return 1
+        read -r rc o1 _ < "$d/exit"
+        o0=0
+        [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
+        echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+      }
       for id in "$@"; do
         d=$p$id
         [ -d "$d" ] && [ ! -L "$d" ] || continue
         set -- $(ls -ldn "$d")
         u=$3
-        if [ -f "$d/exit" ] && [ ! -L "$d/exit" ]; then
-          read -r rc o1 _ < "$d/exit"
-          o0=0
-          [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
-          echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+        if ended; then
+          :
         elif [ -f "$d/cancelled" ]; then
           echo "$id $u CANCELLED"
         elif [ ! -f "$d/pid" ] || [ -L "$d/pid" ]; then
           echo "$id $u RUNNING"
         else
+          pid=
           read -r pid _ < "$d/pid"
           case "$pid" in
-            ''|*[!0-9]*) echo "$id $u FAILED" ;;
-            *) if [ -d "/proc/$pid" ]; then echo "$id $u RUNNING"; else echo "$id $u FAILED"; fi ;;
+            '') echo "$id $u RUNNING" ;;
+            *[!0-9]*) echo "$id $u FAILED" ;;
+            *) if [ -d "/proc/$pid" ]; then echo "$id $u RUNNING"; else ended || echo "$id $u FAILED"; fi ;;
           esac
         fi
       done
