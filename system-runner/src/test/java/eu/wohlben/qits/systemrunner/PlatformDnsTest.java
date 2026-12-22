@@ -262,6 +262,11 @@ class PlatformDnsTest {
 
     answers.put(NETWORK_INSPECT, timedOut);
     refused("docker could not say whether qits-private exists");
+    answers.put(
+        NETWORK_INSPECT,
+        new RunnerDocker.Result(
+            1, "", "Error response from daemon: rpc error: code = Unavailable", false, false));
+    refused("docker could not say whether qits-private exists");
 
     platformHost();
     answers.put(SERVICE_LS, failed);

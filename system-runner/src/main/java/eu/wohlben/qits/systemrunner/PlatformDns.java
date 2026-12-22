@@ -45,9 +45,9 @@ import org.jboss.logging.Logger;
  * <p><b>Refused, never a fallback.</b> When the node has the overlay and any step misses (no
  * qits-dns service, two of them, no VIP on the overlay, no upstream, docker failing or timing out)
  * there is no list, and {@link #apply} says why. The lease is not created: such a lease would
- * resolve platform names to addresses it cannot reach. A {@code network inspect} that times out
- * counts as the overlay: the node cannot tell, and a guess would be the same silent miss. Logged at
- * ERROR, once per change of reason.
+ * resolve platform names to addresses it cannot reach. A {@code network inspect} that fails
+ * with anything but "not found" counts as the overlay: the node cannot tell, and a guess would be
+ * the same silent miss. Logged at ERROR, once per change of reason.
  *
  * <p>The result is applied just before the create and is <b>not hashed</b>: a running lease is not
  * recreated when this class or qits-dns's VIP changes. It is <b>reported per lease</b> instead
@@ -90,6 +90,10 @@ final class PlatformDns {
 
   /** The {@code host(x)} spelling docker uses for a server reached from the host's namespace. */
   private static final Pattern HOST_FORM = Pattern.compile("host\\((.*)\\)");
+
+  /** Docker's words for a network that is not there; any other failure does not say so. */
+  private static final Pattern NOT_FOUND =
+      Pattern.compile("not found|no such network", Pattern.CASE_INSENSITIVE);
 
   private final DockerCommand docker;
   private final Path resolvConf;
@@ -238,7 +242,7 @@ final class PlatformDns {
   private Lookup lookup() {
     RunnerDocker.Result network =
         docker.run(SwarmArgv.networkInspect(docker.binary(), NETWORK, "{{.Id}}"));
-    if (network.timedOut() || DockerSilence.in(network.detail())) {
+    if (!network.ok() && (network.timedOut() || !NOT_FOUND.matcher(network.detail()).find())) {
       return Lookup.miss(
           "docker could not say whether " + NETWORK + " exists: " + brief(network));
     }

@@ -34,19 +34,29 @@ final class DockerSilence {
 
   /**
    * An earlier call that docker still works on: a removal, or a create that holds the name; and
-   * {@link ReleaseWork}'s words for a purge at work.
+   * {@link ReleaseWork}'s words for a purge at work. Then what docker says when its own parts
+   * (containerd, the swarm) did not answer it, when a container did not end by its kill, and when
+   * the container went before its join or start. A bare {@code context deadline exceeded} behind a
+   * URL is a registry's, and stays an answer.
    */
   private static final Pattern BUSY =
       Pattern.compile(
           "removal of container \\S+ is already in progress|name \\S+ is already in use"
-              + "|still purges the release work directory");
+              + "|still purges the release work directory"
+              + "|failed to create (shim )?task\\b.*deadline exceeded"
+              + "|daemon: context deadline exceeded"
+              + "|code = (deadlineexceeded|unavailable)"
+              + "|containerd\\.sock\\b.*connection refused"
+              + "|did not receive an exit event"
+              + "|is marked for removal and cannot be"
+              + "|no such container");
 
   /** Whether docker did not answer: it may or may not have done what it was asked. */
   static boolean in(String detail) {
     return NO_ANSWER.matcher(lower(detail)).find();
   }
 
-  /** {@link #in}, or docker answered that an earlier call for the same container is not over. */
+  /** {@link #in}, or docker answered that it is busy or overloaded: the call is made again. */
   static boolean unsettled(String detail) {
     return in(detail) || BUSY.matcher(lower(detail)).find();
   }

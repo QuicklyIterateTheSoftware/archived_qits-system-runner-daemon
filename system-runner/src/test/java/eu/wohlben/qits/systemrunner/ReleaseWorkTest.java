@@ -226,6 +226,17 @@ class ReleaseWorkTest {
     work.remove(KEY, DEADLINE); // logged, never thrown
   }
 
+  /** Only docker's "no such volume" means that no preparer ran here: a plain volume stays plain. */
+  @Test
+  void anyOtherAnswerThanNoSuchVolumeIsNoNodeWithoutAPreparer() throws Exception {
+    docker.answerFor("volume-inspect", ROOT, 1, "", "Error response from daemon: database locked");
+    assertFalse(work.binds());
+    assertTrue(work.unsure().orElseThrow().contains("database locked"));
+    absent(ROOT);
+    assertFalse(work.binds());
+    assertEquals(Optional.empty(), work.unsure());
+  }
+
   private static final String LISTED =
       "{{.ID}}|{{.State}}|{{.Label \"qits.system.runner.lease\"}}";
 

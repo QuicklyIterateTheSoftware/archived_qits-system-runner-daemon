@@ -203,6 +203,8 @@ class EstateReconcileTest {
     docker.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "");
     docker.answerFor("run", LoginProbe.KIMI_CHECK, 0, "", "");
     docker.answer("info", 0, "ENGINE-ID-1|node-1\n", "");
+    // no preparer ran on this node, unless a test says so
+    docker.answerFor("volume-inspect", RELEASE_WORK, 1, "", "Error: No such volume: " + RELEASE_WORK);
     shrinkLook("need 1048576\ndone\n");
     cgroups = new CgroupSettings(dockerDir.resolve("no-cgroup"), dockerDir.resolve("no-vmstat"));
     resolvConf = dockerDir.resolve("resolv.conf");
@@ -774,19 +776,7 @@ class EstateReconcileTest {
         () -> host.all(Inventory.class).toString());
     assertEquals(List.of(L1), runner.session().held());
 
-    // its end is asked for, but not reported before docker says so
-    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
-      host.send(
-          new Estate(
-              List.of(
-                  new LeaseEntry(
-                      L1, SlotType.WORKSPACE, DesiredState.ENDED, null, null, "ws-42", null)),
-              List.of()));
-      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
-    }
-    int ending = host.all(Inventory.class).size();
-    awaitTrue(() -> host.all(Inventory.class).size() > ending);
-    // nor is it removed when the estate does not list it any more
+    // it is not removed when the estate does not list it any more
     int unlisted = host.all(Inventory.class).size();
     host.send(new Estate(List.of(), List.of()));
     awaitTrue(() -> host.all(Inventory.class).size() > unlisted);
@@ -797,9 +787,26 @@ class EstateReconcileTest {
         () -> host.all(Inventory.class).toString());
     assertFalse(touched("rm", lease(L1)), docker.calls()::toString);
 
-    docker.hang("inspect+" + safe(lease(L1)), 0);
-    host.send(new Estate(List.of(), List.of()));
+    // its end is asked for: it goes without that answer, and is not reported ended before
+    Estate ends =
+        new Estate(
+            List.of(
+                new LeaseEntry(
+                    L1, SlotType.WORKSPACE, DesiredState.ENDED, null, null, "ws-42", null)),
+            List.of());
+    docker.answerFor("rm", lease(L1), 1, "", NO_DOCKER);
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      host.send(ends);
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
+    }
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.ENDED));
+    for (String e : List.of("code", "out", "err")) {
+      Files.delete(dockerDir.resolve("answers/rm+" + safe(lease(L1)) + "." + e));
+    }
+    host.send(ends);
     awaitTrue(() -> !docker.containers().containsKey(lease(L1)));
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.ENDED);
   }
 
   /** After a restart of the runner nothing is known of it but what {@code docker ps} says. */
@@ -832,12 +839,16 @@ class EstateReconcileTest {
   private static final String NO_DOCKER =
       "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.";
 
-  private void neverFailedNorRemoved() {
+  private void neverFailedNorExited() {
     assertTrue(
         host.all(Inventory.class).stream()
             .noneMatch(
                 i -> stateOf(i, L1) == LeaseState.FAILED || stateOf(i, L1) == LeaseState.EXITED),
         () -> host.all(Inventory.class).toString());
+  }
+
+  private void neverFailedNorRemoved() {
+    neverFailedNorExited();
     assertTrue(docker.containers().containsKey(lease(L1)));
     assertFalse(touched("rm", lease(L1)), docker.calls()::toString);
   }
@@ -1012,6 +1023,204 @@ class EstateReconcileTest {
                 i ->
                     stateOf(i, L1) != LeaseState.EXITED
                         || digest.equals(report(i, L1).digest())));
+  }
+
+  /** Neither a failure nor an exit, and why it waits: what docker's words here must read as. */
+  private Inventory waits(String words) throws Exception {
+    Inventory waits =
+        awaitInventory(i -> leaseOf(i, L1, r -> String.valueOf(r.detail()).contains(words)));
+    assertEquals(LeaseState.STARTING, stateOf(waits, L1), waits::toString);
+    neverFailedNorExited();
+    return waits;
+  }
+
+  /** It never ran, and docker reports it as {@code removing} with exit code 0 meanwhile. */
+  @Test
+  void aNeverStartedContainerWhoseRemovalIsSlowIsNotReportedAsExited() throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.DOCKER_TIMEOUT), "2");
+    seen(L1, "created", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    docker.answerFor("rm", lease(L1), 0, "", "");
+    docker.hang("rm+" + safe(lease(L1)), 4);
+    estateThenAck(workspace(L1, H1));
+    start();
+    awaitInventory(i -> leaseOf(i, L1, r -> r.detail() != null));
+    clock.advance(Duration.ofSeconds(11));
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitCall(c -> has(c, List.of("rm", "-f", lease(L1))));
+    seen(L1, "removing", 0, "WORKSPACE", H1, mounts(work("ws-42")));
+    waits("docker rm did not answer within 2s");
+
+    // the next pass finds it so, and keeps the reason
+    docker.hang("rm+" + safe(lease(L1)), 0);
+    docker.answerFor("rm", lease(L1), 1, "",
+        "Error response from daemon: removal of container c1 is already in progress");
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    waits("already in progress");
+    assertTrue(runsOf(lease(L1)).isEmpty());
+
+    docker.answerFor("rm", lease(L1), 0, "", "");
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> !runsOf(lease(L1)).isEmpty());
+    neverFailedNorExited();
+  }
+
+  /** What docker could not remove is no finished build, and does not wait for ever either. */
+  @Test
+  void aDeadContainerIsNoFinishedBuildAndFailsTheLeaseOnlyAfterHalfAnHour() throws Exception {
+    seen(L1, "dead", 0, "IMAGE_BUILD", H1, noVolumeMounts());
+    docker.answerFor("rm", lease(L1), 1, "",
+        "Error response from daemon: unable to remove filesystem: device or resource busy");
+    estateThenAck(imageBuild(L1, H1));
+    start();
+    waits("resource busy");
+    clock.advance(LeaseLauncher.SILENT_MAX.plusMinutes(1));
+    host.send(new Estate(List.of(imageBuild(L1, H1)), List.of()));
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED);
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.EXITED));
+  }
+
+  /** Docker gave up waiting for its own parts, or the container went before its start. */
+  @Test
+  void aStartAnOverloadedDockerGaveUpOnIsTriedAgain() throws Exception {
+    docker.answerFor("start", lease(L1), 1, "",
+        "Error response from daemon: failed to create task for container: failed to create shim"
+            + " task: context deadline exceeded: unknown\nfailed to start containers: x");
+    estateThenAck(workspace(L1, H1));
+    start();
+    waits("deadline exceeded");
+    docker.answerFor("start", lease(L1), 1, "",
+        "Error response from daemon: container is marked for removal and cannot be started");
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    waits("marked for removal");
+    docker.answerFor("start", lease(L1), 0, "", "");
+    int made = runsOf(lease(L1)).size();
+    host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+    awaitTrue(() -> runsOf(lease(L1)).size() > made);
+    neverFailedNorExited();
+  }
+
+  /** Whatever docker's words are: it runs, so its lease is not failed, however long it takes. */
+  @Test
+  void aRunningContainerDockerCannotRemoveIsNeverFailed() throws Exception {
+    seen(L1, "running", 0, "WORKSPACE", "an-older-hash", mounts(work("ws-42")));
+    docker.answerFor("stop", lease(L1), 1, "", "Error response from daemon: cannot stop container");
+    docker.answerFor("rm", lease(L1), 1, "",
+        "Error response from daemon: cannot remove container \"x\": permission denied");
+    estateThenAck(workspace(L1, H1));
+    try (LogCapture log = LogCapture.start(LeaseLauncher.class)) {
+      start();
+      awaitTrue(() -> log.lines().stream().anyMatch(l -> l.contains("tries lease " + L1)));
+      clock.advance(LeaseLauncher.SILENT_MAX.plusMinutes(1));
+      host.send(new Estate(List.of(workspace(L1, H1)), List.of()));
+      awaitTrue(() -> log.lines().stream().filter(l -> l.contains("tries lease")).count() >= 2);
+    }
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.RUNNING);
+    neverFailedNorExited();
+    assertTrue(docker.containers().containsKey(lease(L1)));
+  }
+
+  /** Docker went during a pull: tried again, and the pulls in between do not start the 30 min anew. */
+  @Test
+  void aPullThatLostDockerIsTriedAgainForHalfAnHour() throws Exception {
+    missing(WS_NEXT);
+    docker.answerFor("pull", WS_NEXT, 1, "", NO_DOCKER);
+    LeaseEntry entry = workspace(L1, H1, "ws-42", WS_NEXT);
+    estateThenAck(entry);
+    start();
+    waits("Cannot connect to the Docker daemon");
+
+    docker.hang("pull+" + safe(WS_NEXT), 2);
+    clock.advance(LeaseLauncher.SILENT_MAX.minusMinutes(10));
+    host.send(new Estate(List.of(entry), List.of()));
+    awaitTrue(() -> pullsOf(WS_NEXT) == 2);
+    awaitInventory(i -> leaseOf(i, L1, r -> String.valueOf(r.detail()).startsWith("pulling ")));
+    neverFailedNorExited();
+    clock.advance(Duration.ofMinutes(11));
+    Inventory failed = awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED);
+    assertTrue(report(failed, L1).detail().contains("within 30 min"), failed::toString);
+  }
+
+  /** Two finished builds, the log of one unreadable: whichever docker lists first. */
+  @Test
+  void aBuildWhoseLogDockerDoesNotGiveHoldsUpNoOtherAndFailsAfterHalfAnHour() throws Exception {
+    String digest = "sha256:" + "a".repeat(64);
+    String other = "6ca0e7e9-7dd8-4128-bbdd-58aa40d9b397";
+    // one that cannot be read on either side of the one that can
+    for (String id : List.of(L1, L2, other)) {
+      seen(id, "exited", 0, "IMAGE_BUILD", H1, noVolumeMounts());
+      docker.answerFor("logs", "c-" + id, 1, "", NO_DOCKER);
+    }
+    docker.answerFor(
+        "logs", "c-" + other, 0, SystemRunnerProtocol.IMAGE_DIGEST_PREFIX + digest, "");
+    Estate estate =
+        new Estate(
+            List.of(imageBuild(L1, H1), imageBuild(L2, H1), imageBuild(other, H1)), List.of());
+    estateThenAck(imageBuild(L1, H1), imageBuild(L2, H1), imageBuild(other, H1));
+    start();
+    awaitInventory(i -> stateOf(i, other) == LeaseState.EXITED);
+    awaitTrue(() -> docker.calls("logs").stream().anyMatch(c -> c.contains("c-" + L1))
+        && docker.calls("logs").stream().anyMatch(c -> c.contains("c-" + L2)));
+    host.send(estate);
+    neverFailedNorExited();
+
+    clock.advance(LeaseLauncher.SILENT_MAX.plusMinutes(1));
+    host.send(estate);
+    Inventory failed =
+        awaitInventory(
+            i -> stateOf(i, L1) == LeaseState.FAILED && stateOf(i, L2) == LeaseState.FAILED);
+    assertTrue(report(failed, L1).detail().contains("digest"), failed::toString);
+    assertNull(report(failed, L1).exitCode());
+    assertEquals(LeaseState.EXITED, stateOf(failed, other));
+    assertTrue(
+        host.all(Inventory.class).stream().noneMatch(i -> stateOf(i, L1) == LeaseState.EXITED));
+  }
+
+  /** A pushed image has a digest; a check and an export have none, and end without one. */
+  @Test
+  void aPushWithoutADigestIsNoBuiltImageButABuildThatPushesNothingEnds() throws Exception {
+    LeaseEntry push = imageBuild(L1, H1);
+    LeaseEntry check =
+        new LeaseEntry(
+            L2, SlotType.IMAGE_BUILD, DesiredState.RUNNING, push.spec(), H1, null, null, 0, null,
+            null, push.repository(),
+            new ImageBuild(
+                null, ".", "docker", "Dockerfile", "check", null, false, null, Map.of()));
+    for (String id : List.of(L1, L2)) {
+      seen(id, "exited", 0, "IMAGE_BUILD", H1, noVolumeMounts());
+      docker.answerFor("logs", "c-" + id, 0, "#9 DONE 1.2s\n", "");
+    }
+    estateThenAck(push, check);
+    start();
+    Inventory ended = awaitInventory(i -> stateOf(i, L2) == LeaseState.EXITED);
+    assertEquals(0, report(ended, L2).exitCode());
+    neverFailedNorExited();
+    clock.advance(LeaseLauncher.SILENT_MAX.plusMinutes(1));
+    awaitInventory(i -> stateOf(i, L1) == LeaseState.FAILED);
+  }
+
+  /** Granted another memory while docker was still making it. */
+  @Test
+  void aContainerStartedLateHasTheMemoryGrantedMeanwhile() throws Exception {
+    docker.answer("create", 1, "", NO_DOCKER);
+    estateThenAck(pipeline(L1, H1, "1g"));
+    start();
+    waits("Cannot connect");
+    docker.container(lease(L1), Map.of("qits.system.runner", TARGET, "qits.system.runner.lease", L1));
+    docker.answerFor(
+        "inspect",
+        lease(L1),
+        0,
+        "c-" + L1 + "|created|0|" + L1 + "|RELEASE|" + H1 + "|" + releaseMounts(work(RR))
+            + "|false|null|0|" + LEASE_NET + " |1073741824\n",
+        "");
+    host.send(new Estate(List.of(pipeline(L1, H1, "2048m")), List.of()));
+    List<String> update =
+        List.of("update", "--memory", "2147483648", "--memory-swap", "4294967296", lease(L1));
+    awaitCall(c -> has(c, update));
+    assertTrue(
+        docker.calls().indexOf(List.of("start", lease(L1))) < docker.calls().indexOf(update),
+        docker.calls()::toString);
   }
 
   /** No plain volume for a request while docker does not say whether a preparer ran here. */

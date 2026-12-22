@@ -171,18 +171,25 @@ class NodeTunnelUpdateTest {
     String name = SystemRunnerIdentity.IDENTITY.nodeName("r1", NodeTunnelUpdate.PURPOSE);
     docker.answerFor("run-rm", "tunnel-restore", 125, "",
         "Conflict. The container name \"/" + name + "\" is already in use by container \"c1\".");
-    docker.answerFor("inspect", name, 0, "running|[\"sh\",\"install\",\"ab\"]\n", "");
+    docker.answerFor("inspect", name, 0, "h1|running|[\"sh\",\"install\",\"ab\"]\n", "");
     NodeTunnelUpdate.help(
         SystemRunnerIdentity.IDENTITY, "r1", runner, "img", "tunnel-restore", null);
     assertTrue(docker.calls("rm").isEmpty(), docker.calls()::toString);
     assertEquals(1, docker.calls("run").size());
 
-    docker.answerFor("inspect", name, 0, "created|[\"sh\",\"install\",\"ab\"]\n", "");
+    docker.answerFor("inspect", name, 0, "h1|created|[\"sh\",\"install\",\"ab\"]\n", "");
     NodeTunnelUpdate.help(
         SystemRunnerIdentity.IDENTITY, "r1", runner, "img", "tunnel-restore", null);
-    assertEquals(List.of(List.of("rm", "-f", name)), docker.calls("rm"));
+    assertEquals(
+        List.of(List.of("rm", "h1")), docker.calls("rm"), "never by force: it may start just now");
     assertEquals(3, docker.calls("run").size(), docker.calls()::toString);
     assertEquals("run", docker.calls().getLast().getFirst(), "after the removal");
+
+    docker.answerFor("inspect", name, 0, "h2|running|[\"sh\",\"digest\"]\n", "");
+    NodeTunnelUpdate.help(
+        SystemRunnerIdentity.IDENTITY, "r1", runner, "img", "tunnel-restore", null);
+    assertEquals(
+        List.of("rm", "-f", "h2"), docker.calls("rm").getLast(), "that very read, by its id");
   }
 
   @Test

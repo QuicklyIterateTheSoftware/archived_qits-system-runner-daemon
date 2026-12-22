@@ -177,7 +177,8 @@ final class ReleaseWork {
       ran = TargetVolumes.exists(docker, volume());
       return ran;
     } catch (RuntimeException unknown) {
-      unsure = DockerSilence.in(unknown.getMessage()) ? unknown.getMessage() : null;
+      // whatever docker's words: only "no such volume" means that no preparer ran here
+      unsure = String.valueOf(unknown.getMessage());
       return false;
     }
   }

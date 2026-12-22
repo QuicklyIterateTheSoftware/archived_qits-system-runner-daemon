@@ -476,7 +476,11 @@ final class NodeTunnelUpdate {
     };
   }
 
-  /** One helper's run; when a {@link #leftover} holds its name, that is removed and it runs again. */
+  /**
+   * One helper's run; when a {@link #leftover} holds its name, that is removed and it runs again.
+   * Removed by its id, and by force only when it is a read: one of another runner may start or take
+   * the name since it was looked at, and docker then refuses rather than cut it off in a swap.
+   */
   static RunnerDocker.Result help(
       RunnerIdentity identity,
       String runnerId,
@@ -493,12 +497,16 @@ final class NodeTunnelUpdate {
     RunnerDocker.Result holds =
         docker.run(
             DockerArgv.inspectTypeContainerFormat(
-                docker.binary(), name, "{{.State.Status}}|{{json .Args}}"));
-    if (!holds.ok() || !leftover(holds.stdout())) {
+                docker.binary(), name, "{{.Id}}|{{.State.Status}}|{{json .Args}}"));
+    String[] held = holds.stdout().strip().split("\\|", 2);
+    if (!holds.ok() || held.length < 2 || !leftover(held[1])) {
       return ran;
     }
     LOG.infof("system-runner removes the leftover %s before its next run", name);
-    docker.run(DockerArgv.rm(docker.binary(), List.of(name)));
+    docker.run(
+        held[1].startsWith("running|")
+            ? DockerArgv.rm(docker.binary(), List.of(held[0]))
+            : DockerArgv.rmStopped(docker.binary(), held[0]));
     return docker.run(argv);
   }
 

@@ -189,9 +189,22 @@ final class LeaseContainers {
       return "running".equals(status);
     }
 
-    /** Created and not started yet, or docker restarting it: neither running nor done. */
+    /**
+     * Neither running nor done. Only {@code exited} is an end: a container that is {@code created},
+     * {@code removing} or {@code dead} may never have run, though docker reports exit code 0 for it.
+     */
     boolean starting() {
-      return "created".equals(status) || "restarting".equals(status);
+      return !running() && !"exited".equals(status);
+    }
+
+    /** Whether docker removes it, or tried to: nothing of it can be started again. */
+    boolean goes() {
+      return "removing".equals(status) || "dead".equals(status);
+    }
+
+    /** Whether nothing of it runs: not so for {@code paused} and {@code restarting}. */
+    boolean stopped() {
+      return "created".equals(status) || "exited".equals(status) || goes();
     }
   }
 

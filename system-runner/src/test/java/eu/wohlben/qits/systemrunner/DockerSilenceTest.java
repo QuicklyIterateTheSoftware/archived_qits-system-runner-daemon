@@ -30,7 +30,18 @@ class DockerSilenceTest {
     for (String busy :
         List.of(
             "Error response from daemon: removal of container c1 is already in progress",
-            "Conflict. The container name \"/x\" is already in use by container \"c1\".")) {
+            "Conflict. The container name \"/x\" is already in use by container \"c1\".",
+            "Error response from daemon: failed to create task for container: failed to create shim"
+                + " task: context deadline exceeded: unknown",
+            "Error response from daemon: rpc error: code = DeadlineExceeded desc = context deadline"
+                + " exceeded",
+            "Error response from daemon: context deadline exceeded",
+            "connection error: desc = \"transport: Error while dialing: dial unix"
+                + " /run/containerd/containerd.sock: connect: connection refused\"",
+            "Error response from daemon: container is marked for removal and cannot be started",
+            "Error response from daemon: No such container: x",
+            "cannot remove container \"x\": could not kill container: tried to kill container, but"
+                + " did not receive an exit event")) {
       assertFalse(DockerSilence.in(busy), busy);
       assertTrue(DockerSilence.unsettled(busy), busy);
     }
@@ -40,6 +51,8 @@ class DockerSilenceTest {
             "Error response from daemon: manifest unknown",
             "Error response from daemon: all pools are in use",
             "Error response from daemon: Get \"https://r/v2/\": context deadline exceeded",
+            "failed to create task for container: failed to create shim task: OCI runtime create"
+                + " failed: exec: \"x\": executable file not found in $PATH: unknown",
             "Bind for 0.0.0.0:80 failed: port is already allocated",
             "docker could not run x: invalid mount config")) {
       assertFalse(DockerSilence.unsettled(answer), answer);

@@ -355,6 +355,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final Map<String, String> pullingDetails = new ConcurrentHashMap<>();
   private final Map<String, Optional<String>> imageDigests = new ConcurrentHashMap<>();
 
+  /**
+   * The finished image builds whose digest is not known, and since when (qits-4383): in the order
+   * their logs were last asked for. Under {@link #inventoryLock}.
+   */
+  private final Map<String, Instant> undigested = new LinkedHashMap<>();
+
   /** The latest {@code estate}, kept across reconnects; null before the first. */
   private volatile Estate estate;
 
@@ -2589,8 +2595,10 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * the entry of the estate would say {@code ENDED} here. Never read, it is RUNNING or STARTING,
    * which moves no lease that runs, and it names no memory limit and no resolvers.
    *
-   * <p>An exited container that is being replaced is STARTING, and a finished image build whose log
-   * docker does not give yet, with the digest in it, is still RUNNING (qits-4383).
+   * <p>An exited container that is being replaced is STARTING, and a finished image build whose
+   * digest is not known is still RUNNING (qits-4383), and FAILED after {@link
+   * LeaseLauncher#SILENT_MAX}. After the first log docker does not give, no other is asked for in
+   * this report; the ones not given are asked for last in the next.
    *
    * <p>A lease with a container carries its memory facts as {@link MemorySampler} last read them
    * — an EXITED one the last values read while it ran, and docker's {@code OOMKilled} — and the
@@ -2606,7 +2614,11 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     Set<String> stale = new LinkedHashSet<>();
     Map<String, List<String>> offNetwork = new LinkedHashMap<>();
     boolean logsAnswer = true;
-    for (LeaseContainers.Seen seen : now) {
+    undigested.keySet().retainAll(now.stream().map(LeaseContainers.Seen::leaseId).toList());
+    List<String> askedLast = List.copyOf(undigested.keySet());
+    List<LeaseContainers.Seen> inTurn = new ArrayList<>(now);
+    inTurn.sort(Comparator.comparingInt(s -> askedLast.indexOf(s.leaseId())));
+    for (LeaseContainers.Seen seen : inTurn) {
       boolean off = offLeaseNetwork(seen, leaseNetwork.name());
       if (off) {
         offNetwork.put(seen.leaseId(), seen.networks());
@@ -2629,13 +2641,23 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         if (known == null && logsAnswer) {
           known = readImageDigest(seen.id());
           logsAnswer = known != null;
-          if (known != null) {
+          if (known != null && (known.isPresent() || pushesNothing(seen.leaseId()))) {
             imageDigests.put(seen.leaseId(), known);
+            undigested.remove(seen.leaseId());
+          } else {
+            known = null;
+            Instant since = undigested.remove(seen.leaseId());
+            undigested.put(seen.leaseId(), since == null ? clock.instant() : since);
           }
         }
         if (known == null) {
-          // its end is final to qits-system, digest or not: not reported before docker gave it
-          state = LeaseState.RUNNING;
+          // its end is final to qits-system, digest or not, and exit code 0 a built image to
+          // qits-release: not reported without the digest
+          Instant since = undigested.get(seen.leaseId());
+          state =
+              since == null || clock.instant().isBefore(since.plus(LeaseLauncher.SILENT_MAX))
+                  ? LeaseState.RUNNING
+                  : LeaseState.FAILED;
         } else {
           digest = known.orElse(null);
         }
@@ -2647,7 +2669,12 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
               state,
               seen.specHash(),
               state == LeaseState.EXITED ? seen.exitCode() : null,
-              state == LeaseState.STARTING ? pullingDetails.get(seen.leaseId()) : null,
+              state == LeaseState.STARTING
+                  ? pullingDetails.get(seen.leaseId())
+                  : state == LeaseState.FAILED
+                      ? "the image build ended, but docker did not give its digest within "
+                          + LeaseLauncher.SILENT_MAX.toMinutes() + " min"
+                      : null,
               m.oomKills(),
               m.oomEvents(),
               m.memoryPeakBytes(),
@@ -2787,14 +2814,26 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     }
   }
 
-  /** The digest a finished image build printed, empty for none; null when docker did not answer. */
+  /** Whether the lease is a check or an export, whose build prints no digest; false if unknown. */
+  private boolean pushesNothing(String leaseId) {
+    Estate e = estate;
+    return e != null
+        && e.leases().stream()
+            .anyMatch(
+                l ->
+                    l.leaseId().equals(leaseId)
+                        && l.imageBuild() != null
+                        && !l.imageBuild().push());
+  }
+
+  /** The digest a finished image build printed, empty for none; null when docker gave no log. */
   private Optional<String> readImageDigest(String containerId) {
     RunnerDocker.Result logs =
         docker.run(
             DockerArgv.logsTailSince(docker.binary(), containerId, 20, null),
             LeaseContainers.inspectDeadline(docker));
     if (!logs.ok()) {
-      return DockerSilence.in(logs.detail()) ? null : Optional.empty();
+      return null;
     }
     String combined = (logs.stdout() == null ? "" : logs.stdout())
         + "\n"

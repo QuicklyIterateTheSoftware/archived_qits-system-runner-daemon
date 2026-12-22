@@ -170,14 +170,17 @@ removed before docker answers for it.
 **A docker that does not answer fails no lease** (`LeaseLauncher`, `DockerSilence`), since
 qits-system ends a `FAILED` lease and its container is then removed. `FAILED` means that docker
 answered that the lease cannot run, or that the runner refuses it. Where a call timed out, docker
-could not be reached or an earlier call for the same container is still going on, the lease is
+could not be reached, is overloaded or still busy with the same container, the lease is
 `RUNNING` as last seen, else `STARTING` with `waits for docker: <why>`, and the next estate tries
 again. A container that docker made after the deadline is joined to its networks and started, not
-made twice; one that is stopped to be replaced is not reported `EXITED`; a finished image build is
-not reported `EXITED` before docker gave its log, which holds the digest. Two limits keep a lease
-from waiting for ever: a pull fails it at its own deadline (30 min), and so do 30 minutes in which
-docker answers that the lease has no container, or one that never ran, but does not make or start
-it. A lease whose container runs, or may run, has no limit.
+made twice; `EXITED` is only a container docker calls `exited` and that is not being replaced. A
+finished build of a pushed image is reported `EXITED` 0 only with the digest from its log, and
+`FAILED` when there is none for 30 minutes. Two limits keep a lease from waiting for ever: a pull
+fails it at its own deadline (30 min), and so do 30 minutes in which docker answers that the lease
+has no container, or one that does not run and is to be started or replaced, but does not do it. A
+lease whose container runs, or may run, has no limit, and is not failed because docker did not
+remove it. An ended lease's container is stopped and removed even when docker does not answer an
+inspect of it.
 
 ### Memory and OOM kills
 
@@ -345,10 +348,10 @@ joins `qits-private` and gets `--dns <qits-dns VIP>` followed by the runner's up
 `qits-private`'s own subnets, since docker never ages a former resolver VIP out of that line. This is
 the list qits-deployments hands every private service and qits-bootstrap starts the first runner
 with. qits-dns answers REFUSED for names outside the platform, so the upstreams must follow it. No
-edge is in the list. When any piece is missing, or docker does not answer, the lease FAILS with the
-reason and one ERROR line: a lease that resolved platform names elsewhere could not reach them. It
-is asked at every create and never hashed into the spec-hash or mounts label, so a running lease is
-not recreated when qits-dns's VIP moves; it is reported `resolversStale` instead, and its owner
+edge is in the list. When any piece is missing the lease FAILS with the reason and one ERROR line:
+a lease that resolved platform names elsewhere could not reach them. It waits when docker does not
+answer; only "not found" means that the node has no overlay. It is asked at
+every create and never hashed into the spec-hash or mounts label, so a running lease is not recreated when qits-dns's VIP moves; it is reported `resolversStale` instead, and its owner
 recreates it when it is idle. The runner joins `qits-private` after the `docker create` and before
 the `docker start`, and removes the container when that join fails, which fails the lease.
 
@@ -406,8 +409,8 @@ the old file goes back. When the tunnel's DNS (`100.96.0.1`) answered the runner
 restart, it must answer again within 60 s, or the runner puts `tunnel.json.old` back and restarts
 the unit. An answer put back is not tried again by this process; a put-back whose helper docker did
 not run is, first thing in the next round. A helper left under the fixed name is removed before the
-next one runs, unless it runs and changes the host: that one may be in the middle of a swap
-(qits-4383). The restart drops the tunnel for a
+next one runs, unless it runs and changes the host: that one may be in the middle of a swap, and is
+never removed by force (qits-4383). The restart drops the tunnel for a
 few seconds, once per change.
 
 Off the platform host a lease resolves private names through the **node tunnel** (qits-2068,
