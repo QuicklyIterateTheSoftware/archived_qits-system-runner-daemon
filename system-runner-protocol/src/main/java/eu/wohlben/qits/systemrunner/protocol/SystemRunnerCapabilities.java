@@ -10,7 +10,8 @@ import java.util.Map;
  * What a target says about itself in its {@code Hello}'s {@code capabilities} (and its
  * registration): the base's {@code docker}, {@code arch} and {@code os}, and this runner's
  * extension keys {@code slots}, {@code engineId}, {@code hostname}, {@code credentialVolume} and
- * {@code buildkit}, {@code releaseIsolation} and {@code kvm}, in that order after the base's.
+ * {@code buildkit}, {@code releaseIsolation}, {@code kvm} and {@code pullsBeforeDrain}, in that
+ * order after the base's.
  *
  * @param docker whether the docker socket is here
  * @param arch {@code amd64}, {@code arm64}, …
@@ -30,6 +31,9 @@ import java.util.Map;
  * @param kvm whether this node's {@code /dev/kvm} is there, a character device, and opens
  *     read-write for the runner (qits-4172): a lease whose {@link LeaseSpec#requires()} holds
  *     {@code kvm} is placed only here, and gets the device. Absent reads as false
+ * @param pullsBeforeDrain the runner pulls its new image while it still serves, drains only after
+ *     the pull succeeds and says so with {@code UpgradeReady}; qits-system keeps such a runner
+ *     serving until then (qits-4786). Absent reads as false
  */
 public record SystemRunnerCapabilities(
     boolean docker,
@@ -41,7 +45,25 @@ public record SystemRunnerCapabilities(
     String credentialVolume,
     boolean buildkit,
     boolean releaseIsolation,
-    boolean kvm) {
+    boolean kvm,
+    boolean pullsBeforeDrain) {
+
+  /** Capabilities of a runner before qits-4786: it drains before it pulls. */
+  public SystemRunnerCapabilities(
+      boolean docker,
+      String arch,
+      String os,
+      int slots,
+      String engineId,
+      String hostname,
+      String credentialVolume,
+      boolean buildkit,
+      boolean releaseIsolation,
+      boolean kvm) {
+    this(
+        docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, releaseIsolation,
+        kvm, false);
+  }
 
   /** Capabilities of a runner before qits-4172: no kvm. */
   public SystemRunnerCapabilities(
@@ -56,7 +78,7 @@ public record SystemRunnerCapabilities(
       boolean releaseIsolation) {
     this(
         docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, releaseIsolation,
-        false);
+        false, false);
   }
 
   /** Capabilities of a runner before qits-3510: no release isolation. */
@@ -69,7 +91,9 @@ public record SystemRunnerCapabilities(
       String hostname,
       String credentialVolume,
       boolean buildkit) {
-    this(docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, false, false);
+    this(
+        docker, arch, os, slots, engineId, hostname, credentialVolume, buildkit, false, false,
+        false);
   }
 
   /** The wire value: the base's keys and these extensions, no labels. */
@@ -82,6 +106,7 @@ public record SystemRunnerCapabilities(
     ext.put(Field.BUILDKIT, buildkit);
     ext.put(Field.RELEASE_ISOLATION, releaseIsolation);
     ext.put(Field.KVM, kvm);
+    ext.put(Field.PULLS_BEFORE_DRAIN, pullsBeforeDrain);
     return new RunnerCapabilities(docker, arch, os, Map.of(), ext);
   }
 
@@ -98,6 +123,7 @@ public record SystemRunnerCapabilities(
         WireMaps.str(ext, Field.CREDENTIAL_VOLUME),
         WireMaps.boolVal(ext, Field.BUILDKIT),
         WireMaps.boolVal(ext, Field.RELEASE_ISOLATION),
-        WireMaps.boolVal(ext, Field.KVM));
+        WireMaps.boolVal(ext, Field.KVM),
+        WireMaps.boolVal(ext, Field.PULLS_BEFORE_DRAIN));
   }
 }

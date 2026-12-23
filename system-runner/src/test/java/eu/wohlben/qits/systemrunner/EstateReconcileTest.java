@@ -9,6 +9,7 @@ import eu.wohlben.qits.runner.protocol.Ack;
 import eu.wohlben.qits.runner.protocol.Hello;
 import eu.wohlben.qits.runner.protocol.Reserve;
 import eu.wohlben.qits.runner.protocol.RunnerCodec;
+import eu.wohlben.qits.runner.protocol.UpgradeReady;
 import eu.wohlben.qits.runner.toolkit.Decommission;
 import eu.wohlben.qits.runner.toolkit.HostFacts;
 import eu.wohlben.qits.runner.toolkit.Housekeeping;
@@ -237,7 +238,8 @@ class EstateReconcileTest {
     assertEquals(1, hello.capabilityVersion());
     assertEquals(
         new SystemRunnerCapabilities(
-            true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true, true),
+            true, "amd64", "linux", 2, "ENGINE-ID-1", "node-1", DOT_CLAUDE, true, true, false,
+            true),
         SystemRunnerCapabilities.of(hello.capabilities()));
     assertFalse(CODEC.encode(hello).containsKey("heldLeases"), "absent on a first connection");
   }
@@ -283,6 +285,33 @@ class EstateReconcileTest {
     Inventory failed = awaitInventory(i -> leaseOf(i, L1, r -> r.state() == LeaseState.FAILED));
     assertTrue(report(failed, L1).detail().contains("requires kvm"), report(failed, L1)::detail);
     assertTrue(runsOf(lease(L1)).isEmpty(), "no container");
+  }
+
+  // ---- pull before drain (qits-4786) ------------------------------------------------------------
+
+  @Test
+  void aSelfUpdatingRunnerPullsBeforeItDrainsSaysSoInItsHelloAndSendsUpgradeReady()
+      throws Exception {
+    estateThenAck();
+    start();
+
+    assertTrue(
+        SystemRunnerCapabilities.of(host.await(Hello.class).capabilities()).pullsBeforeDrain());
+    assertTrue(domain.pullsBeforeDrain());
+    domain.onUpgradeReady("2026.1222.203357", runner.session());
+    assertEquals(new UpgradeReady("2026.1222.203357"), host.await(UpgradeReady.class));
+  }
+
+  @Test
+  void aDeployerManagedRunnerDrainsAsTheToolkitAlwaysDidAndSaysNothingOfPullingFirst()
+      throws Exception {
+    extraEnv.put(IDENTITY.env(RunnerSettings.SELF_UPDATE), "false");
+    estateThenAck();
+    start();
+
+    assertFalse(
+        SystemRunnerCapabilities.of(host.await(Hello.class).capabilities()).pullsBeforeDrain());
+    assertFalse(domain.pullsBeforeDrain());
   }
 
   // ---- node records (qits-3206) -----------------------------------------------------------------

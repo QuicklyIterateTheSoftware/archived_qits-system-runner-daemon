@@ -33,6 +33,11 @@ of its own is the sign-in's (`SignInProcesses`), whose argv is still `HostRunArg
 **A healthy runner never exits**, and **a rollover never drains**: `quiescent()` is "no convergence
 in flight", never "holds nothing". Lease containers are node state that outlives the process.
 
+**A self-updating runner pulls before it drains** (qits-4786): `SystemRunnerDomain.pullsBeforeDrain()`
+is `QITS_SYSTEM_RUNNER_SELF_UPDATE`, the `Hello` capability `pullsBeforeDrain` says the same, and
+`onUpgradeReady` sends `UpgradeReady(version)` once the toolkit's pull succeeded, just before it
+drains. A deployer-managed runner keeps the toolkit's default (drain first) and announces false.
+
 **Nothing is removed before an `estate` has arrived on the current connection**, an absent list
 is malformed, never "holds nothing", and **a work volume goes only on an `estate.purges` entry**.
 `estate.workVolumes` only ever makes a volume (qits-3372), never removes one.

@@ -11,6 +11,7 @@ import eu.wohlben.qits.runner.protocol.Hello;
 import eu.wohlben.qits.runner.protocol.RunnerCodec;
 import eu.wohlben.qits.runner.protocol.RunnerDecodeException;
 import eu.wohlben.qits.runner.protocol.RunnerMessage;
+import eu.wohlben.qits.runner.protocol.UpgradeReady;
 import eu.wohlben.qits.runner.protocol.health.CheckResult;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -576,6 +577,15 @@ class SystemRunnerCodecTest {
   }
 
   @Test
+  void upgradeReadyRoundTripsThroughTheBaseCodec() {
+    UpgradeReady ready = new UpgradeReady("2026.1222.203357");
+    Map<String, Object> wire = CODEC.encode(ready);
+    assertEquals(
+        "{\"type\":\"upgradeReady\",\"version\":\"2026.1222.203357\"}", Json.write(wire));
+    assertEquals(ready, CODEC.decode(wire));
+  }
+
+  @Test
   void theHelloCapabilitiesAndTheAckExtensionsRoundTripThroughTheBaseCodec() {
     SystemRunnerCapabilities caps =
         new SystemRunnerCapabilities(
@@ -606,8 +616,10 @@ class SystemRunnerCodecTest {
             "credentialVolume",
             "buildkit",
             "releaseIsolation",
-            "kvm"),
+            "kvm",
+            "pullsBeforeDrain"),
         List.copyOf(capabilities.keySet()));
+    assertEquals(false, capabilities.get("pullsBeforeDrain"), "always written, false included");
     SystemRunnerCapabilities kvm =
         new SystemRunnerCapabilities(
             true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true,
@@ -622,6 +634,33 @@ class SystemRunnerCodecTest {
                     true, "amd64", "linux", Map.of(), beforeKvm))
             .kvm(),
         "a runner before qits-4172 has no kvm");
+    assertFalse(kvm.pullsBeforeDrain(), "the ten-argument constructor is a runner before qits-4786");
+    SystemRunnerCapabilities pulling =
+        new SystemRunnerCapabilities(
+            true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true,
+            true, true);
+    assertEquals(true, pulling.toWire().extensions().get("pullsBeforeDrain"));
+    assertEquals(pulling, SystemRunnerCapabilities.of(pulling.toWire()));
+    Hello pullingHello =
+        (Hello)
+            CODEC.decode(
+                CODEC.encode(
+                    new Hello(
+                        SystemRunnerBinary.VERSION,
+                        SystemRunnerProtocol.CAPABILITY_VERSION,
+                        4,
+                        pulling.toWire(),
+                        List.of(),
+                        Map.of())));
+    assertTrue(SystemRunnerCapabilities.of(pullingHello.capabilities()).pullsBeforeDrain());
+    Map<String, Object> beforePull = new LinkedHashMap<>(pulling.toWire().extensions());
+    beforePull.remove("pullsBeforeDrain");
+    assertFalse(
+        SystemRunnerCapabilities.of(
+                new eu.wohlben.qits.runner.protocol.RunnerCapabilities(
+                    true, "amd64", "linux", Map.of(), beforePull))
+            .pullsBeforeDrain(),
+        "a runner before qits-4786 drains before it pulls");
     SystemRunnerCapabilities isolating =
         new SystemRunnerCapabilities(
             true, "amd64", "linux", 4, "ENGINE:ID", "node-1", "qits_shared_dot_claude", true, true);

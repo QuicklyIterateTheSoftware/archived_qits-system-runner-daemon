@@ -16,6 +16,7 @@ import eu.wohlben.qits.runner.protocol.RunnerCapabilities;
 import eu.wohlben.qits.runner.protocol.RunnerCodec;
 import eu.wohlben.qits.runner.protocol.RunnerMessage;
 import eu.wohlben.qits.runner.protocol.Upgrade;
+import eu.wohlben.qits.runner.protocol.UpgradeReady;
 import eu.wohlben.qits.runner.protocol.health.CheckResult;
 import java.io.IOException;
 import java.math.BigInteger;
@@ -153,6 +154,7 @@ class GoldenFramesTest {
             Map.of()));
     c.put("heartbeat", new Heartbeat());
     c.put("reserve", new Reserve());
+    c.put("upgrade-ready", new UpgradeReady("2026.1222.203357"));
 
     // qits-system -> runner, lifecycle
     c.put("ack", ack(4, List.of(L1), fullAck()));
@@ -467,6 +469,7 @@ class GoldenFramesTest {
             "ABCD:EFGH:IJKL",
             "node-1",
             "qits-system-runner-dot-claude-" + ID8,
+            true,
             true,
             true,
             true)

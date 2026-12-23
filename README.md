@@ -811,7 +811,10 @@ from before qits-2665. A server URL from which no qits-egress URL derives means 
 Nothing to do: the toolkit's `Upgrade` / `Retire`, on every target, the platform host included.
 qits-system pins the runner version it hands out (the version of the `qits-system-runner-protocol`
 jar it compiles against). **An update never stops a lease**: the successor starts at once and adopts
-the running leases by their label.
+the running leases by their label. **The runner pulls before it drains** (qits-4786): it keeps serving
+while it pulls the new image, so a pin to an image that cannot be pulled costs it no work and the pull
+is only retried; once the pull succeeded it sends `upgradeReady{version}`, drains, and starts its
+successor when quiescent. It announces this as `pullsBeforeDrain: true` in its `Hello`.
 
 ### The node namespace
 
@@ -1088,7 +1091,7 @@ while the mirror is healthy and the last probe from the lease network failed.
 | `QITS_SYSTEM_RUNNER_DOCKER_BINARY` | The docker CLI. | `docker` |
 | `QITS_SYSTEM_RUNNER_DOCKER_TIMEOUT` | Seconds any one docker call may take. | `120` |
 | `QITS_SYSTEM_RUNNER_ROLLOVER_TIMEOUT` | Seconds a successor has to take over. | `180` |
-| `QITS_SYSTEM_RUNNER_SELF_UPDATE` | `false`: ignore updates. | `true` |
+| `QITS_SYSTEM_RUNNER_SELF_UPDATE` | `false`: ignore updates (deployer-managed; the `Hello` then announces `pullsBeforeDrain: false`). | `true` |
 | `QITS_SYSTEM_RUNNER_CLAUDE_HANDOVER` | `false`: keep the Claude login on the credential volume rather than handing it to qits-egress (see "The Claude login lives in qits-egress"). | `true` |
 | `QITS_SYSTEM_RUNNER_TELEMETRY_URL` | Where the runner's own log is shipped (OTLP). Empty switches it off. | derived |
 | `QITS_SYSTEM_RUNNER_PRINT_VERSION` | `1`: print the version and exit 0, needing nothing else. | unset |
@@ -1120,7 +1123,8 @@ The lifecycle frames are qits-runner-protocol's, byte-identical to every runner'
 frames are this repository's (`SystemRunnerCodec`).
 
     runner → hello{runnerVersion, capabilityVersion, slots, capabilities{docker, arch, os, labels,
-             slots, engineId, hostname, credentialVolume, buildkit}, heldLeases}
+             slots, engineId, hostname, credentialVolume, buildkit, releaseIsolation, kvm,
+             pullsBeforeDrain}, heldLeases}
     ack{capabilityVersion, slots, slotImages{workspace, desk, release?}, probeImage, registryMirrors,
         nodeMirror?{git, artifacts?, images?, image?, clientId?, clientSecret?, tokenUrl?, githostUrl?,
                     eventsUrl?, projectsUrl?, registryUrl?, mirrorUrl?, imageMirrorUrl?,
@@ -1143,7 +1147,7 @@ frames are this repository's (`SystemRunnerCodec`).
            truncated, exitCode, stderr}
     exec{requestId, op, leaseId, execId, argv, env{}, workdir, offset} → exec-result{requestId, status,
            detail, text, offset, more, execs:[{execId, state, exitCode, oomKilled, detail}]}
-    upgrade{…} … retire{…} … quarantined{…} … reinstated{…}
+    upgrade{…} … runner → upgradeReady{version} … retire{…} … quarantined{…} … reinstated{…}
 
 `slotType` is `WORKSPACE|DESK|RELEASE|IMAGE_BUILD` (a `CI` lease from a host before
 qits-4010 or an `AGENT` lease from a host before qits-4213 is dropped), `desired` `RUNNING|ENDED`, `state`
@@ -1267,6 +1271,13 @@ qits-3545 adds, with no capability bump: a lease entry's `repository` (`{project
 while null and read as none when this version cannot read it (an estate never fails on it). A runner
 before it ignores the field, and the lease runs without the mirror's objects. So release the runner
 first, then pin qits-system to its protocol.
+
+qits-4786 adds, with no capability bump: the Hello capability `pullsBeforeDrain` (always written,
+absent reads as false) and the lifecycle frame `upgradeReady{version}` (qits-runner-protocol's). A
+self-updating runner announces `pullsBeforeDrain: true`: it pulls an `Upgrade`'s image while it
+still serves, drains only once the pull succeeded and says so with `upgradeReady`, and qits-system
+keeps such a runner serving until then. A deployer-managed one (`QITS_SYSTEM_RUNNER_SELF_UPDATE=false`)
+announces false. A host before it drops `upgradeReady` as an unknown type and stays connected.
 
 ## Layout
 

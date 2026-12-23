@@ -6,6 +6,7 @@ import eu.wohlben.qits.containers.driver.docker.SwarmArgv;
 import eu.wohlben.qits.runner.protocol.Ack;
 import eu.wohlben.qits.runner.protocol.DomainCodec;
 import eu.wohlben.qits.runner.protocol.RunnerCapabilities;
+import eu.wohlben.qits.runner.protocol.UpgradeReady;
 import eu.wohlben.qits.runner.toolkit.HostFacts;
 import eu.wohlben.qits.runner.toolkit.HousekeepingPass;
 import eu.wohlben.qits.runner.toolkit.NodeRecords;
@@ -167,6 +168,13 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
   private final RunnerDocker docker;
   private final String targetId;
   private final int slots;
+
+  /**
+   * {@code QITS_SYSTEM_RUNNER_SELF_UPDATE} (qits-4786): a runner that rolls itself over pulls its
+   * new image before it drains ({@link #pullsBeforeDrain}) and says so in its {@code Hello}; a
+   * deployer-managed one ignores every {@code Upgrade}, so it announces nothing of the kind.
+   */
+  private final boolean selfUpdate;
   private final TargetNames names;
   private final TargetVolumes volumes;
 
@@ -710,6 +718,7 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
     this.mirrorHelperImage = selfImage;
     this.targetId = settings.runnerId();
     this.slots = settings.slots();
+    this.selfUpdate = settings.selfUpdate();
     this.names = new TargetNames(identity, settings.runnerId());
     this.volumes = new TargetVolumes(identity, settings.runnerId(), external);
     this.containers = new LeaseContainers(identity, settings.runnerId(), docker);
@@ -997,6 +1006,28 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * times out and is removed while this runner stays. Off the platform host it is {@link
    * #successorDns()} and no network, the argv as before. Never throws.
    */
+  /**
+   * A self-updating runner pulls an {@code Upgrade}'s image while it still serves and drains only
+   * once the pull succeeded (qits-4786), so a pin to an image that cannot be pulled costs it no
+   * work. A deployer-managed runner ({@code QITS_SYSTEM_RUNNER_SELF_UPDATE=false}) never rolls
+   * itself over, and keeps the toolkit's default.
+   */
+  @Override
+  public boolean pullsBeforeDrain() {
+    return selfUpdate;
+  }
+
+  /**
+   * The pull for {@code version} succeeded and the toolkit drains this runner as soon as this
+   * returns: tell qits-system with {@code UpgradeReady}, so it stops placing work here and waits for
+   * the successor (qits-4786). On the self-update thread; the send is not awaited.
+   */
+  @Override
+  public void onUpgradeReady(String version, RunnerSession session) {
+    LOG.infof("system-runner pulled %s and drains for it", version);
+    session.send(new UpgradeReady(version));
+  }
+
   @Override
   public SuccessorNetworking successorNetworking() {
     PlatformDns.Lookup platform = platformDns.successorResolvers();
@@ -1023,7 +1054,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
    * the cgroup driver with them, for {@link MemorySampler}), the
    * credential volume every agent lease mounts, {@code buildkit: true}: every IMAGE_BUILD lease
    * gets the target's own builder ({@link BuildPlane}), and {@code kvm}: whether {@link KvmProbe}
-   * finds a usable {@code /dev/kvm} now (qits-4172).
+   * finds a usable {@code /dev/kvm} now (qits-4172), and {@code pullsBeforeDrain}: whether this
+   * runner updates itself ({@link #pullsBeforeDrain}, qits-4786).
    */
   @Override
   public RunnerCapabilities capabilities(HostFacts host) {
@@ -1044,7 +1076,8 @@ public final class SystemRunnerDomain implements RunnerDomain<SystemRunnerMessag
         volumes.credential(),
         true,
         true,
-        kvmProbe.probe().isPresent());
+        kvmProbe.probe().isPresent(),
+        selfUpdate);
   }
 
   private void readEngine() {

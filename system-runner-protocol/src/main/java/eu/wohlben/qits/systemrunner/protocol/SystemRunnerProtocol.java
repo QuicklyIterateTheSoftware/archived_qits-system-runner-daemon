@@ -393,6 +393,8 @@ public final class SystemRunnerProtocol {
     // the Hello capabilities extension, qits-4172: absent from a runner before it (read as false);
     // also the one value a spec's REQUIRES knows
     public static final String KVM = "kvm";
+    // the Hello capabilities extension, qits-4786: absent from a runner before it (read as false)
+    public static final String PULLS_BEFORE_DRAIN = "pullsBeforeDrain";
     // the Ack extension
     public static final String SLOT_IMAGES = "slotImages";
     public static final String WORKSPACE = "workspace";
