@@ -5,7 +5,7 @@
     <parent>
         <groupId>eu.wohlben.qits</groupId>
         <artifactId>qits-system-runner</artifactId>
-        <version>2026.1223.144532</version>
+        <version>2026.1223.151928</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
