@@ -18,7 +18,7 @@
           "qits-via": {
             "artifact": "eu.wohlben.qits:qits-runner-toolkit",
             "repository": "qits-runner-javalib",
-            "version": "2026.1223.104707"
+            "version": "2026.1223.141855"
           }
         }
       },
@@ -92,7 +92,7 @@
           "qits-via": {
             "artifact": "eu.wohlben.qits:qits-runner-toolkit",
             "repository": "qits-runner-javalib",
-            "version": "2026.1223.104707"
+            "version": "2026.1223.141855"
           }
         }
       },
